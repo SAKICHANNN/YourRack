@@ -760,6 +760,21 @@ juce::var runInstalledIngressUiChecks(const juce::File& evidence)
             !view.ingressPropertyRefresh && view.endpointChangesPending);
         view.endpointChangesPending = false;
         juce::PopupMenu::dismissAllActiveMenus();
+        const auto afterClose = view.installedIngressSelection(actual.entries,
+            SystemControlView::InstalledIngressOrigin::wiring, false, view.endpoints);
+        const auto closedEpoch = view.installedIngressMenuEpoch;
+        view.recordEndpointChanges(EndpointNotifications::propertiesChanged, GetTickCount64(), true);
+        check("metadata arriving after the input popup closes preserves the pending choice",
+            view.ingressPropertyRefresh && !view.installedIngressPopup && !view.endpointChangesPending
+            && view.installedIngressMenuEpoch == closedEpoch && juce::JSON::toString(view.preferences()) == beforeScan);
+        view.recordEndpointChanges(EndpointNotifications::propertiesChanged | EndpointNotifications::deviceListChanged,
+            GetTickCount64(), true);
+        afterClose(1);
+        check("a real catalog change still cancels the queued choice even during menu completion",
+            view.installedIngressMenuEpoch != closedEpoch && view.endpointDeviceListChangesPending
+            && juce::JSON::toString(view.preferences()) == beforeScan && !view.ownsRoute() && !view.takeoverRequested);
+        view.pollEndpointChanges(GetTickCount64());
+        view.endpointChangesPending = view.endpointDeviceListChangesPending = false;
     }
     juce::var nativePreparation;
     {
@@ -1090,12 +1105,19 @@ juce::var runInstalledIngressUiChecks(const juce::File& evidence)
             if (showingWiring) main.systemWiring->useCurrentOutput.onClick();
             const bool checkingOutput = showingWiring && main.requestedOutputRateScan && !main.systemWiring->prepare.isEnabled()
                 && main.systemWiring->prepare.getButtonText().contains(juce::String::fromUTF8("正在查询输出格式"));
+            // Recreate the property notification a driver can emit just as
+            // the user confirms the output. The fixture stops the normal timer,
+            // so it must also service the catalog which gates both format jobs.
+            main.recordEndpointChanges(EndpointNotifications::propertiesChanged, GetTickCount64());
             const auto formatDeadline = GetTickCount64()+6000;
-            while ((main.requestedOutputRateScan || main.requestedInputFormatScan) && GetTickCount64()<formatDeadline)
+            while ((main.deviceQueriesPending() || main.endpointChangesPending) && GetTickCount64()<formatDeadline)
             {
+                main.pollEndpointChanges(GetTickCount64());
                 main.pollInputFormatScan(); main.pollOutputRateScan();
                 Sleep(1);
             }
+            check("a metadata refresh during output confirmation drains the catalog and format work",
+                !main.endpointChangesPending && !main.deviceQueriesPending() && !main.ownsRoute() && !main.takeoverRequested);
             check("explicit output confirmation stays on wiring and keeps preparation separate", showingWiring
                 && checkingOutput && !main.deviceQueriesPending() && main.systemWiring->physical.hasKeyboardFocus(false)
                 && main.inspection==SystemControlView::Inspection::wiring && main.output.getSelectedId()==selectedOutput
@@ -1280,10 +1302,21 @@ juce::var runInstalledIngressUiChecks(const juce::File& evidence)
         main.installedIngressQuery = [] { InstalledIngresses found; found.unavailable = 1; return found; };
         main.systemWiring->input.showPopup();
         const bool manualOffered = finishMainScan() && main.installedIngressPopup && main.systemWiring->input.customPopupVisible();
-        if (manualOffered) main.installedIngressPopup->exitModalState(SystemControlView::manualInputChoice);
+        const auto directList = main.installedIngressMenu({}, false, main.endpoints);
+        bool directDevice = false;
+        for (juce::PopupMenu::MenuItemIterator row(directList); row.next();)
+            directDevice |= row.getItem().itemID >= SystemControlView::firstManualIngressDevice && row.getItem().isEnabled;
+        if (manualOffered) main.installedIngressPopup->exitModalState(0);
         dispatch();
-        check("an incomplete scan can open the original manual device list from the INPUT menu",
-            manualOffered && main.inspection == SystemControlView::Inspection::wiring && main.systemWiring->input.isPopupActive()
+        check("an incomplete scan offers manual devices directly and cancellation leaves the route untouched",
+            manualOffered && directDevice && !hasItem(directList, SystemControlView::manualInputChoice)
+            && main.inspection == SystemControlView::Inspection::wiring && !main.systemWiring->input.isPopupActive()
+            && !main.installedIngressPopup && juce::JSON::toString(main.preferences()) == beforeHelp
+            && !main.ownsRoute() && !main.takeoverRequested);
+        main.installedIngressSelection({},SystemControlView::InstalledIngressOrigin::wiring)(SystemControlView::manualInputChoice);
+        dispatch();
+        check("a chooser without an inline catalog can still hand off to the original device list",
+            main.inspection == SystemControlView::Inspection::wiring && main.systemWiring->input.isPopupActive()
             && !main.installedIngressPopup && juce::JSON::toString(main.preferences()) == beforeHelp);
         dismiss();
         main.hideInspection();

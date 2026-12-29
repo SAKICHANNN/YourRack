@@ -5969,7 +5969,7 @@ juce::String SystemControlView::validation(const SessionFileObservation& preset)
             + juce::String::fromUTF8(" 入口帧，请增加预填充；实际需求以启动协商为准。");
     return {};
 }
-void SystemControlView::recordEndpointChanges(uint32_t reasons, uint64_t now)
+void SystemControlView::recordEndpointChanges(uint32_t reasons, uint64_t now, bool completingInputMenu)
 {
     // Opening a shared render client can itself notify ordinary properties.
     // Coalesce just that refresh until the exact client drains. Availability,
@@ -5983,7 +5983,7 @@ void SystemControlView::recordEndpointChanges(uint32_t reasons, uint64_t now)
     // user's open menu. Endpoint IDs and flows are still checked on selection.
     // Never defer device/format changes, shortcuts or connection checks.
     if (reasons == EndpointNotifications::propertiesChanged && installedIngressMenuOrigin
-        && (installedIngressPopup || (installedIngressScan && !installedIngressScan->listenAfterChoice
+        && (completingInputMenu || installedIngressPopup || (installedIngressScan && !installedIngressScan->listenAfterChoice
             && installedIngressScan->shortcut.playback.isEmpty())))
     {
         ingressPropertyRefresh = true;
@@ -44267,7 +44267,15 @@ std::function<void(int)> SystemControlView::installedIngressSelection(const std:
             manualDevices = std::move(manualDevices)](int choice)
     {
         if (safe && choice > 0)
-            safe->recordEndpointChanges(safe->endpointNotifications.consumeChanges(), GetTickCount64());
+        {
+            // JUCE may have destroyed the popup by the time it delivers its result.
+            // Preserve an explicit device choice through a metadata-only update.
+            // The automatic wiring shortcut has no manual catalog and still
+            // revalidates every notification before adopting a pair.
+            const bool explicitMenu = epoch == safe->installedIngressMenuEpoch && safe->installedIngressMenuOrigin == origin
+                && !safe->installedIngressScan && (origin == InstalledIngressOrigin::mainInput || !manualDevices.empty());
+            safe->recordEndpointChanges(safe->endpointNotifications.consumeChanges(), GetTickCount64(), explicitMenu);
+        }
         if (!safe || epoch != safe->installedIngressMenuEpoch) return;
         safe->installedIngressMenuOrigin.reset();
         const auto completedEpoch = ++safe->installedIngressMenuEpoch;

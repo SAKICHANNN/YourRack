@@ -415,7 +415,7 @@ private:
         int32_t captureError = 0);
     EndpointFlow sourceFlow() const noexcept;
     void pollEndpointChanges(uint64_t now);
-    void recordEndpointChanges(uint32_t reasons, uint64_t now);
+    void recordEndpointChanges(uint32_t reasons, uint64_t now, bool completingInputMenu = false);
     void refreshInput(bool background = false);
     struct InputFormatScan;
     void pollInputFormatScan();
