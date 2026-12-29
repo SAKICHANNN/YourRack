@@ -117,16 +117,20 @@ public:
         uint64_t generation = 0;
         std::optional<uint64_t> mouseGeneration, keyGeneration;
     };
-    class SelectOnlyButton final : public BoundButton
+    class EndpointButton : public BoundButton
     {
     public:
         using BoundButton::BoundButton;
-        void bindPair(const juce::String& playback, const juce::String& receiver, const juce::String& output)
+        void bindPair(const juce::String& playback, const juce::String& receiver, const juce::String& output,
+                      uint64_t revision = 0, bool checked = false)
         {
-            if (playback == boundPlayback && receiver == boundReceiver && output == boundOutput) return;
+            if (playback == boundPlayback && receiver == boundReceiver && output == boundOutput
+                && revision == boundRevision && checked == boundChecked) return;
             boundPlayback = playback;
             boundReceiver = receiver;
             boundOutput = output;
+            boundRevision = revision;
+            boundChecked = checked;
             invalidatePress();
         }
         void focusLost(FocusChangeType cause) override
@@ -137,6 +141,36 @@ public:
         // A loopback input has no separate receiver.
         bool hasBinding() const noexcept override { return boundPlayback.isNotEmpty() && boundOutput.isNotEmpty(); }
         juce::String boundPlayback, boundReceiver, boundOutput;
+        uint64_t boundRevision = 0;
+        bool boundChecked = false;
+    };
+    class PlayerButton final : public EndpointButton
+    {
+    public:
+        using EndpointButton::EndpointButton;
+        void focusGained(FocusChangeType cause) override
+        {
+            EndpointButton::focusGained(cause);
+            if (onStateChange) onStateChange();
+        }
+        void focusLost(FocusChangeType cause) override
+        {
+            EndpointButton::focusLost(cause);
+            if (onStateChange) onStateChange();
+        }
+        void paintButton(juce::Graphics& g, bool over, bool down) override
+        {
+            getLookAndFeel().drawButtonBackground(g, *this, findColour(juce::TextButton::buttonColourId), over, down);
+            auto area = getLocalBounds().reduced(5, 2).translated(0, down ? 1 : 0);
+            const auto colour = juce::Colour(isEnabled() ? 0xffade8d2 : 0xff8a938e);
+            if (area.getHeight() >= 32)
+            {
+                const auto line = area.removeFromTop(area.getHeight() / 2 + 2);
+                hifi::glowText(g, getButtonText(), line, juce::Font(juce::FontOptions(15.f)), hifi::ink, juce::Justification::centredBottom);
+                hifi::glowText(g, u("默认输出不变"), area, juce::Font(juce::FontOptions(12.5f)), colour, juce::Justification::centredTop);
+            }
+            else hifi::glowText(g, getButtonText(), area, juce::Font(juce::FontOptions(14.f)), colour, juce::Justification::centred);
+        }
     };
     class SpeakerButton final : public BoundButton
     {
@@ -456,6 +490,12 @@ public:
         listen.setWantsKeyboardFocus(true);
         listen.setTooltip(u("启动处理，沿用当前 Windows 播放设备。"));
         addChildComponent(connectAndListen);
+        addChildComponent(playerOnly);
+        playerOnly.setComponentID("wiring-start-player");
+        playerOnly.setWantsKeyboardFocus(true);
+        playerOnly.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        playerOnly.onStateChange = [this] { refreshStatus(); };
+        connectAndListen.onStateChange = listen.onStateChange = playerOnly.onStateChange;
         addChildComponent(selectOnly);
         selectOnly.setComponentID("wiring-select-only");
         selectOnly.setWantsKeyboardFocus(true);
@@ -472,9 +512,9 @@ public:
         stopPlaybackPolicy.setComponentID("wiring-stop-playback-policy");
         stopPlaybackPolicy.setTitle(u("停止处理后的 Windows 播放去向"));
         stopPlaybackPolicy.setWantsKeyboardFocus(true);
-        stopPlaybackPolicy.addItem(u("停止处理后 · 恢复原输出"), 1);
-        stopPlaybackPolicy.addItem(u("停止处理后 · 保留虚拟入口"), 2);
-        stopPlaybackPolicy.setTooltip(u("恢复原输出会绕过机架音量。保留虚拟入口时，停止处理后可能无声，直到再次启动处理或手动恢复直出。"));
+        stopPlaybackPolicy.addItem(u("Windows · 停止后恢复原输出"), 1);
+        stopPlaybackPolicy.addItem(u("Windows · 停止后保留入口"), 2);
+        stopPlaybackPolicy.setTooltip(u("仅在接通 Windows 时生效。恢复原输出会绕过机架音量。保留虚拟入口时，停止处理后可能无声，直到再次启动处理或手动恢复直出。"));
         addChildComponent(windowsPlayback);
         windowsPlayback.setComponentID("wiring-windows-playback");
         windowsPlayback.setWantsKeyboardFocus(true);
@@ -533,6 +573,13 @@ public:
         choosePreset.setMouseCursor(juce::MouseCursor::PointingHandCursor);
         attach(routeOutput, physical, "wiring-route-output");
     }
+    ~SystemWiringPanel() override
+    {
+        // The status display is destroyed before the keys that can lose focus.
+        playerOnly.onStateChange = nullptr;
+        connectAndListen.onStateChange = nullptr;
+        listen.onStateChange = nullptr;
+    }
     void setFormatsExpanded(bool expanded)
     {
         if (formatsExpanded == expanded) return;
@@ -582,13 +629,41 @@ public:
                  {margin + 2 * (width + gap), top, width, height}}};
     }
 
-    enum class FirstRoute { detailed, chooseInput, chooseOutput, queryingOutput, ready, connect, checking };
+    enum class FirstRoute { detailed, chooseInput, chooseOutput, queryingOutput, ready, connect, player, checking };
     // A menu choice is only a preview. Never persist it as a bound receiver.
     struct InputPreview { juce::String playback, receiver, originalOutput; };
     std::optional<InputPreview> previewInput;
     struct StatusText { juce::String caption, tooltip; };
     void setStatus(const StatusText& text)
     {
+        standardStatus = text;
+        refreshStatus();
+    }
+    void setPlayerOption(bool available, const StatusText& text)
+    {
+        playerStatus = text;
+        playerOnly.setTooltip(text.tooltip);
+        if (offerPlayer != available)
+        {
+            offerPlayer = available;
+            resized();
+        }
+        refreshStatus();
+    }
+    void refreshStatus()
+    {
+        const bool preview = offerPlayer && playerOnly.isVisible() && playerOnly.isEnabled()
+            && (playerOnly.isMouseOverOrDragging() || (playerOnly.hasKeyboardFocus(false)
+                && !connectAndListen.isMouseOver() && !listen.isMouseOver()));
+        if (preview != previewPlayer)
+        {
+            const auto old = nextControlCueBounds();
+            previewPlayer = preview;
+            const auto current = nextControlCueBounds();
+            if (!old.isEmpty()) repaint(old.expanded(1));
+            if (!current.isEmpty()) repaint(current.expanded(1));
+        }
+        const auto& text = previewPlayer ? playerStatus : standardStatus;
         status.setText(text.caption, juce::dontSendNotification);
         status.setTooltip(text.tooltip);
     }
@@ -892,7 +967,7 @@ public:
                 : inputSearchPending ? u("正在查找音频入口…")
                 : useInstalled
                 ? quickRole.isNotEmpty() ? u("仅处理 Windows ") + quickRole + u("声音")
-                : connection ? u("将切换 Windows 常规与媒体播放。") + (presetAvailable ? presetLevel : u("直通 −30 dB"))
+                : connection ? u("接通 Windows 会切换默认输出。") + (presetAvailable ? presetLevel : u("直通 −30 dB"))
                 : preview ? u("Windows 已接到入口。") + (presetAvailable ? presetLevel : u("直通以 −30 dB 开始"))
                     + u("。\n停止后，送入机架的声音会中断。")
                 : previewWiring ? u(ingressAlreadyInUse ? "接线待确认" : "确认入口与听音设备。")
@@ -995,6 +1070,7 @@ public:
     }
     juce::Rectangle<int> nextControlCueBounds() const
     {
+        if (playerHasCue()) return playerOnly.getBounds().expanded(3);
         return cueControl ? cueControl->getBounds().expanded(3) : juce::Rectangle<int>{};
     }
     void showNextControlCue(bool active, bool offerPreparationRetry = false)
@@ -1032,6 +1108,12 @@ public:
             speakerCheck.setBounds(physical.getRight() - 106, physical.getY() - 32, 106, 26);
         };
         selectOnly.setVisible(offerSelectionOnly && usesInlineRoute());
+        const bool showPlayer = offerPlayer && getWidth() >= 690;
+        if (playerOnly.isVisible() != showPlayer)
+        {
+            playerOnly.setVisible(showPlayer);
+            refreshStatus();
+        }
         chain.setVisible(!usesInlineRoute() && !usesSelectorRow());
         if (!chain.isVisible())
         {
@@ -1067,7 +1149,10 @@ public:
             if (selected) outputMode.setBounds(stopPlaybackPolicy.getX() - 188, 10, 180, 30);
             const int action = juce::jmin(226, width / 3);
             findInput.setBounds(getWidth() - margin - action, getHeight() - 90, action, 48);
-            status.setBounds(margin + 10, findInput.getY() - 5, width - action - 44, 58);
+            const int playerWidth = playerOnly.isVisible() ? juce::jlimit(128, 180, width / 5) : 0;
+            playerOnly.setBounds(findInput.getX() - playerWidth - 12, findInput.getY(), playerWidth, findInput.getHeight());
+            status.setBounds(margin + 10, findInput.getY() - 5, width - action - 44
+                - (playerWidth > 0 ? playerWidth + 12 : 0), 58);
             prepare.setBounds(findInput.getBounds());
             connectAndListen.setBounds(prepare.getBounds());
             selectOnly.setBounds(findInput.getX(), findInput.getBottom() + 8, action, 28);
@@ -1118,14 +1203,19 @@ private:
     void layoutActions()
     {
         constexpr int margin = 44;
+        if (playerOnly.isVisible())
+            prepare.setSize(juce::jmin(270, (getWidth() - 2 * margin - 24) * 36 / 100), prepare.getHeight());
         repair.setBounds(repairIsPrimary ? prepare.getBounds()
             : juce::Rectangle<int>(prepare.getRight() + 12, prepare.getY(), 196, prepare.getHeight()));
         listen.setBounds(prepare.getBounds());
         connectAndListen.setBounds(prepare.getBounds());
         cancelPreparation.setBounds(prepare.getBounds());
         windowsPlayback.setBounds(prepare.getRight() + 12, prepare.getY(), 196, prepare.getHeight());
-        const int stopPolicyWidth = juce::jlimit(0, 240, getWidth() - margin - prepare.getRight() - 12);
+        const int space = getWidth() - margin - prepare.getRight() - 12;
+        const int stopPolicyWidth = juce::jlimit(0, 240, playerOnly.isVisible() ? space - 156 : space);
         stopPlaybackPolicy.setBounds(getWidth() - margin - stopPolicyWidth, prepare.getY(), stopPolicyWidth, prepare.getHeight());
+        playerOnly.setBounds(prepare.getRight() + 12, prepare.getY(),
+            juce::jlimit(0, 210, space - stopPolicyWidth - 12), prepare.getHeight());
     }
 public:
     void paint(juce::Graphics& g) override
@@ -1209,9 +1299,9 @@ public:
     {
         const auto cue = nextControlCueBounds().toFloat().reduced(.5f);
         if (cue.isEmpty() || !g.clipRegionIntersects(cue.getSmallestIntegerContainer())) return;
-        g.setColour(juce::Colour(0xff5b3a22));
+        g.setColour(juce::Colour(playerHasCue() ? 0xff214c42 : 0xff5b3a22));
         g.drawRoundedRectangle(cue, 6.f, 2.f);
-        g.setColour(hifi::copper);
+        g.setColour(playerHasCue() ? juce::Colour(0xff82e7c6) : hifi::copper);
         g.drawRoundedRectangle(cue.reduced(.5f), 5.5f, 1.f);
     }
 
@@ -1229,7 +1319,8 @@ public:
     juce::TextButton repair;
     ListenButton listen{u("开始监听")};
     ListenButton connectAndListen{u("接通 Windows 并监听")};
-    SelectOnlyButton selectOnly{u("只选设备，暂不接通")};
+    EndpointButton selectOnly{u("只选设备，暂不接通")};
+    PlayerButton playerOnly{u("只接播放器")};
     juce::TextButton windowsPlayback{u("Windows 播放设置…")};
     juce::ComboBox stopPlaybackPolicy;
     PrepareButton findInput{u("沿用 Windows 入口")};
@@ -1244,6 +1335,11 @@ public:
 private:
     bool offerSelectionOnly = false;
     bool selectedConnectionLayout = false;
+    bool offerPlayer = false;
+    bool previewPlayer = false;
+    bool playerHasCue() const noexcept
+    { return previewPlayer && (cueControl == &connectAndListen || cueControl == &listen || cueControl == &prepare); }
+    StatusText standardStatus, playerStatus;
     int summaryY = 0;
     juce::String routeEntryCaption, routeEntryName, routeReceiverName;
     void layoutRouteKeys(bool active)

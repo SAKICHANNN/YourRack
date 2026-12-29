@@ -1,6 +1,7 @@
 #include "transport/EndpointCatalog.h"
 #include "transport/EndpointPeriods.h"
 #include "transport/WasapiBackend.h"
+#include "transport/WasapiRenderBuffer.h"
 #include "transport/WasapiRaw.h"
 #include "transport/WasapiFormat.h"
 #include "transport/OutputStartupFade.h"
@@ -483,6 +484,34 @@ int main(int argc, char** argv)
     check("shared empty or invalid ranges cannot offer a period", aura::sharedPeriods(0, 48, 448).empty()
         && aura::sharedPeriods(4, 449, 448).empty() && aura::sharedPeriods(32, 1, 31).empty());
     check("shared resource cap does not round unsupported period", aura::sharedPeriods(8191, 1, UINT32_MAX) == std::vector<uint32_t>{8191});
+    const auto large = aura::planWasapiRenderBuffer(false, 3840, 8448);
+    bool bounded = large.queue == 8192 && large.burst == 4096;
+    for (uint32_t queued = 0; queued <= 8448; ++queued)
+        bounded &= large.writable(queued) <= 8448 - queued && large.writable(queued) <= 4096
+            && (queued >= large.queue ? !large.writable(queued) : large.writable(queued) > 0);
+    check("384 kHz shared writes fit both the available device space and one worker reserve", bounded);
+    uint32_t occupancy = large.queue;
+    for (int wake = 0; wake < 48; ++wake)
+    {
+        const uint32_t consumed = wake == 1 ? 7680 : 3840;
+        if (occupancy < consumed) { occupancy = 0; break; }
+        occupancy -= consumed;
+        occupancy += large.writable(occupancy);
+    }
+    check("a double-period wake recovers full padding without over-requesting the worker", occupancy == large.queue);
+    check("ordinary shared and aligned exclusive endpoints keep their original geometry",
+        aura::planWasapiRenderBuffer(false, 480, 1056).writable(576) == 480
+        && aura::planWasapiRenderBuffer(false, 480, 1056).writable(0) == 1056
+        && aura::planWasapiRenderBuffer(true, 441, 448).burst == 448
+        && !aura::planWasapiRenderBuffer(true, 3840, 8448).burst);
+    check("unknown or impossible periods and device allocations remain unavailable",
+        !aura::planWasapiRenderBuffer(false, 0, 8448).burst
+        && !aura::planWasapiRenderBuffer(false, 3840, 3839).burst
+        && !aura::planWasapiRenderBuffer(false, 480, 8192).burst
+        && !aura::planWasapiRenderBuffer(false, 3839, 8448).burst
+        && !aura::planWasapiRenderBuffer(false, 8192, 8448).burst
+        && !aura::planWasapiRenderBuffer(false, 3840, UINT32_MAX).burst
+        && !large.writable(UINT32_MAX));
     check("exclusive default outside resource cap is never claimed actual", aura::exclusivePeriods(960, 96000, 48000) == std::vector<uint32_t>({960, 1024, 2048}));
     check("exclusive catalog offers frame and 15 ms requests in increasing order", aura::exclusivePeriods(132, 441, 44100)
         == std::vector<uint32_t>({132, 256, 441, 480, 512, 640, 662, 882, 960, 1024, 2048}));

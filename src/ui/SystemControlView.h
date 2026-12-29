@@ -377,6 +377,7 @@ private:
     std::optional<ParkedApply> parkedApply;
     void layoutFirstStartGuidance();
     void chooseSystemOutput(bool showChoices = false);
+    void startProcessingOnly();
     bool inputPairingReady() const;
     void chooseInputPlayback();
     std::function<void(int)> inputPlaybackSelection(juce::StringArray);
@@ -883,11 +884,13 @@ private:
     bool canListenAfterWiringReserveRepair() const;
     bool canRecallMeasuredPrefill(const juce::var& status) const;
     bool systemWiringEditable() const;
-    bool startSystemWiringPreparation(bool listenAfter = false);
+    enum class WiringStart { check, listen, playerOnly };
+    bool startSystemWiringPreparation(WiringStart intent = WiringStart::check);
     bool cancelSystemWiringPreparation();
     bool prepareSystemWiring(const std::function<bool()>& prepare);
-    bool canCheckAndListen() const;
-    void listenAfterWiringCheck(const juce::String& target, const OrdinaryPlaybackDefaults& approvedPlayback);
+    bool canCheckAndListen(WiringStart intent = WiringStart::listen) const;
+    void listenAfterWiringCheck(const juce::String& target, const OrdinaryPlaybackDefaults& approvedPlayback,
+                                WiringStart intent = WiringStart::listen);
     struct PreparedSystemWiring;
     std::optional<PreparedSystemWiring> beginSystemWiringPreparation(bool listenAfter = false);
     bool completeSystemWiringPreparation(const PreparedSystemWiring&, const juce::File&, int mode,
@@ -1051,6 +1054,7 @@ private:
     bool programmeEditorsReady() const;
     bool canSearchStoppedRack() const;
     bool showProgrammeSearch(bool insideEditor = false);
+    bool showSavedEffects(juce::Component& anchor, const juce::String& stripId = {});
     void dismissEditorSearch();
     const topology::Endpoint* programmeEndpoint(uint32_t lane, uint32_t slot) const;
     void switchProgrammeEffect(uint64_t epoch, ProgrammeReadout::Target, bool bypass);
@@ -1515,7 +1519,13 @@ private:
     std::vector<OutputOptions> wiringCheckedRates;
     int wiringBufferAlternative = 0;
     uint32_t wiringOutputBufferShortage = 0;
-    std::optional<OrdinaryPlaybackDefaults> wiringReserveListenPlayback;
+    struct ReserveListenChoice
+    {
+        OrdinaryPlaybackDefaults playback;
+        WiringStart intent;
+        uint32_t outputRate;
+    };
+    std::optional<ReserveListenChoice> wiringReserveListen;
     juce::String wiringRepairNotice;
     uint64_t wiringRepairRevision = 0;
     bool settingsReturnToWiring = false;

@@ -185,6 +185,9 @@ juce::var SystemControlView::programmeReadoutChecks(const juce::File& evidence)
             row.machines.push_back({name, i == 1, {}, "id-" + juce::String(i), "Warmth"});
         screen.onSavedEffect = [](juce::String) {};
         screen.update(serial);
+        screen.setSize(948, 86);
+        const juce::Component::SafePointer<juce::Component> firstSerial(screen.findChildWithID("programme-saved-0"));
+        const juce::Component::SafePointer<juce::Component> serialSearch(screen.findChildWithID("programme-find"));
         bool contacts = true;
         for (const int width : {330, 410, 469, 610, 948})
         {
@@ -207,12 +210,62 @@ juce::var SystemControlView::programmeReadoutChecks(const juce::File& evidence)
             contacts &= count >= 1 && count <= 4 && lookup && right < lookup->getX();
         }
         check("narrow saved chains keep numbered duplicate names and bypass separate from all seven effects", contacts);
+        check("resizing retains the first serial editor and finder while hiding and revealing neighbours",
+            firstSerial && serialSearch && firstSerial.getComponent() == screen.findChildWithID("programme-saved-0")
+                && serialSearch.getComponent() == screen.findChildWithID("programme-find"));
         const juce::Component::SafePointer<juce::Component> oldKey(screen.findChildWithID("programme-saved-0"));
         const bool hadKey = oldKey != nullptr;
         row.machines.front().savedInstance = "replacement";
         screen.update(serial);
         check("same-name replacements retire old saved insert keys", hadKey && !oldKey
             && screen.findChildWithID("programme-saved-0"));
+        auto parallel = serial;
+        parallel.savedGroups = true;
+        parallel.rows.clear();
+        for (int i = 0; i < 4; ++i)
+        {
+            ProgrammeReadout::Row bank;
+            bank.name = i < 2 ? "Glass" : name;
+            bank.savedChannel = i + 1;
+            bank.muted = i == 1;
+            bank.machines.push_back(row.machines[size_t(i)]);
+            if (!i) bank.machines.push_back(row.machines.back());
+            parallel.rows.push_back(bank);
+        }
+        screen.onSavedStrip = [](juce::String, juce::Component&) {};
+        screen.update(parallel);
+        const juce::Component::SafePointer<juce::Component> firstBank(screen.findChildWithID("programme-strip-0"));
+        const juce::Component::SafePointer<juce::Component> allBanks(screen.findChildWithID("programme-find"));
+        bool separated = true;
+        for (const int width : {330, 410, 469, 610, 948})
+        {
+            screen.setSize(width, 86);
+            auto* lookup = screen.findChildWithID("programme-find");
+            auto* first = screen.findChildWithID("programme-strip-0");
+            separated &= lookup && first && lookup->getTitle().contains("5") && first->getTitle().contains("Glass")
+                && first->getTitle().contains(juce::String::fromUTF8("2 台效果器"))
+                && !screen.findChildWithID("programme-saved-0");
+            int right = 0;
+            for (int i = 0; i < 4; ++i)
+                if (auto* button = screen.findChildWithID("programme-strip-" + juce::String(i)))
+                {
+                    separated &= i < 3 && button->getWidth() >= 124 && button->getX() >= right
+                        && button->getTitle().contains(juce::String::fromUTF8("通道 ") + juce::String(i + 1))
+                        && (i != 1 || button->getTitle().contains(juce::String::fromUTF8("静音")));
+                    right = button->getRight();
+                }
+            separated &= lookup && right < lookup->getX() && lookup->getRight() <= width - 130;
+        }
+        check("parallel keys keep duplicated channel names distinct with global search even on narrow panels", separated);
+        check("resizing a parallel bank retains the first channel and the same search control",
+            firstBank && allBanks && firstBank.getComponent() == screen.findChildWithID("programme-strip-0")
+                && allBanks.getComponent() == screen.findChildWithID("programme-find"));
+        const juce::Component::SafePointer<juce::Component> lastStrip(screen.findChildWithID("programme-strip-1"));
+        const bool hadStrip = lastStrip != nullptr;
+        parallel.rows[1].machines.front().savedInstance = "other-instance";
+        screen.update(parallel);
+        check("projecting a replacement channel retires its old editor key",
+            hadStrip && !lastStrip && screen.findChildWithID("programme-strip-1"));
         bool known = true;
         for (const auto& control : IntuitiveKernel::descriptors())
             known &= draftListeningTarget(control.id).id == control.id && draftListeningTarget(control.id).request.isEmpty();

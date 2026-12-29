@@ -601,6 +601,16 @@ juce::var runWorkspaceNativeWorkflow(const juce::File& evidence) {
             && !findButton(idle.programmeReadout, "programme-saved-0") && findButton(idle.programmeReadout, "programme-find")
             && noStream() && idle.screenshot(evidence.getChildFile("native-branches.png")).isEmpty();
         check("parallel racks keep their actual strip addresses without a false serial order", correctBank);
+        auto* amberKey = findButton(idle.programmeReadout, "programme-strip-0");
+        auto* glassKey = findButton(idle.programmeReadout, "programme-strip-1");
+        const bool direct = correctBank && amberKey && glassKey && amberKey->getTitle().contains("Amber")
+            && glassKey->getTitle().contains("Glass") && glassKey->isShowing() && glassKey->isEnabled()
+            && idle.getComponentAt(idle.getLocalPoint(glassKey, glassKey->getLocalBounds().getCentre())) == glassKey;
+        if (direct) glassKey->triggerClick();
+        check("Glass reaches its only panel from home even though that plug-in is stored in Amber",
+            direct && readyForEditor(voiceId) && invokeIn(idle, host, "返回系统", {})
+                && waitFor([&] { return !idle.hasEditingDraft() && !idle.workspacePending && idle.canSearchStoppedRack(); }, 12000)
+                && idle.session == parallelFile && parallelFile.loadFileAsString() == branchBytes && noStream());
         const bool lookup = correctBank && idle.keyPressed({'F', juce::ModifierKeys::ctrlModifier, 0}) && waitFor([&] {
             auto* box = juce::Component::getCurrentlyModalComponent();
             return box && box->findChildWithID("cabinet-machine-search");
@@ -629,6 +639,49 @@ juce::var runWorkspaceNativeWorkflow(const juce::File& evidence) {
             && invokeIn(idle, host, "返回系统", widthPhrase)
             && waitFor([&] { return !idle.hasEditingDraft() && !idle.workspacePending && idle.canSearchStoppedRack(); }, 12000)
             && idle.session == parallelFile && parallelFile.loadFileAsString() == branchBytes && noStream());
+        const auto stackedFile = evidence.getChildFile("saved-parallel-stack.aura");
+        const bool stacked = [&] {
+            juce::String copy;
+            if (!branched || !idle.canSearchStoppedRack() || pair.duplicateSlot(0, 1, 1, library, &copy).isNotEmpty()) return false;
+            const auto amber = pair.lanes[0]->instanceId, glass = pair.lanes[1]->instanceId;
+            std::vector<ProcessGraph::RouteConnection> edges;
+            for (int c = 0; c < 2; ++c)
+            {
+                edges.push_back({"INPUT", c, warmthId, c, 0}); edges.push_back({warmthId, c, amber, c, 0});
+                edges.push_back({"INPUT", c, copy, c, 0}); edges.push_back({copy, c, voiceId, c, 0});
+                edges.push_back({voiceId, c, glass, c, 0}); edges.push_back({amber, c, "MIX", c, 0});
+                edges.push_back({glass, c, "MIX", c, 1}); edges.push_back({"MIX", c, "OUTPUT", c, 0});
+            }
+            if (pair.setRoutingConnections(edges).isNotEmpty()
+                || !stackedFile.replaceWithText(juce::JSON::toString(pair.session()))) return false;
+            idle.selectSession(stackedFile);
+            auto* key = findButton(idle.programmeReadout, "programme-strip-1");
+            if (!key || !key->isShowing() || !key->isEnabled() || !key->getTitle().contains("Glass")) return false;
+            key->triggerClick();
+            return waitFor([&] {
+                auto* box = juce::Component::getCurrentlyModalComponent();
+                return box && box->findChildWithID("cabinet-machine-search");
+            });
+        }();
+        const auto stackedBytes = stackedFile.loadFileAsString();
+        auto* scope = stacked ? juce::Component::getCurrentlyModalComponent()->findChildWithID("cabinet-machine-search") : nullptr;
+        auto* strip = scope ? findButton(*scope, "cabinet-scope-strip") : nullptr;
+        auto* all = scope ? findButton(*scope, "cabinet-scope-all") : nullptr;
+        auto* foundRows = scope ? dynamic_cast<juce::ListBox*>(scope->findChildWithID("cabinet-machine-results")) : nullptr;
+        auto* searchField = scope ? dynamic_cast<juce::TextEditor*>(scope->findChildWithID("cabinet-machine-query")) : nullptr;
+        const auto countRows = [&] { return foundRows && foundRows->getListBoxModel() ? foundRows->getListBoxModel()->getNumRows() : -1; };
+        const bool scoped = strip && all && strip->getToggleState() && strip->getTitle().contains("Glass")
+            && countRows() == 2 && idle.screenshot(evidence.getChildFile("native-branch-stack.png")).isEmpty();
+        if (scoped && all->onClick) all->onClick();
+        const bool expandedScope = scoped && countRows() == 3 && all->getToggleState();
+        if (expandedScope && strip->onClick) strip->onClick();
+        check("a multi-insert strip opens only its effects, swaps to the whole rack and back",
+            expandedScope && countRows() == 2 && strip->getToggleState() && noStream());
+        if (searchField && searchField->onEscapeKey) searchField->onEscapeKey();
+        check("dismissing a strip list leaves both rack files and audio alone", stacked
+            && waitFor([&] { return idle.canSearchStoppedRack(); }) && !idle.ownsAuthoring()
+            && !stackedBytes.isEmpty() && stackedFile.loadFileAsString() == stackedBytes
+            && parallelFile.loadFileAsString() == branchBytes && noStream());
         idle.selectSession(voicedFile);
         // Switch away before the worker can even show an exit prompt.
         idle.workspaceNodes.onClick();

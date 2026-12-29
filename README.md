@@ -19,7 +19,9 @@
 3. Add **直觉调音** (Intuitive Voicing) to the draft and move **横向声场** (Stage Width). Click the number for exact entry or double-click the fader to reset.
 4. Save and return. Search again to find the same control at its saved value. Changing a stored rack and connecting Windows playback are separate actions.
 
-For audio, use an existing virtual playback and capture pair or a supported, independently routed interface. [The listening guide](docs/LISTENING.md) shows how to start with one player and restore its output.
+With a parallel preset saved and playback stopped, click a channel in **声音组合** to open its effect. If it holds several effects, you'll see a list for just that channel.
+
+Ready to listen? Turn down your amplifier or headphones first. With a separate virtual cable available, choose **只接播放器** to [route a player](docs/LISTENING.md) while leaving Windows playback defaults in place.
 
 ## What you can do
 

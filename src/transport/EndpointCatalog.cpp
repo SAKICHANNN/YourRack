@@ -7,6 +7,7 @@
 #include <windows.h>
 #include "WasapiFormat.h"
 #include "WasapiRaw.h"
+#include "WasapiRenderBuffer.h"
 #include <mmdeviceapi.h>
 #include <audiopolicy.h>
 #include <devicetopology.h>
@@ -14,9 +15,13 @@
 #include <functiondiscoverykeys_devpkey.h>
 #include <setupapi.h>
 #include <wrl/client.h>
+#include <initguid.h>
+#include <devpkey.h>
+#include <wdmguid.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cwchar>
 
 namespace aura
 {
@@ -58,6 +63,32 @@ HRESULT selectOutputFormat(IAudioClient& client, bool exclusive, uint32_t sample
         return hr;
     });
 }
+// Some USB audio drivers expose the render filter through a separate audio
+// enumerator. Never classify it from a friendly name, or by walking arbitrary
+// ancestors. Require a present, direct USB parent of this exact adapter.
+bool hasUsbAudioParent(HDEVINFO devices, SP_DEVINFO_DATA& adapter)
+{
+    std::array<wchar_t, 256> id{};
+    DEVPROPTYPE type{};
+    DWORD bytes = 0;
+    if (!SetupDiGetDevicePropertyW(devices, &adapter, &DEVPKEY_Device_Parent, &type,
+            reinterpret_cast<BYTE*>(id.data()), DWORD(sizeof(id)), &bytes, 0)
+        || type != DEVPROP_TYPE_STRING || bytes < 2 * sizeof(wchar_t)
+        || bytes > sizeof(id) || bytes % sizeof(wchar_t) || id[bytes / sizeof(wchar_t) - 1] != L'\0'
+        || std::wcslen(id.data()) != bytes / sizeof(wchar_t) - 1) return false;
+    SP_DEVINFO_DATA parent{};
+    parent.cbSize = sizeof(parent);
+    if (!SetupDiOpenDeviceInfoW(devices, id.data(), nullptr, 0, &parent) || parent.DevInst == adapter.DevInst)
+        return false;
+    DEVPROP_BOOLEAN present{};
+    GUID bus{};
+    return SetupDiGetDevicePropertyW(devices, &parent, &DEVPKEY_Device_IsPresent, &type,
+               reinterpret_cast<BYTE*>(&present), DWORD(sizeof(present)), &bytes, 0)
+        && type == DEVPROP_TYPE_BOOLEAN && bytes == sizeof(present) && present == DEVPROP_TRUE
+        && SetupDiGetDevicePropertyW(devices, &parent, &DEVPKEY_Device_BusTypeGuid, &type,
+               reinterpret_cast<BYTE*>(&bus), DWORD(sizeof(bus)), &bytes, 0)
+        && type == DEVPROP_TYPE_GUID && bytes == sizeof(bus) && IsEqualGUID(bus, GUID_BUS_TYPE_USB);
+}
 bool hardwareRenderAdapter(IMMDeviceEnumerator& enumerator, IMMDevice& device, HDEVINFO devices)
 {
     ComPtr<IDeviceTopology> topology;
@@ -85,7 +116,9 @@ bool hardwareRenderAdapter(IMMDeviceEnumerator& enumerator, IMMDevice& device, H
     if (!SetupDiGetDeviceRegistryPropertyW(devices, &node, SPDRP_ENUMERATOR_NAME, &type,
         reinterpret_cast<BYTE*>(bus.data()), DWORD(sizeof(bus)), &size) || type != REG_SZ
         || size < sizeof(wchar_t) || size > sizeof(bus) || size % sizeof(wchar_t)
-        || bus[size / sizeof(wchar_t) - 1] != L'\0') return false;
+        || bus[size / sizeof(wchar_t) - 1] != L'\0'
+        || std::wcslen(bus.data()) != size / sizeof(wchar_t) - 1) return false;
+    if (_wcsicmp(bus.data(), L"TUSBAUDIO_ENUM") == 0) return hasUsbAudioParent(devices, node);
     // This is a positive hint for the picker. Other stacks remain selectable.
     constexpr const wchar_t* hardwareBuses[]{L"HDAUDIO", L"INTELAUDIO", L"USB", L"PCI", L"BTHENUM", L"BTHHFENUM"};
     return std::any_of(std::begin(hardwareBuses), std::end(hardwareBuses),
@@ -533,7 +566,7 @@ OutputCapacity queryOutputCapacity(const std::wstring& id, bool exclusive, bool 
     if (FAILED(hr) || FAILED(hr = client->SetEventHandle(event.handle))) return fail(hr);
     if (FAILED(hr = client->GetBufferSize(&result.bufferFrames))) return fail(hr);
     result.actualPeriodFrames = exclusive ? result.bufferFrames : periodFrames;
-    if (!result.bufferFrames || result.bufferFrames > 8192) return fail(E_BOUNDS);
+    if (!planWasapiRenderBuffer(exclusive, periodFrames, result.bufferFrames).burst) return fail(E_BOUNDS);
     result.validBits = pcm.validBits;
     result.containerBits = pcm.containerBits;
     result.floatingPoint = pcm.type == PcmCodec::Type::float32;

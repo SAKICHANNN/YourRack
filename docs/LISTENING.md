@@ -4,7 +4,7 @@
 
 Start with one music player and a low hardware volume. This lets you verify the route before making it the Windows default. You can also edit a rack with playback stopped.
 
-![Connection panel with example devices and a selected preset](images/setup.png)
+![The player-only option on the connection panel with example devices](images/setup.png)
 
 *The screenshot uses test endpoints. Choose your own playback and capture devices.*
 
@@ -18,10 +18,12 @@ A virtual cable provides two ends. The player sends audio to the **playback** en
 | YourRack input, capture mode | CABLE Output |
 | YourRack output | The DAC or headphones you actually listen to |
 
-1. Open **系统输出 → 设置系统声音**. Choose the virtual pair and the physical output. If offered, use **只选设备，暂不接通** to select devices without changing Windows playback.
-2. Begin with a direct path and low output gain. **检查接线** or **准备接线** checks the route. Read the next button before clicking. **接通 Windows 并监听** can change Windows playback defaults. To keep other applications unchanged, return to **系统输出** and use **输入 ⋯ → 本次接入选项 → 本次仅启动处理** for this run. Select the virtual cable as the output in your player.
-3. Watch the input meter, then the output meter. Raise hardware volume gradually. Add one effect and compare it at a similar loudness.
-4. In **效果架**, inserts run from top to bottom. Select another channel to see its inserts. **高级接线** displays the same rack as a graph. Scroll to zoom and drag the background to pan.
+1. Open **系统输出 → 设置系统声音**. Choose the virtual pair and your physical output. Start with shared output, an empty rack and low gain.
+2. Choose **只接播放器** (player only). If the panel asks you to check or prepare the route, use **检查接线** or **准备接线** first. A high-rate device may need a larger processing buffer. Review the additional delay before accepting **调至 … 帧 · 只接播放器**, which also starts processing.
+3. In the player, select the virtual playback end and start a track. Watch the input meter, then the output meter. Raise hardware volume gradually. Every app sending audio to that same virtual device will pass through the rack.
+4. In **效果架**, inserts run from top to bottom. Add one effect and compare at a similar loudness. Select a channel to see its inserts. **高级接线** displays the same rack as a graph. Scroll to zoom and drag the background to pan.
+
+**Choosing the scope.** Player-only mode keeps Windows defaults unchanged. If the cable already carries default playback, other apps may already be using it and the player-only button can be hidden. For a manually prepared route, **输入 ⋯ → 本次接入选项 → 本次仅启动处理** starts processing without switching the default. Choose **接通 Windows 并监听** only when you want to switch normal and media playback to the virtual device. Check the restore option before connecting.
 
 A playback loopback input uses a different configuration. It captures the same playback endpoint the player feeds. Keep the physical output separate and never send YourRack's output back to its input. Start with shared output. Exclusive mode requires a format accepted by the listening device and may occupy it exclusively.
 
@@ -37,10 +39,14 @@ Before stopping, turn down the hardware. Direct playback may be considerably lou
 
 建议先只接一个播放器。打开程序后先调低耳放或音箱音量，保留空机架，确认直通正常再加效果。
 
-1. 在「系统输出 → 设置系统声音」选好虚拟入口和真正听音的设备。如果只想选好设备，点「只选设备，暂不接通」。
-2. 以已经安装的 VB-CABLE 为例，播放器用共享模式输出到 **CABLE Input**。机架用「录音端接收」读 **CABLE Output**，机架输出选择自己的 DAC、耳机或音箱。用「播放端回采」时，播放器和机架输入选择同一虚拟播放端。机架的物理输出不能送回输入。
-3. 先「检查接线」或「准备接线」，再核对下一步按钮。只处理播放器时，返回「系统输出」，点「输入 ⋯ → 本次接入选项 → 本次仅启动处理」，再把播放器输出切到虚拟播放端。选择「接通 Windows 并监听」可能切换 Windows 的常规和媒体默认输出。留意停止后的恢复选项。
-4. 看输入、输出电平，再慢慢提高硬件音量。「效果架」从上到下依次处理。选中通道可以查看这条声路的效果。点「高级接线」能查看相同机架的连线，滚轮缩放，拖空白处平移。
+1. 打开「系统输出 → 设置系统声音」。以已安装的 VB-CABLE 为例，机架输入用「录音端接收」读 **CABLE Output**，输出选自己的 DAC、耳机或音箱，先用共享输出。
+2. 点「只接播放器」。如果面板提示先检查或准备，按提示点「检查接线」或「准备接线」。高采样率设备有时需要更大的处理余量。看清增加的延迟再确认「调至 … 帧 · 只接播放器」，确认后会启动处理。
+3. 在播放器里用共享模式输出到 **CABLE Input**，播放一首歌。先看输入、输出电平，再慢慢提高硬件音量。其他应用如果也选了这个虚拟入口，声音同样会经过机架。
+4. 在「效果架」加一个效果，用相近的响度比较前后差别。效果按从上到下的顺序处理。点通道可以查看它的效果，点「高级接线」能查看同一机架的连线，滚轮缩放，拖动空白处平移。
+
+**要处理哪些声音？**「只接播放器」保留 Windows 默认输出。如果虚拟入口已经是默认播放设备，其他应用可能也在用它，这时可能看不到这个按钮。手动准备好接线后，也可用「输入 ⋯ → 本次接入选项 → 本次仅启动处理」。需要切换 Windows 常规和媒体默认输出时才选「接通 Windows 并监听」，接通前核对停止后的恢复选项。
+
+如果使用「播放端回采」，播放器和机架输入要选同一虚拟播放端。机架的物理输出不能送回输入。独占输出要求设备支持当前格式，使用时其他应用可能无声。
 
 **没声音时**，如果两端都没电平，检查播放器输出、虚拟声卡的两端和 Windows 音量混合器。如果只有输入有电平，检查效果、通道静音、独听和主输出。两端都有电平时，核对物理输出设备和硬件音量。
 

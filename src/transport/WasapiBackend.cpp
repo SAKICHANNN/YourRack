@@ -112,6 +112,7 @@ struct WasapiRenderStream
     std::shared_ptr<const SharedStreamEffects> effects;
     OutputDuckingResult ducking;
     UINT32 capacity = 0;
+    WasapiRenderBuffer buffer;
     UINT64 frequency = 0;
     REFERENCE_TIME streamLatency100ns = -1;
     bool raw = false, started = false;
@@ -1579,7 +1580,9 @@ bool WasapiBackend::requestSilentPrefill(uint32_t frames) noexcept
     auto& s = *state;
     if (!s.silentPrefillEnabled.load(std::memory_order_acquire) || !s.acceptsSharedModeRequest()
         || !s.capturePrepared.load(std::memory_order_acquire)) return false;
-    const auto burst = std::max(s.renderSize.load(), s.config.outputPeriodFrames);
+    const auto plan = planWasapiRenderBuffer(s.config.exclusiveOutput, s.config.outputPeriodFrames, s.renderSize.load());
+    if (!plan.burst) return false;
+    const auto burst = std::max(plan.burst, s.config.outputPeriodFrames);
     const auto minimum = requiredPrefill(burst, s.inputRate.load(), s.config.outputRate);
     return minimum > 0 && frames >= minimum && s.clock.requestSilentRetarget(frames);
 }
@@ -2226,7 +2229,8 @@ void WasapiBackend::renderMain()
             if (FAILED(hr)) return hr;
             if (FAILED(hr = client->SetEventHandle(original.event.handle))) return hr;
             if (FAILED(hr = client->GetBufferSize(&size))) return hr;
-            if (!size || size > 8192) return E_BOUNDS;
+            original.buffer = planWasapiRenderBuffer(s.config.exclusiveOutput, s.config.outputPeriodFrames, size);
+            if (!original.buffer.burst) return E_BOUNDS;
             return S_OK;
         };
         const auto prepared = prepareClient();
@@ -2259,7 +2263,7 @@ void WasapiBackend::renderMain()
                 && (s.clock.metadata().fixedSrcActive ? s.clock.supportsOutputBurst(frames)
                     : s.config.targetInputFrames >= requiredPrefill(frames, s.inputRate.load(), s.config.outputRate));
         };
-        if (!admitsBurst(size)) return AUDCLNT_E_BUFFER_SIZE_ERROR;
+        if (!admitsBurst(original.buffer.burst)) return AUDCLNT_E_BUFFER_SIZE_ERROR;
         s.actualPeriod = s.config.exclusiveOutput ? size : s.config.outputPeriodFrames;
         s.outputClientRate = s.config.outputRate;
         const auto publishClient = [&]
@@ -2284,12 +2288,12 @@ void WasapiBackend::renderMain()
             WAVEFORMATEX* closest = nullptr;
             const auto support = candidate.client->IsFormatSupported(AUDCLNT_SHAREMODE_SHARED, &format.Format, &closest);
             CoTaskMemFree(closest);
-            return support == S_OK
-                && SUCCEEDED(initializeSharedRender(*candidate.client.Get(), format.Format, s.config.outputPeriodFrames))
-                && SUCCEEDED(candidate.client->SetEventHandle(candidate.event.handle))
-                && SUCCEEDED(candidate.client->GetBufferSize(&candidate.capacity))
-                && admitsBurst(candidate.capacity)
-                && SUCCEEDED(candidate.acquireServices(false));
+            if (support != S_OK
+                || FAILED(initializeSharedRender(*candidate.client.Get(), format.Format, s.config.outputPeriodFrames))
+                || FAILED(candidate.client->SetEventHandle(candidate.event.handle))
+                || FAILED(candidate.client->GetBufferSize(&candidate.capacity))) return false;
+            candidate.buffer = planWasapiRenderBuffer(false, s.config.outputPeriodFrames, candidate.capacity);
+            return admitsBurst(candidate.buffer.burst) && SUCCEEDED(candidate.acquireServices(false));
         };
         // Fixed-format handover keeps the original capture and PCM cursor. Keep
         // single-stream timing evidence and experimental clocks on their existing paths.
@@ -2307,15 +2311,16 @@ void WasapiBackend::renderMain()
         std::array<std::array<float,8192>,2> encodedSource{};
         std::array<std::byte, 8192 * 8> exclusiveStaging;
         BYTE* initial = nullptr;
-        if (FAILED(hr = original.render->GetBuffer(size, &initial))) return hr;
-        const bool initialLineage = s.outputLineage.begin(size, true);
+        const auto prime = original.buffer.queue;
+        if (FAILED(hr = original.render->GetBuffer(prime, &initial))) return hr;
+        const bool initialLineage = s.outputLineage.begin(prime, true);
         if (initialLineage) s.outputLineage.stageEncoded({}, false, AUDCLNT_BUFFERFLAGS_SILENT);
         const auto initialBegin = initialLineage ? StartupOccupancy::tick() : 0;
-        hr = original.render->ReleaseBuffer(size, AUDCLNT_BUFFERFLAGS_SILENT);
+        hr = original.render->ReleaseBuffer(prime, AUDCLNT_BUFFERFLAGS_SILENT);
         const auto initialEnd = initialLineage ? StartupOccupancy::tick() : 0;
         s.outputLineage.commit(hr, initialBegin, initialEnd);
         if (FAILED(hr)) return hr;
-        s.trace.render(nullptr, size, 2);
+        s.trace.render(nullptr, prime, 2);
         transport::AudioThreadPriority priority;
         if (!priority.registered()) return HRESULT_FROM_WIN32(priority.registrationError());
         if (s.stopping.load() || s.stopCapture.load()) return E_ABORT;
@@ -2422,13 +2427,13 @@ void WasapiBackend::renderMain()
                 if (position >= drainPosition) { s.drainCompleted = true; hr = drainReason; break; }
                 if (GetTickCount64()-drainStart > 2000) { hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT); break; }
             }
-            UINT32 count = active->capacity;
+            UINT32 count = active->buffer.burst;
             UINT32 padding = 0;
             if (!s.config.exclusiveOutput)
             {
                 if (FAILED(hr = active->client->GetCurrentPadding(&padding))) break;
                 if (padding > active->capacity) { hr = E_FAIL; break; }
-                count -= padding;
+                count = active->buffer.writable(padding);
             }
             bool adopted = false;
             BYTE* bytes = nullptr;
@@ -2444,7 +2449,7 @@ void WasapiBackend::renderMain()
                     // Validate a running candidate while the current stream still
                     // receives programme. Neither proof buffer touches the PCM cursor.
                     ResetEvent(standby->event.handle);
-                    candidateResult = standby->submitSilence(standby->capacity);
+                    candidateResult = standby->submitSilence(standby->buffer.queue);
                     if (SUCCEEDED(candidateResult)) candidateResult = standby->client->Start();
                     if (FAILED(candidateResult)) rejectHandover(candidateResult);
                     else
@@ -2460,7 +2465,7 @@ void WasapiBackend::renderMain()
                     UINT64 position = 0;
                     candidateResult = standby->client->GetCurrentPadding(&queued);
                     if (SUCCEEDED(candidateResult) && queued > standby->capacity) candidateResult = E_FAIL;
-                    if (SUCCEEDED(candidateResult) && queued < standby->capacity)
+                    if (SUCCEEDED(candidateResult) && queued < standby->buffer.queue)
                     {
                         candidateResult = standby->clock->GetPosition(&position, nullptr);
                         if (candidateResult == S_OK && position)
@@ -2485,7 +2490,7 @@ void WasapiBackend::renderMain()
                     if (SUCCEEDED(candidateResult) && queued > standby->capacity) candidateResult = E_FAIL;
                     if (SUCCEEDED(candidateResult) && !padding && !queued)
                     {
-                        candidateResult = standby->render->GetBuffer(standby->capacity, &bytes);
+                        candidateResult = standby->render->GetBuffer(standby->buffer.burst, &bytes);
                         if (SUCCEEDED(candidateResult))
                         {
                             candidateResult = active->stop();
@@ -2495,7 +2500,7 @@ void WasapiBackend::renderMain()
                                 std::swap(active, standby);
                                 s.clock.beginRenderClockEpoch();
                                 observeClock(2);
-                                count = active->capacity;
+                                count = active->buffer.burst;
                                 adopted = true;
                                 handover = Handover::idle;
                             }
@@ -2629,7 +2634,7 @@ void WasapiBackend::renderMain()
                 // Wait on hardware events, never on DSP. Conservatively drain
                 // the queued endpoint plus the entire ramp. Small endpoint
                 // callbacks can need more than two buffers to submit it all.
-                drainPosition = position + static_cast<UINT64>(std::ceil(double(faultDrainFrames(active->capacity)) * double(active->frequency) / s.config.outputRate));
+                drainPosition = position + static_cast<UINT64>(std::ceil(double(faultDrainFrames(active->buffer.queue)) * double(active->frequency) / s.config.outputRate));
                 drainStart = GetTickCount64(); draining = true;
                 drainReason = reason;
                 if (FAILED(reason)) { int32_t expected = 0; s.renderError.compare_exchange_strong(expected, reason); }

@@ -20,6 +20,7 @@
 #include "app/PlaybackDataPaths.h"
 #include "InputFormatGuidance.h"
 #include "transport/WasapiBackend.h"
+#include "transport/WasapiRenderBuffer.h"
 #include "transport/SharedStreamEffects.h"
 #include "transport/SystemRoute.h"
 #include "transport/WorkerProcess.h"
@@ -311,7 +312,7 @@ struct SystemControlView::InstalledIngressScan
     InstalledIngresses found;
     std::optional<DefaultRenderEndpoints> offeredDefaults, observedDefaults;
     bool listenAfterChoice = false, applyingChoice = false, waitingForFormats = false;
-    bool connectWindows = false, holdDirectOutput = false, selectOnly = false;
+    bool connectWindows = false, holdDirectOutput = false, selectOnly = false, playerOnly = false;
     std::atomic<bool> complete{false};
 
     static bool launch(std::shared_ptr<InstalledIngressScan> scan, std::function<InstalledIngresses()> query,
@@ -1649,6 +1650,7 @@ struct OrdinaryPlaybackAtIngress
     }
     juce::String readyNotice(bool inWiring) const
     {
+        if (inWiring && !any()) return juce::String::fromUTF8("接线已准备。「接通 Windows 声音」会切换默认输出。");
         if (inWiring || partial()) return juce::String::fromUTF8("接线已准备。点击「") + listenCaption()
             + juce::String::fromUTF8("」。");
         return juce::String::fromUTF8(any() ? "接线已准备。按「启动处理」，沿用当前 Windows 播放设备。"
@@ -3667,7 +3669,7 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     for (auto frames : {512, 1024, manualPrefillFrames, compatiblePrefillFrames, 2048, intermediatePrefillFrames, 4096, 8192, 16384})
         prefill.addItem(juce::String(frames) + juce::String::fromUTF8(frames == manualPrefillFrames ? " 帧 · 手动低延迟" : " 帧"), frames);
     prefill.setSelectedId(2048, juce::dontSendNotification);
-    reserve.setTooltip(juce::String::fromUTF8("处理进程交付音频的时间余量。较小可降低延迟，但会缩短效果器的处理时间。出现断续时可调大。设备实际缓冲必须装得下。"));
+    reserve.setTooltip(juce::String::fromUTF8("调小可降低延迟，调大可给效果器更多处理时间。至少要满足设备单次输出的需求。"));
     reserve.setDescription(reserve.getTooltip());
     liveReservePicker.setTooltip(reserve.getTooltip());
     prefill.setTooltip(juce::String::fromUTF8("按实际输入采样率计算。启动时先积攒这部分输入样本，再送入处理链。设备会在启动时检查所需容量。遇到断续可调高此值。"));
@@ -4295,6 +4297,10 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     workspaceNodes.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff181b1b));
     programmeReadout.onAppend = [this](uint64_t epoch) { appendFromProgramme(epoch); };
     programmeReadout.onDraftSearch = [this] { showProgrammeSearch(); };
+    programmeReadout.onSavedStrip = [this](const juce::String& first, juce::Component& anchor)
+    {
+        if (first.isNotEmpty()) showSavedEffects(anchor, first);
+    };
     programmeReadout.onSearch = [this](uint64_t epoch)
     {
         if (epoch == mixerTopologyEpoch) showProgrammeSearch();
@@ -5041,6 +5047,21 @@ uint32_t SystemControlView::bufferProfilePrefill(uint32_t frames, uint32_t nomin
     const auto required = juce::jmax(uint64_t(minimum), durationFrames);
     return automaticPrefillAtLeast(prefill, required);
 }
+// The UI retains the full endpoint allocation for diagnostics and route
+// identity. Only reserve and prefill decisions use a single render write.
+int AudioRecovery::outputWriteFrames(const juce::var& status)
+{
+    const auto capacity = status["renderBufferFrames"];
+    if (!capacity.isInt() || int(capacity) <= 0) return 0;
+    const auto mode = status["outputMode"], period = status["requestedOutputPeriodFrames"];
+    if ((mode != juce::var("shared") && mode != juce::var("shared-raw"))
+        || !period.isInt() || int(period) <= 0) return int(capacity);
+    return int(planWasapiRenderBuffer(false, uint32_t(int(period)), uint32_t(int(capacity))).burst);
+}
+static uint32_t outputBurstFrames(const OutputCapacity& capacity) noexcept
+{
+    return planWasapiRenderBuffer(capacity.exclusive, capacity.requestedPeriodFrames, capacity.bufferFrames).burst;
+}
 static uint32_t dailyOutputPeriodFloor(uint32_t sampleRate, bool precise)
 {
     // The 88.2 kHz precision path was stable on the test endpoint at 15 ms.
@@ -5140,11 +5161,13 @@ bool SystemControlView::applyDailyBufferProfile(std::optional<OutputCapacity> ch
     if (!capacity.supported || capacity.error || capacity.endpointId!=outputId || capacity.exclusive!=exclusive || capacity.raw!=raw
         || capacity.sampleRate!=hz || capacity.requestedFormat!=selectedOutputFormat() || capacity.requestedPeriodFrames!=frames || !capacity.bufferFrames)
         return refuse(outputPreparationError(capacity.error));
-    if (capacity.bufferFrames > dailyQuanta * transport::frames)
-        return refuse(juce::String::fromUTF8("实际输出缓冲 ") + juce::String(capacity.bufferFrames)
+    const auto burst = outputBurstFrames(capacity);
+    if (!burst) return refuse(juce::String::fromUTF8("设备分配的输出缓冲无法用于当前周期。"));
+    if (burst > dailyQuanta * transport::frames)
+        return refuse(juce::String::fromUTF8("单次输出需要 ") + juce::String(burst)
             + juce::String::fromUTF8(" 帧超过日常处理余量 ") + juce::String(dailyQuanta * transport::frames)
             + juce::String::fromUTF8(" 帧；请在设置中选择较小缓冲或更大处理余量。"));
-    const auto minimum=WasapiBackend::requiredPrefill(capacity.bufferFrames,inputHz,hz,highQualitySrc.getToggleState());
+    const auto minimum=WasapiBackend::requiredPrefill(burst,inputHz,hz,highQualitySrc.getToggleState());
     const uint32_t fill = minimum ? automaticPrefillAtLeast(prefill, juce::jmax(baseline, minimum)) : 0;
     if(!fill) return refuse(juce::String::fromUTF8("实际输出容量所需入口预填充超出范围。"));
     period.setSelectedId(int(frames),juce::dontSendNotification); reserve.setSelectedId(int(dailyQuanta),juce::dontSendNotification);
@@ -5225,6 +5248,7 @@ struct SystemControlView::DailyPreparation
     std::optional<PreparedSystemWiring> existingDailyWiring;
     juce::File session;
     std::optional<OrdinaryPlaybackDefaults> listenAfterPreparation;
+    WiringStart startIntent = WiringStart::check;
     juce::var previewedPreset;
     std::atomic<bool> cancelled{false}, complete{false};
 
@@ -5386,6 +5410,13 @@ void SystemControlView::DailyPreparation::run(const InputQuery& queryMix, const 
     if (!frames) for (const auto candidate : preparedOutput.periods)
         if (candidate >= minimumPeriod && candidate <= dailyQuanta * transport::frames && (!frames || candidate < frames))
             frames = candidate;
+    // On a fresh shared connection even the shortest normal engine period
+    // may exceed the initial reserve. Probe it while stopped so we can offer
+    // the measured requirement. Do not change the user's reserve here.
+    if (!frames && preserveSelectedBuffers && !requestedPeriod && selectedMode != 2)
+        for (const auto candidate : preparedOutput.periods)
+            if (candidate >= minimumPeriod && candidate <= transport::maximumReservedQuanta * transport::frames
+                && (!frames || candidate < frames)) frames = candidate;
     if (!frames || !contains(reserveChoices, int(dailyQuanta)))
         return refuse(juce::String::fromUTF8("所选模式没有能容纳于现有处理余量的日常缓冲；请在设置中明确配置。"), WiringRepair::period);
     if (!current()) return;
@@ -5413,9 +5444,11 @@ void SystemControlView::DailyPreparation::run(const InputQuery& queryMix, const 
         }
         return refuse(outputPreparationError(capacity.error), repair);
     }
-    if (capacity.bufferFrames > dailyQuanta * transport::frames)
+    const auto burst = outputBurstFrames(capacity);
+    if (!burst) return refuse(juce::String::fromUTF8("当前设备的输出周期超出可处理范围，请选择较短的周期。"), WiringRepair::period);
+    if (burst > dailyQuanta * transport::frames)
     {
-        const auto required = (uint64_t(capacity.bufferFrames) + transport::frames - 1) / transport::frames;
+        const auto required = (uint64_t(burst) + transport::frames - 1) / transport::frames;
         if (required <= transport::maximumReservedQuanta && contains(reserveChoices, int(required)))
             bufferAlternative = int(required);
         // Cross-rate exclusive streams can present successive device requests
@@ -5425,7 +5458,7 @@ void SystemControlView::DailyPreparation::run(const InputQuery& queryMix, const 
         const bool additionalBlock = capacity.exclusive && preparedInput.sampleRate != preparedOutput.sampleRate
             && suggested <= transport::maximumReservedQuanta && contains(reserveChoices, int(suggested));
         if (additionalBlock) bufferAlternative = int(suggested);
-        auto detail = juce::String::fromUTF8("实际输出缓冲 ") + juce::String(capacity.bufferFrames)
+        auto detail = juce::String::fromUTF8(burst == capacity.bufferFrames ? "实际输出缓冲 " : "单次输出需要 ") + juce::String(burst)
             + juce::String::fromUTF8(" 帧，当前处理余量 ") + juce::String(dailyQuanta * transport::frames)
             + juce::String::fromUTF8(" 帧不足。");
         if (additionalBlock)
@@ -5433,7 +5466,7 @@ void SystemControlView::DailyPreparation::run(const InputQuery& queryMix, const 
                 + juce::String(transport::frames) + juce::String::fromUTF8(" 帧。");
         return refuse(detail, WiringRepair::reserve);
     }
-    const auto minimumFill = WasapiBackend::requiredPrefill(capacity.bufferFrames, preparedInput.sampleRate, preparedOutput.sampleRate, qualitySrc);
+    const auto minimumFill = WasapiBackend::requiredPrefill(burst, preparedInput.sampleRate, preparedOutput.sampleRate, qualitySrc);
     const uint64_t durationFill = (uint64_t(preparedInput.sampleRate) * 4096u + 47999u) / 48000u;
     const auto requiredFill = juce::jmax(uint64_t(minimumFill), durationFill);
     fill = preserveSelectedBuffers && requestedPrefill ? uint32_t(requestedPrefill) : 0;
@@ -5537,15 +5570,19 @@ bool SystemControlView::adoptDailyPreparation(DailyPreparation& plan)
             wiringBufferAlternative = plan.bufferAlternative && juce::JSON::toString(preferences()) == plan.requestedPreferences
                 ? plan.bufferAlternative : 0;
             wiringOutputBufferShortage = repair == WiringRepair::reserve
-                && juce::JSON::toString(preferences()) == plan.requestedPreferences ? plan.capacity.bufferFrames : 0;
-            wiringReserveListenPlayback.reset();
-            if (repair == WiringRepair::reserve && wiringBufferAlternative && plan.wiring && plan.wiring->existingInputOnly
-                && plan.listenAfterPreparation)
+                && juce::JSON::toString(preferences()) == plan.requestedPreferences ? outputBurstFrames(plan.capacity) : 0;
+            wiringReserveListen.reset();
+            if (repair == WiringRepair::reserve && wiringBufferAlternative && plan.wiring && plan.listenAfterPreparation)
             {
                 const auto target = plan.wiring->binding.target.toWideCharPointer();
                 const auto& approved = *plan.listenAfterPreparation;
-                if (_wcsicmp(approved[0].c_str(), target) == 0 && _wcsicmp(approved[1].c_str(), target) == 0)
-                    wiringReserveListenPlayback = approved;
+                const bool console = _wcsicmp(approved[0].c_str(), target) == 0;
+                const bool media = _wcsicmp(approved[1].c_str(), target) == 0;
+                // Never add a Windows takeover to a buffer fix. Only resume a
+                // player-only connection or a pair Windows already uses.
+                if ((plan.startIntent == WiringStart::playerOnly && !plan.wiring->existingInputOnly && !console && !media)
+                    || (plan.startIntent == WiringStart::listen && plan.wiring->existingInputOnly && console && media))
+                    wiringReserveListen = ReserveListenChoice{approved, plan.startIntent, plan.preparedOutput.sampleRate};
             }
             wiringRepairNotice = notice;
             wiringRepairRevision = systemOutputBindingRevision;
@@ -5620,10 +5657,11 @@ bool SystemControlView::applyBufferProfile(BufferPreset preset, std::optional<Ou
         return refuse(juce::String::fromUTF8("设备或请求已变化，请重新准备。"));
     if (!capacity.supported || capacity.error || capacity.endpointId != requestedOutput
         || capacity.sampleRate != requestedRate || capacity.requestedFormat != selectedOutputFormat() || capacity.requestedPeriodFrames != plan.period
-        || capacity.exclusive != exclusive || capacity.raw != raw || !capacity.bufferFrames || capacity.bufferFrames > 8192
+        || capacity.exclusive != exclusive || capacity.raw != raw || !outputBurstFrames(capacity)
         || capacity.actualPeriodFrames != (exclusive ? capacity.bufferFrames : plan.period))
         return refuse(outputPreparationError(capacity.error));
-    const auto minimumFill = WasapiBackend::requiredPrefill(capacity.bufferFrames, requestedInputRate, requestedRate, highQualitySrc.getToggleState());
+    const auto burst = outputBurstFrames(capacity);
+    const auto minimumFill = WasapiBackend::requiredPrefill(burst, requestedInputRate, requestedRate, highQualitySrc.getToggleState());
     const bool compact = preset == BufferPreset::compactExclusive;
     const bool shortInputWait = preset == BufferPreset::shortInputWait;
     const bool largerInputBuffer = preset == BufferPreset::largerInputBuffer;
@@ -5632,13 +5670,13 @@ bool SystemControlView::applyBufferProfile(BufferPreset preset, std::optional<Ou
     {
         // The exact request was already checked above. Exclusive WASAPI can
         // align it to a different period; apply the limits to that capacity.
-        if (capacity.bufferFrames > plan.quanta * transport::frames || !minimumFill || minimumFill > plan.prefill)
+        if (burst > plan.quanta * transport::frames || !minimumFill || minimumFill > plan.prefill)
             return refuse(juce::String::fromUTF8("当前设备容量需要保留入口预填或更大的处理余量。"));
         fill = plan.prefill;
     }
     else if (compact)
     {
-        if (capacity.bufferFrames > plan.quanta * transport::frames || !minimumFill || minimumFill > plan.prefill
+        if (burst > plan.quanta * transport::frames || !minimumFill || minimumFill > plan.prefill
             || (requestedRate != requestedInputRate && capacity.actualPeriodFrames != plan.period))
             return refuse(juce::String::fromUTF8("设备实际缓冲或所需预填充超过独占紧凑档。请选择快速响应或较大余量。"));
         fill = plan.prefill;
@@ -5648,7 +5686,7 @@ bool SystemControlView::applyBufferProfile(BufferPreset preset, std::optional<Ou
         const uint64_t slack = (uint64_t(requestedRate)
             * (responsive ? 512u : preset == BufferPreset::intensive ? 2560u : 1280u) + 47999u) / 48000u;
         plan.quanta = juce::jmax(uint32_t((capacity.actualPeriodFrames + slack + transport::frames - 1u) / transport::frames),
-            (capacity.bufferFrames + transport::frames - 1u) / transport::frames);
+            (burst + transport::frames - 1u) / transport::frames);
         fill = minimumFill ? automaticPrefillAtLeast(prefill, juce::jmax(plan.prefill, minimumFill)) : 0;
     }
     if (plan.quanta > transport::maximumReservedQuanta || reserve.indexOfItemId(int(plan.quanta)) < 0 || !fill)
@@ -6719,7 +6757,8 @@ int SystemControlView::retainedOutputModeBuffer() const
     const auto& status = observed.routeStatus;
     const auto frames = status["sharedModeBufferFrames"];
     return status["sharedModeReady"].isBool() && bool(status["sharedModeReady"]) && frames.isInt()
-        && outputSwitchPeriodFits(uint32_t(int(frames)), uint32_t(rate.getSelectedId())) ? int(frames) : 0;
+        && outputSwitchPeriodFits(planWasapiRenderBuffer(false, uint32_t(period.getSelectedId()), uint32_t(int(frames))).burst,
+            uint32_t(rate.getSelectedId())) ? int(frames) : 0;
 }
 bool SystemControlView::eligibleWiringOutputEncoding(const OutputFormatMenuScan& scan, int item) const
 {
@@ -6789,17 +6828,18 @@ bool SystemControlView::livePrefillFits(int frames) const
     const auto& status = observed.routeStatus;
     const auto opened = readOpenWasapiOutput(status);
     const int quanta = reserve.getSelectedId();
-    return opened && opened->bufferFrames > 0 && supportedAudioSampleRate(opened->rate) && opened->rate == rate.getSelectedId()
+    const int burst = AudioRecovery::outputWriteFrames(status);
+    return opened && burst > 0 && supportedAudioSampleRate(opened->rate) && opened->rate == rate.getSelectedId()
         && opened->requestedPeriod > 0 && opened->requestedPeriod == period.getSelectedId()
         && quanta > 0 && status["workerReserveFrames"] == juce::var(quanta * int(transport::frames))
         && status["prefillFrames"] == juce::var(prefill.getSelectedId())
         && frames >= compatiblePrefillFrames && prefill.indexOfItemId(frames) >= 0 && frames != prefill.getSelectedId()
-        && outputSwitchPeriodFits(uint32_t(juce::jmax(opened->bufferFrames, opened->requestedPeriod)), uint32_t(opened->rate), frames);
+        && outputSwitchPeriodFits(uint32_t(juce::jmax(burst, opened->requestedPeriod)), uint32_t(opened->rate), frames);
 }
 bool SystemControlView::liveReserveFits(int quanta) const
 {
     const auto& status = observed.routeStatus;
-    const int capacity = int(status["renderBufferFrames"]);
+    const int burst = AudioRecovery::outputWriteFrames(status);
     const int hz = int(status["outputClientRate"]);
     const int requested = period.getSelectedId();
     const int current = reserve.getSelectedId();
@@ -6810,8 +6850,8 @@ bool SystemControlView::liveReserveFits(int quanta) const
         && status["prefillFrames"] == juce::var(prefill.getSelectedId())
         && supportedAudioSampleRate(hz) && hz == rate.getSelectedId()
         && requested > 0 && status["requestedOutputPeriodFrames"] == juce::var(requested)
-        && capacity > 0 && juce::jmax(capacity, requested) <= quanta * quantum
-        && outputSwitchPeriodFits(uint32_t(juce::jmax(capacity, requested)), uint32_t(hz));
+        && burst > 0 && juce::jmax(burst, requested) <= quanta * quantum
+        && outputSwitchPeriodFits(uint32_t(juce::jmax(burst, requested)), uint32_t(hz));
 }
 bool SystemControlView::liveOutputFormatRestoreFits(int hz, int frames, int quanta) const
 {
@@ -7944,10 +7984,17 @@ void SystemControlView::pollOutputSwitchProbe()
             notice = juce::String::fromUTF8("新模式实际采用的输出格式不同，原声路继续播放。");
             updateControls(); return;
         }
-        if (!outputSwitchPeriodFits(capacity.bufferFrames, capacity.sampleRate))
+        const auto burst = outputBurstFrames(capacity);
+        if (!burst)
         {
-            notice = juce::String::fromUTF8(requested.requestedMode ? "新模式的实际缓冲 " : "目标设备的实际缓冲 ")
-                + juce::String(capacity.bufferFrames)
+            notice = juce::String::fromUTF8("设备分配的 ") + juce::String(capacity.bufferFrames)
+                + juce::String::fromUTF8(" 帧缓冲无法用于该周期。原声路继续播放。");
+            updateControls(); return;
+        }
+        if (!outputSwitchPeriodFits(burst, capacity.sampleRate))
+        {
+            notice = juce::String::fromUTF8(requested.requestedMode ? "新模式单次输出 " : "目标设备单次输出 ")
+                + juce::String(burst)
                 + juce::String::fromUTF8(" 帧超出当前处理余量或入口预填充。原声路继续播放。");
             updateControls(); return;
         }
@@ -8414,7 +8461,7 @@ void SystemControlView::pollOutputSwitch()
             const bool changedFormatWithReserve = change.requestedReserve
                 && (change.previousRate != change.rate || change.previousPeriod != change.period);
             const bool bufferMatches = changedFormatWithReserve && !returned
-                ? outputSwitchPeriodFits(uint32_t(int(realized["renderBufferFrames"])), uint32_t(requestedRate))
+                ? outputSwitchPeriodFits(uint32_t(AudioRecovery::outputWriteFrames(realized)), uint32_t(requestedRate))
                 : realized["renderBufferFrames"] == previous["renderBufferFrames"]
                     && realized["actualPeriodFrames"] == previous["actualPeriodFrames"];
             const bool reserveMatches = !change.requestedReserve
@@ -8426,7 +8473,7 @@ void SystemControlView::pollOutputSwitch()
             const bool encodingMatches = changedEncoding
                 ? exactPcmEncoding(change.requestedEncoding, int(realized["outputValidBits"]),
                     int(realized["outputContainerBits"]), bool(realized["outputIsFloat"]))
-                    && outputSwitchPeriodFits(uint32_t(int(realized["renderBufferFrames"])), uint32_t(requestedRate))
+                    && outputSwitchPeriodFits(uint32_t(AudioRecovery::outputWriteFrames(realized)), uint32_t(requestedRate))
                 : realized["outputValidBits"] == previous["outputValidBits"]
                     && realized["outputContainerBits"] == previous["outputContainerBits"] && realized["outputIsFloat"] == previous["outputIsFloat"];
             const auto& destination = returned ? change.previous : change.target;
@@ -14352,7 +14399,7 @@ juce::var SystemControlView::outputSwitchIntegration(const juce::File& file, con
         v.recordNextTransportTiming = retryExistingInput;
         v.setSize(1040, 720);
         v.showSystemWiring();
-        if (!v.startSystemWiringPreparation(true))
+        if (!v.startSystemWiringPreparation(WiringStart::listen))
         { report->setProperty("error", "Unable to start checking the existing system input. " + v.notice); return result; }
         if (!await([&] { return !v.wiringPreparationJob; }, 15000) || !v.processingOnlyRestartWiring || !v.ownsRoute())
         { report->setProperty("error", "Existing-input wiring did not reach processing. " + v.notice); return result; }
@@ -16872,6 +16919,23 @@ juce::var SystemControlView::inputTestControlsChecks(const juce::File& evidence)
     reserveFault->setProperty("requestedOutputFormat", reserveRequest["outputFormat"]);
     reserveFault->setProperty("requestedOutputPeriodFrames", reserveRequest["periodFrames"]);
     reserveFault->setProperty("workerReserveFrames", view.reserve.getSelectedId() * int(transport::frames));
+    {
+        auto large = view.observed.routeStatus.clone();
+        auto* fault = large.getDynamicObject();
+        fault->setProperty("outputMode", "shared");
+        fault->setProperty("requestedOutputPeriodFrames", 3840);
+        fault->setProperty("renderBufferFrames", 8448);
+        fault->setProperty("workerReserveFrames", 3840);
+        check("a shared reserve repair asks for one bounded write, not the full allocation",
+            AudioRecovery::outputReserveTooSmall(large) && AudioRecovery::outputWriteFrames(large) == 4096
+                && AudioRecovery::describe(large).action.contains("4096"));
+        fault->setProperty("outputMode", "shared-raw");
+        fault->setProperty("workerReserveFrames", 4096);
+        check("adequate shared RAW reserve does not mask a different startup fault",
+            !AudioRecovery::outputReserveTooSmall(large) && AudioRecovery::outputWriteFrames(large) == 4096);
+        fault->setProperty("outputMode", "exclusive");
+        check("the shared write policy never applies to exclusive packets", AudioRecovery::outputWriteFrames(large) == 8448);
+    }
     view.updateControls();
     const auto storedRequest = juce::JSON::toString(reserveRequest);
     const bool reserveOffered = view.feedback.getTitle() == juce::String::fromUTF8("调整处理余量");
@@ -17173,6 +17237,13 @@ juce::var SystemControlView::inputTestIntegrationChecks(const juce::File& input,
     const bool isolatedQuietOutput = quietOutputProbe && !existingWindowsInput;
     const bool unwiredOutputProbe = settings["unwiredOutputProbe"] == juce::var(true);
     if (settings.hasProperty("unwiredOutputProbe") && (!unwiredOutputProbe || !isolatedQuietOutput)) return result;
+    const bool silentPlayer = settings.hasProperty("silentPlayerWiringProbe");
+    const bool sharedSilentPlayer = silentPlayer && requestedOutputMode == "shared";
+    const bool firstPlayerSetup = settings.hasProperty("silentPlayerFirstSetup");
+    if (firstPlayerSetup && (!sharedSilentPlayer || settings["silentPlayerFirstSetup"] != juce::var(true))) return result;
+    if (silentPlayer && (!settings["silentPlayerWiringProbe"].isBool() || !bool(settings["silentPlayerWiringProbe"])
+        || !isolatedQuietOutput || unwiredOutputProbe || directInputTestProbe || liveProbe || compactBufferProbe
+        || bool(settings["integerDither"]) || bool(settings["holdDirectOutput"]))) return result;
     const bool probeMode = requestedOutputMode == "shared"
         || (requestedOutputMode == "exclusive" && (liveProbe || compactBufferProbe || existingWindowsInput || isolatedQuietOutput))
         || (requestedOutputMode == "shared-raw" && existingWindowsInput);
@@ -17341,7 +17412,7 @@ juce::var SystemControlView::inputTestIntegrationChecks(const juce::File& input,
         || (deadlineRecoveryProbe && !existingWindowsInput)
         || (isolatedQuietOutput && (settings["outputBackend"] != juce::var("wasapi") || settings["sourceMode"] != juce::var("loopback")
             || settings["sourceId"].toString().equalsIgnoreCase(settings["outputId"].toString()) || liveFaderSweepProbe))
-        || ((deadlineRecoveryProbe || quietOutputProbe) && (requestedOutputMode != "exclusive"
+        || ((deadlineRecoveryProbe || quietOutputProbe) && ((!sharedSilentPlayer && requestedOutputMode != "exclusive")
             || liveProbe || programmeBeforeStop || saveWhileInputTestRunning || refreshSessionsWhileRunning)))
         return result;
     settings.getDynamicObject()->setProperty("recentSessions", juce::Array<juce::var>{});
@@ -17410,6 +17481,106 @@ juce::var SystemControlView::inputTestIntegrationChecks(const juce::File& input,
         if (!silentFixture || !gain || *gain > -30)
         { report->setProperty("error", "Isolated silence guidance requires the requested silent graph and conservative output gain."); return result; }
         view.setSize(1040, 720); view.addToDesktop(0); view.setVisible(true);
+        if (silentPlayer)
+        {
+            // This path never sends a test tone or unmutes a control. A separate,
+            // silent player clocks a non-default loopback endpoint.
+            report->setProperty("scope", "Silent player button, checked loopback, physical WASAPI start and stop. No Windows takeover or acoustic measurement.");
+            const auto target = settings["sourceId"].toString(), sink = settings["outputId"].toString();
+            const auto outputRate = int(settings["sampleRate"]);
+            if (outputRate <= 0 || !supportedAudioSampleRate(outputRate)) return result;
+            const auto outputAllowed = [&] { return sharedSilentPlayer || !view.ordinaryDefaultUses(sink); };
+            const auto await = [&](auto predicate, uint64_t duration)
+            {
+                const auto until = GetTickCount64() + duration;
+                while (!predicate() && GetTickCount64() < until) { view.timerCallback(); waitTick(); }
+                return predicate();
+            };
+            if (!view.wiringMasterMuted() || *gain > -42 || !await([&] { return !view.deviceQueriesPending()
+                && !view.endpointChangesPending && !view.defaultRolesPending; }, 6000)
+                || !confirmedOrdinaryPlayback(view.defaultOutputs, false) || view.ordinaryDefaultUses(target)
+                || !outputAllowed() || view.ownsRoute() || view.defaultLease.active()) return result;
+            if (firstPlayerSetup)
+            {
+                // Restore the initial controls on this isolated, double-muted
+                // view. The device and signal guards above still apply.
+                view.rate.setSelectedId(0, juce::dontSendNotification);
+                view.period.setSelectedId(0, juce::dontSendNotification);
+                view.reserve.setSelectedId(7, juce::dontSendNotification);
+                view.prefill.setSelectedId(2048, juce::dontSendNotification);
+            }
+            view.showSystemWiring();
+            if (!view.systemWiring || view.inspection != Inspection::wiring) return result;
+            auto& panel = *view.systemWiring;
+            auto& key = panel.playerOnly;
+            const auto offered = [&] { return key.isShowing() && key.isEnabled(); };
+            const auto selected = [&] { return view.configuration()["sourceId"] == settings["sourceId"]
+                && view.configuration()["outputId"] == settings["outputId"] && view.wiringMasterMuted()
+                && view.configuration()["outputMode"] == settings["outputMode"]
+                && !view.ordinaryDefaultUses(target) && outputAllowed(); };
+            if (!await([&] { return offered() || (panel.prepare.isShowing() && panel.prepare.isEnabled()
+                && !view.deviceQueriesPending()); }, 5000) || !selected())
+            { report->setProperty("error", panel.status.getText()); return result; }
+            report->setProperty("direct", offered());
+            if (!offered())
+            {
+                // A system-default destination that cannot be confirmed as
+                // physical may require the two-step preparation instead.
+                panel.prepare.onClick();
+                if (!await([&] { return !view.wiringPreparationJob; }, 12000)
+                    || !view.preparedSystemWiringCurrent() || !selected() || !offered())
+                { report->setProperty("error", panel.status.getText()); return result; }
+            }
+            key.grabKeyboardFocus();
+            report->setProperty("playerKey", key.getButtonText());
+            report->setProperty("preview", view.systemWiring->status.getText());
+            key.triggerClick();
+            if (firstPlayerSetup)
+            {
+                const bool offeredRepair = await([&] { return view.ownsRoute()
+                    || (panel.repair.isShowing() && panel.repair.isEnabled()); }, 10000);
+                report->setProperty("repair", panel.repair.getButtonText());
+                report->setProperty("repairStatus", panel.status.getText());
+                report->setProperty("reserveBefore", view.reserve.getSelectedId());
+                report->setProperty("repairImage", view.screenshot(evidence.getChildFile("player-reserve.png")).isEmpty());
+                if (!offeredRepair || view.ownsRoute() || view.wiringPreparationJob || view.takeoverRequested
+                    || view.defaultLease.active() || view.reserve.getSelectedId() != 7 || !selected()
+                    || !view.canListenAfterWiringReserveRepair()
+                    || view.wiringReserveListen->intent != WiringStart::playerOnly
+                    || !panel.repair.getButtonText().contains(juce::String::fromUTF8("只接播放器")))
+                {
+                    if (view.ownsRoute()) view.requestRouteStop();
+                    report->setProperty("error", "No confirmed player-only reserve action.");
+                    return result;
+                }
+                panel.repair.triggerClick();
+            }
+            const bool started = await([&] { return view.ownsRoute(); }, 12000);
+            const auto minFrames = (firstPlayerSetup ? 8 : 3) * outputRate;
+            const bool received = started && await([&] { return !view.ownsRoute()
+                || juce::int64(view.observed.routeStatus["srcFramesRendered"]) >= minFrames; }, 12000);
+            const auto status = view.observed.routeStatus.clone();
+            const bool silent = received && view.audioRunning() && view.processingOnlyInputPlayback
+                && view.processingOnlyInputPlayback->target == target && status["sourceId"] == settings["sourceId"]
+                && status["outputId"] == settings["outputId"] && status["outputMode"] == settings["outputMode"]
+                && int(status["outputClientRate"]) == outputRate && bool(status["renderEverStarted"])
+                && juce::int64(status["srcFramesRendered"]) >= minFrames
+                && (!firstPlayerSetup || (view.reserve.getSelectedId() > 7 && view.prefill.getSelectedId() == 2048
+                    && int(status["workerReserveFrames"]) == view.reserve.getSelectedId() * int(transport::frames)))
+                && status.hasProperty("renderSignalEnergy") && double(status["renderSignalEnergy"]) == 0
+                && status.hasProperty("renderSamplePeak") && double(status["renderSamplePeak"]) == 0
+                && status.hasProperty("renderEncodedSignalFrames") && juce::int64(status["renderEncodedSignalFrames"]) == 0
+                && !view.takeoverRequested && !view.defaultLease.active() && view.inspection == Inspection::none;
+            report->setProperty("started", started);
+            report->setProperty("route", status);
+            report->setProperty("notice", view.notice);
+            if (view.ownsRoute()) view.requestRouteStop();
+            const bool cleaned = await([&] { return !view.ownsRoute(); }, 20000)
+                && view.observed.cleanupComplete && view.defaultLease.canClose();
+            report->setProperty("cleanupComplete", cleaned);
+            report->setProperty("passed", silent && cleaned);
+            return result;
+        }
     }
     if(liveProbe)
     {
@@ -18395,7 +18566,7 @@ juce::var SystemControlView::inputTestIntegrationChecks(const juce::File& input,
                 if (active) view.onPowerPressed(true);
                 const bool interlocked = active && !view.canClose() && !panel.prepare.isEnabled() && !panel.listen.isEnabled()
                     && !panel.connectAndListen.isEnabled() && !panel.repair.isEnabled()
-                    && !view.startSystemWiringPreparation(true) && unchanged();
+                    && !view.startSystemWiringPreparation(WiringStart::listen) && unchanged();
                 const bool escaped = active && view.keyPressed({juce::KeyPress::escapeKey, 0, 0});
                 const bool stopped = await([&] { return !view.speakerSignal.active(); }, 5000);
                 const auto first = view.speakerSignal.poll();
@@ -26196,9 +26367,9 @@ bool SystemControlView::preparedSystemWiringCurrent() const
     return available(binding.capture, binding.sourceMode == "capture" ? EndpointFlow::capture : EndpointFlow::render)
         && available(binding.target, EndpointFlow::render) && available(binding.physical, EndpointFlow::render);
 }
-bool SystemControlView::canCheckAndListen() const
+bool SystemControlView::canCheckAndListen(WiringStart intent) const
 {
-    if (inspection != Inspection::wiring || !systemWiring || systemWiring->outputFormatControlsVisible()
+    if (intent == WiringStart::check || inspection != Inspection::wiring || !systemWiring || systemWiring->outputFormatControlsVisible()
         || !systemWiringEditable() || deviceQueriesPending() || preparedSystemWiringCurrent()
         || !systemWiring->prepare.isEnabled() || currentWiringRepair() != WiringRepair::none) return false;
     const auto index = source.getSelectedId() - 1;
@@ -26206,24 +26377,29 @@ bool SystemControlView::canCheckAndListen() const
     const auto& input = endpoints[size_t(index)];
     const auto target = input.flow == EndpointFlow::capture ? wiringPlaybackTarget : juce::String(input.id.c_str());
     const auto scope = ordinaryPlaybackAtIngress(defaultOutputs, defaultRolesPending, target);
-    if (scope.any()) return confirmedOrdinaryPlayback(defaultOutputs, defaultRolesPending).has_value();
+    if (scope.any()) return intent == WiringStart::listen && confirmedOrdinaryPlayback(defaultOutputs, defaultRolesPending).has_value();
     const auto outputIndex = output.getSelectedId() - 1;
     if (!juce::isPositiveAndBelow(outputIndex, int(endpoints.size()))) return false;
     const auto& physical = endpoints[size_t(outputIndex)];
     if (physical.id.empty() || physical.flow != EndpointFlow::render || !physical.hardwareBacked) return false;
     const auto original = confirmedOrdinaryPlayback(defaultOutputs, defaultRolesPending);
+    // Only a Windows connection needs a proven physical handback destination.
+    // A player leaves both existing roles alone, even when another USB DAC
+    // uses a custom bus. Still demand a known, live destination for each role.
+    const bool player = intent == WiringStart::playerOnly;
     return original && std::all_of(original->begin(), original->end(), [&](const auto& id)
     {
-        if (confirmedIngressPlaybackIds.contains(juce::String(id.c_str()), true)) return false;
+        if (!player && confirmedIngressPlaybackIds.contains(juce::String(id.c_str()), true)) return false;
         return std::any_of(endpoints.begin(), endpoints.end(), [&](const auto& endpoint)
         {
-            return endpoint.flow == EndpointFlow::render && endpoint.hardwareBacked && !endpoint.name.empty()
+            return endpoint.flow == EndpointFlow::render && (player || endpoint.hardwareBacked) && !endpoint.name.empty()
                 && _wcsicmp(endpoint.id.c_str(), id.c_str()) == 0;
         });
     });
 }
-bool SystemControlView::startSystemWiringPreparation(bool listenAfter)
+bool SystemControlView::startSystemWiringPreparation(WiringStart intent)
 {
+    const bool listenAfter = intent != WiringStart::check;
     if (speakerSignal.active()) return false;
     recordEndpointChanges(endpointNotifications.consumeChanges(), GetTickCount64());
     if (deviceQueriesPending())
@@ -26240,7 +26416,7 @@ bool SystemControlView::startSystemWiringPreparation(bool listenAfter)
     std::optional<OrdinaryPlaybackDefaults> approvedPlayback;
     if (listenAfter)
     {
-        if (!canCheckAndListen()) return false;
+        if (!canCheckAndListen(intent)) return false;
         approvedPlayback = confirmedOrdinaryPlayback(defaultOutputs, defaultRolesPending);
         defaultOutputs = defaultRoleQuery();
         defaultRolesPending = false;
@@ -26259,6 +26435,7 @@ bool SystemControlView::startSystemWiringPreparation(bool listenAfter)
     job->wiring = binding;
     job->session = session;
     job->listenAfterPreparation = std::move(approvedPlayback);
+    job->startIntent = intent;
     if (listenAfter && session != juce::File{} && savedProcessingSession.isObject())
         job->previewedPreset = savedProcessingSession;
     return startDevicePreparation(std::move(job));
@@ -26452,18 +26629,47 @@ void SystemControlView::pollWiringPreparation()
         const auto selectedSession = job->session == juce::File() ? session : job->session;
         const bool prepared = completeSystemWiringPreparation(*job->wiring, selectedSession, job->selectedMode, std::move(job->capacity));
         if (safe && prepared && job->listenAfterPreparation)
-            listenAfterWiringCheck(job->wiring->binding.target, *job->listenAfterPreparation);
+            listenAfterWiringCheck(job->wiring->binding.target, *job->listenAfterPreparation, job->startIntent);
     }
     else if (systemWiring && isShowing()) systemWiring->focusNextControl();
 }
-void SystemControlView::listenAfterWiringCheck(const juce::String& target, const OrdinaryPlaybackDefaults& approvedPlayback)
+void SystemControlView::listenAfterWiringCheck(const juce::String& target, const OrdinaryPlaybackDefaults& approvedPlayback,
+                                               WiringStart intent)
 {
-    if (inspection != Inspection::wiring || !systemWiringEditable() || !start.isEnabled()
+    if (intent == WiringStart::check || inspection != Inspection::wiring || !systemWiringEditable() || !start.isEnabled()
         || !preparedSystemWiringCurrent() || preparedSystemWiring->binding.target != target) return;
-    defaultOutputs = defaultRoleQuery();
+    const auto expectedTarget = target;
+    const auto revision = systemOutputBindingRevision;
+    const auto query = defaultRoleQuery;
+    const juce::Component::SafePointer<SystemControlView> safe(this);
+    auto current = query();
+    if (!safe || revision != systemOutputBindingRevision || inspection != Inspection::wiring
+        || !systemWiringEditable() || !start.isEnabled() || !preparedSystemWiringCurrent()
+        || preparedSystemWiring->binding.target != expectedTarget) return;
+    defaultOutputs = std::move(current);
     defaultRolesPending = false;
-    if (sameOrdinaryPlayback(approvedPlayback, confirmedOrdinaryPlayback(defaultOutputs, false)))
+    if (intent == WiringStart::playerOnly)
     {
+        const auto changes = endpointNotifications.consumeChanges();
+        recordEndpointChanges(changes, GetTickCount64());
+        if (deviceQueriesPending() || speakerSignal.active()
+            || (changes & (EndpointNotifications::deviceListChanged | EndpointNotifications::streamConfigurationChanged)))
+        {
+            notice = juce::String::fromUTF8("设备已变化，请重新核对播放器接线。");
+            updateControls();
+            return;
+        }
+    }
+    if (sameOrdinaryPlayback(approvedPlayback, confirmedOrdinaryPlayback(defaultOutputs, false))
+        && (intent != WiringStart::playerOnly || !ordinaryDefaultUses(expectedTarget)))
+    {
+        // A player request can never fall through to Windows takeover. Keep
+        // the selected entry for the guide without acquiring a default lease.
+        if (intent == WiringStart::playerOnly)
+        {
+            startProcessingOnly();
+            return;
+        }
         // Reuse the admitted start, including the guardian's role comparison
         // immediately before a prepared connection can change Windows output.
         chooseSystemOutput();
@@ -26492,7 +26698,7 @@ std::optional<SystemControlView::PreparedSystemWiring> SystemControlView::beginS
     wiringCheckedRates.clear();
     wiringBufferAlternative = 0;
     wiringOutputBufferShortage = 0;
-    wiringReserveListenPlayback.reset();
+    wiringReserveListen.reset();
     if (preferencesFile != juce::File() && !savePreferences())
     {
         notice += juce::String::fromUTF8(" 请先恢复设置写入，再准备接线。");
@@ -27295,6 +27501,52 @@ void SystemControlView::onPowerPressed(bool fromWiringListen)
         chooseSystemOutput();
     }
 }
+void SystemControlView::startProcessingOnly()
+{
+    if (ownsRoute() || !systemOutputReady() || speakerSignal.active()
+        || (systemRecoveryEpoch && systemRecoveryEpoch->deadline)) return;
+    cancelLoginConnection();
+    juce::Component::SafePointer<SystemControlView> safe(this);
+    const auto currentPrepared = preparedSystemWiringCurrent()
+        ? preparedSystemWiring : std::nullopt;
+    const auto scope = currentPrepared ? ordinaryPlaybackAtIngress(defaultOutputs, defaultRolesPending,
+        currentPrepared->binding.target) : OrdinaryPlaybackAtIngress{};
+    const bool alreadyRouted = scope.any();
+    // Same validated start executor, deliberately without asking
+    // the guardian to take over Windows output for this one start.
+    // Keep the stopped preparation until the executor acquires a
+    // route. A failed launch leaves the same wiring ready to retry.
+    systemOutputReadyAction();
+    if (safe && safe->ownsRoute() && safe->observed.phase != RouteProcess::Phase::faulted)
+    {
+        if (safe->preparedSystemWiring)
+        {
+            safe->preparedSystemWiring.reset();
+            safe->systemWiringRequiresPreparation = true;
+        }
+        if (currentPrepared)
+        {
+            safe->processingOnlyInputPlayback = currentPrepared->binding;
+            if (alreadyRouted)
+            {
+                safe->processingOnlyRestartWiring = currentPrepared;
+                safe->processingOnlyRestartWiring->owner = safe->observed.processId;
+                safe->processingOnlyRestartWiring->ownerCreated = safe->observed.ownerCreated;
+            }
+            safe->returnAfterPreparedWiring = safe->inspection == Inspection::wiring;
+        }
+        safe->notice = alreadyRouted ? juce::String::fromUTF8("仅启动处理 · 沿用已指向入口的 Windows 声音")
+            : currentPrepared ? juce::String::fromUTF8("播放器输出请选择「")
+                + playbackDeviceName(currentPrepared->binding.target.toWideCharPointer(), safe->endpoints)
+                + juce::String::fromUTF8("」。Windows 默认输出不变。")
+            : juce::String::fromUTF8("播放器接线：将播放器输出设为虚拟播放端。");
+        if (scope.partial())
+            safe->notice = scope.listenCaption() + juce::String::fromUTF8(" · ")
+                + otherPlaybackDestination(scope, safe->defaultOutputs, safe->endpoints,
+                    safe->mode.getSelectedId() == 2 && currentPrepared ? currentPrepared->binding.physical : juce::String());
+        safe->updateControls();
+    }
+}
 void SystemControlView::chooseSystemOutput(bool showChoices)
 {
     if (systemSuspended) return;
@@ -27385,43 +27637,7 @@ void SystemControlView::chooseSystemOutput(bool showChoices)
             if (manual)
             {
                 if (safe->ownsRoute()) { rejected(); return; }
-                const auto currentPrepared = safe->preparedSystemWiringCurrent()
-                    ? safe->preparedSystemWiring : std::nullopt;
-                const auto scope = currentPrepared ? ordinaryPlaybackAtIngress(safe->defaultOutputs, safe->defaultRolesPending,
-                    currentPrepared->binding.target) : OrdinaryPlaybackAtIngress{};
-                const bool alreadyRouted = scope.any();
-                // Same validated start executor, deliberately without asking
-                // the guardian to take over Windows output for this one start.
-                // Keep the stopped preparation until the executor acquires a
-                // route. A failed launch leaves the same wiring ready to retry.
-                safe->systemOutputReadyAction();
-                if (safe && safe->ownsRoute() && safe->observed.phase != RouteProcess::Phase::faulted)
-                {
-                    if (safe->preparedSystemWiring)
-                    {
-                        safe->preparedSystemWiring.reset();
-                        safe->systemWiringRequiresPreparation = true;
-                    }
-                    if (currentPrepared)
-                    {
-                        safe->processingOnlyInputPlayback = currentPrepared->binding;
-                        if (alreadyRouted)
-                        {
-                            safe->processingOnlyRestartWiring = currentPrepared;
-                            safe->processingOnlyRestartWiring->owner = safe->observed.processId;
-                            safe->processingOnlyRestartWiring->ownerCreated = safe->observed.ownerCreated;
-                        }
-                        safe->returnAfterPreparedWiring = safe->inspection == Inspection::wiring;
-                    }
-                    safe->notice = juce::String::fromUTF8(alreadyRouted
-                        ? "仅启动处理 · 沿用已指向入口的 Windows 声音"
-                        : "播放器接线：将播放器输出设为虚拟播放端。");
-                    if (scope.partial())
-                        safe->notice = scope.listenCaption() + juce::String::fromUTF8(" · ")
-                            + otherPlaybackDestination(scope, safe->defaultOutputs, safe->endpoints,
-                                safe->mode.getSelectedId() == 2 && currentPrepared ? currentPrepared->binding.physical : juce::String());
-                    safe->updateControls();
-                }
+                safe->startProcessingOnly();
                 return;
             }
             if (reuse && (!shortcut || safe->systemOutputBindingRevision != bindingRevision
@@ -29307,6 +29523,10 @@ juce::String SystemControlView::nextAction(const SessionFileObservation& preset)
     if (preparedSystemWiringCurrent())
     {
         const auto scope = ordinaryPlaybackAtIngress(defaultOutputs, defaultRolesPending, preparedSystemWiring->binding.target);
+        if (inspection == Inspection::wiring && !scope.any() && systemWiring && systemWiring->playerOnly.isVisible()
+            && systemWiring->playerOnly.isEnabled() && systemWiring->listen.isVisible())
+            return juce::String::fromUTF8("接线已准备，选「") + systemWiring->playerOnly.getButtonText()
+                + juce::String::fromUTF8("」或「") + systemWiring->listen.getButtonText() + juce::String::fromUTF8("」。");
         const auto action = inspection == Inspection::wiring || scope.partial() ? scope.listenCaption()
             : juce::String::fromUTF8("启动处理");
         return juce::String::fromUTF8("接线已准备，按「") + action + juce::String::fromUTF8("」。");
@@ -33477,6 +33697,27 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
                 check("selection only ignores a stale press after a round trip and accepts a fresh one",
                     hit && staleRejected && presses == 1);
                 key.onClick = old;
+                auto& player = panel.playerOnly;
+                const auto normal = panel.status.getText();
+                player.grabKeyboardFocus();
+                dispatch();
+                const auto playerCue = player.getBounds().expanded(3);
+                const bool playerFocus = player.hasKeyboardFocus(false) && panel.nextControlCueBounds() == playerCue
+                    && panel.status.getText().contains("Virtual playback")
+                    && panel.status.getText().contains(juce::String::fromUTF8("默认输出不变"))
+                    && !panel.status.getText().contains(juce::String::fromUTF8("切换默认输出"))
+                    && choosing.screenshot(evidence.getChildFile("first-player-focus.png")).isEmpty();
+                const auto playerAction = player.onClick;
+                int playerPresses = 0;
+                player.onClick = [&] { ++playerPresses; };
+                player.triggerClick();
+                panel.connectAndListen.grabKeyboardFocus();
+                dispatch();
+                const bool restored = panel.status.getText() == normal && normal.contains(juce::String::fromUTF8("接通 Windows 会切换默认输出"))
+                    && panel.nextControlCueBounds() == panel.connectAndListen.getBounds().expanded(3);
+                player.onClick = playerAction;
+                check("focus previews only the player destination and a cancelled keyboard press cannot start either path",
+                    playerFocus && restored && playerPresses == 0 && !choosing.installedIngressScan && !choosing.ownsRoute());
                 choosing.setVisible(false); choosing.removeFromDesktop();
             }
             const auto slots = [&]
@@ -33769,7 +34010,7 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
             shortcut.installedIngressQuery = [pair] { return pair; };
             panel.findInput.onClick();
             panel.listen.onClick();
-            check("a sole entry above the current hardware previews a single explicit Windows connection without selecting or starting",
+            check("a sole entry previews an explicit Windows connection without selecting or starting",
                 panel.usesInlineRoute() && panel.showsConnectionPreview() && !panel.chain.isVisible()
                 && panel.input.getTextWhenNothingSelected() == "Virtual playback"
                 && panel.physical.getTextWhenNothingSelected() == "Actual headphones"
@@ -33783,10 +34024,27 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
                 && panel.stopPlaybackPolicy.getBottom() < panel.input.getY() - 28
                 && panel.status.getRight() < action.getX() && panel.nextControlCueBounds() == action.expanded(3)
                 && !panel.prepare.isVisible() && !panel.findInput.isVisible() && !panel.listen.isVisible()
-                && panel.status.getText().contains(juce::String::fromUTF8("将切换 Windows 常规与媒体播放"))
+                && panel.status.getText().contains(juce::String::fromUTF8("接通 Windows 会切换默认输出"))
+                && panel.connectAndListen.getTooltip().contains(juce::String::fromUTF8("常规与媒体播放"))
                 && panel.status.getText().contains("30 dB") && !shortcut.installedIngressScan && !shortcut.ownsRoute()
                 && juce::JSON::toString(shortcut.preferences()) == unconfigured
                 && shortcut.screenshot(evidence.getChildFile("first-windows-connect.png")).isEmpty());
+            const auto playerKey = panel.playerOnly.getBounds();
+            const bool separate = panel.playerOnly.isVisible() && panel.playerOnly.isEnabled()
+                && panel.playerOnly.getWantsKeyboardFocus() && panel.playerOnly.getTooltip().contains("Virtual playback")
+                && panel.playerOnly.getTitle().contains(juce::String::fromUTF8("默认输出不变"))
+                && !playerKey.intersects(panel.status.getBounds().expanded(10, 4)) && !playerKey.intersects(action.expanded(3))
+                && !playerKey.intersects(panel.selectOnly.getBounds()) && panel.getComponentAt(playerKey.getCentre()) == &panel.playerOnly;
+            panel.playerOnly.onClick();
+            const bool playerChecking = shortcut.installedIngressScan && shortcut.installedIngressScan->playerOnly
+                && !shortcut.installedIngressScan->connectWindows && shortcut.installedIngressScan->listenAfterChoice
+                && !panel.playerOnly.isVisible() && !panel.connectAndListen.isVisible() && panel.cancelPreparation.isVisible();
+            if (playerChecking) panel.cancelPreparation.onClick();
+            check("a player request previews the exact playback endpoint and cancels without selecting devices or touching Windows",
+                separate && playerChecking && !shortcut.installedIngressScan && !shortcut.wiringPreparationJob
+                && !shortcut.source.getSelectedId() && !shortcut.output.getSelectedId() && !shortcut.ownsRoute()
+                && !shortcut.takeoverRequested && !shortcut.defaultLease.active() && panel.playerOnly.isVisible()
+                && panel.playerOnly.getBounds() == playerKey && juce::JSON::toString(shortcut.preferences()) == unconfigured);
             check("the first preview can identify its exact physical output before committing either device",
                 panel.speakerCheck.isVisible() && panel.speakerCheck.endpoint() == "guidance-dac"
                 && !panel.speakerCheck.getBounds().intersects(panel.formatSettings.getBounds())
@@ -34184,7 +34442,8 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
         }
         // The synthetic endpoints never enter the live backend. Stop at the
         // asynchronous client check, before its result could request a lease.
-        for (bool changeRoles : {false, true})
+        for (const bool player : {false, true})
+        for (const bool changeRoles : {false, true})
         {
             auto owner = std::unique_ptr<SystemControlView>(new SystemControlView(false, false, false, {}, manualCatalog));
             auto& connect = *owner;
@@ -34218,14 +34477,15 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
             connect.requestedOutputRateScan.reset();
             connect.rate.clear(juce::dontSendNotification); connect.period.clear(juce::dontSendNotification);
             connect.updateControls();
-            if (!changeRoles)
+            if (!changeRoles && !player)
                 check("choosing a different DAC and saved sound keeps the stopped preview, original restore destination and exact gain",
                     stable && !connect.feedback.isVisible() && panel.connectAndListen.isVisible() && panel.connectAndListen.getBounds() == action
                     && panel.status.getText().contains("-18.25 dB") && panel.status.getText().contains("Actual headphones")
                     && connect.offeredIngressOutput == "another-dac" && !connect.source.getSelectedId()
                     && !connect.ownsRoute() && !connect.installedIngressScan
                     && connect.screenshot(evidence.getChildFile("first-windows-different-dac.png")).isEmpty());
-            panel.connectAndListen.onClick();
+            if (player) panel.playerOnly.onClick();
+            else panel.connectAndListen.onClick();
             const auto until = GetTickCount64() + 3000;
             while (connect.installedIngressScan && !connect.installedIngressScan->waitingForFormats && GetTickCount64() < until)
             { dispatch(); connect.pollInstalledIngressScan(); }
@@ -34234,11 +34494,14 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
             connect.pollInstalledIngressScan();
             const auto job = connect.wiringPreparationJob;
             if (changeRoles)
-                check("changing a role after binding blocks the pending Windows connection before client preparation",
+                check(player ? "changing a role after binding cancels player listening without switching Windows"
+                             : "changing a role after binding blocks the pending Windows connection before client preparation",
                     bound && !job && !connect.installedIngressScan && !connect.ownsRoute() && !connect.takeoverRequested);
             else
-                check("one approved connection reaches format checking with the exact DAC, receiver, preset and original Windows roles",
+                check(player ? "the independent player request survives entry discovery and format checks without a takeover request"
+                             : "one approved connection reaches format checking with the exact DAC, receiver, preset and original Windows roles",
                     bound && job && job->listenAfterPreparation && job->wiring && job->session == savedSound
+                    && job->startIntent == (player ? WiringStart::playerOnly : WiringStart::listen) && !connect.takeoverRequested
                     && job->wiring->binding.capture == "guidance-capture" && job->wiring->binding.target == "guidance-playback"
                     && job->wiring->binding.physical == "another-dac" && (*job->listenAfterPreparation)[0] == L"guidance-dac"
                     && (*job->listenAfterPreparation)[1] == L"guidance-dac" && panel.cancelPreparation.isVisible()
@@ -36257,8 +36520,8 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
                 const juce::ScopedValueSetter<int> choice(view.wiringBufferAlternative, previousReserve + 1);
                 const juce::ScopedValueSetter<juce::String> repairNotice(view.wiringRepairNotice, "Reserve query");
                 const juce::ScopedValueSetter<juce::String> noticeScope(view.notice, view.wiringRepairNotice);
-                const juce::ScopedValueSetter<std::optional<OrdinaryPlaybackDefaults>> approval(view.wiringReserveListenPlayback,
-                    OrdinaryPlaybackDefaults{L"guidance-playback", L"guidance-playback"});
+                const juce::ScopedValueSetter<std::optional<ReserveListenChoice>> approval(view.wiringReserveListen,
+                    ReserveListenChoice{{L"guidance-playback", L"guidance-playback"}, WiringStart::listen, 48000});
                 view.updateControls();
                 const bool offered = view.systemWiring->repair.getButtonText().endsWith(juce::String::fromUTF8("并监听"));
                 view.systemWiring->setFormatsExpanded(true);
@@ -36302,8 +36565,10 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
             const juce::ScopedValueSetter<bool> hold(view.holdDirectOutput, true);
             view.showSystemWiring();
             view.systemWiring->setFormatsExpanded(false);
-            check("when Windows already plays to the chosen headphones, the wiring offers a single explicit connection action",
+            check("when Windows plays to the headphones, the two launch options remain separate from output restoration",
                 view.systemWiring->connectAndListen.isVisible() && !view.systemWiring->listen.isVisible()
+                && view.systemWiring->playerOnly.isVisible() && !view.systemWiring->playerOnly.getBounds().intersects(
+                    view.systemWiring->stopPlaybackPolicy.getBounds())
                 && !view.systemWiring->prepare.isVisible() && !view.start.isVisible() && starts == 0
                 && !view.feedback.getText().contains(juce::String::fromUTF8("可添加效果"))
                 && view.systemWiring->status.getText().contains(juce::String::fromUTF8("停止处理后保留入口，可能无声"))
@@ -36414,7 +36679,52 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
             view.updateControls();
             check("an original output missing from the device list still requires separate preparation",
                 !view.systemWiring->connectAndListen.isVisible() && !view.systemWiring->listen.isVisible()
-                && view.systemWiring->prepare.isVisible());
+                && view.systemWiring->prepare.isVisible() && !view.systemWiring->playerOnly.isVisible());
+            {
+                auto devices = view.endpoints;
+                devices.push_back({L"guidance-other", L"Other USB DAC", EndpointFlow::render, false});
+                const juce::ScopedValueSetter<decltype(view.endpoints)> catalog(view.endpoints, std::move(devices));
+                view.updateControls();
+                auto& panel = *view.systemWiring;
+                const bool playerReady = view.canCheckAndListen(WiringStart::playerOnly)
+                    && !view.canCheckAndListen() && !panel.connectAndListen.isVisible() && !panel.listen.isVisible()
+                    && panel.playerOnly.isVisible() && panel.playerOnly.isEnabled() && panel.prepare.isVisible()
+                    && !panel.playerOnly.getBounds().intersects(panel.prepare.getBounds())
+                    && !panel.stopPlaybackPolicy.isVisible() && view.screenshot(evidence.getChildFile("other-usb-player.png")).isEmpty();
+                const auto original = roles[1];
+                {
+                    const auto savedReserve = view.reserve.getSelectedId();
+                    const juce::ScopedValueSetter<WiringRepair> repair(view.wiringRepair, WiringRepair::reserve);
+                    const juce::ScopedValueSetter<uint64_t> revision(view.wiringRepairRevision, view.systemOutputBindingRevision);
+                    const juce::ScopedValueSetter<int> choice(view.wiringBufferAlternative, 16);
+                    const juce::ScopedValueSetter<juce::String> reason(view.wiringRepairNotice, "Player buffer");
+                    const juce::ScopedValueSetter<juce::String> note(view.notice, view.wiringRepairNotice);
+                    const juce::ScopedValueSetter<std::optional<ReserveListenChoice>> approval(view.wiringReserveListen,
+                        ReserveListenChoice{{L"guidance-dac", L"guidance-other"}, WiringStart::playerOnly, 384000});
+                    view.updateControls();
+                    const auto playerRepair = panel.repair.isVisible() && panel.repair.isEnabled()
+                        && panel.repair.getButtonText().contains(juce::String::fromUTF8("只接播放器"));
+                    roles[1] = {L"guidance-playback", 0, true};
+                    panel.repair.onClick();
+                    check("a role move onto the ingress cancels a pending player-only reserve change before saving",
+                        playerRepair && !view.wiringPreparationJob && !view.takeoverRequested && starts == 0
+                            && view.reserve.getSelectedId() == savedReserve && !view.ownsRoute()
+                            && view.notice == juce::String::fromUTF8(wiringPlaybackChangedNotice));
+                    roles[1] = original;
+                    view.defaultOutputs = roles;
+                    view.defaultRolesPending = false;
+                }
+                view.updateControls();
+                roles[1] = roles[0];
+                panel.playerOnly.onClick();
+                check("an unrelated default adapter never enables automatic Windows handback and role drift cancels a player start",
+                    playerReady && !view.wiringPreparationJob && !view.preparedSystemWiring
+                    && !view.takeoverRequested && starts == 0
+                    && view.notice == juce::String::fromUTF8(wiringPlaybackChangedNotice));
+                roles[1] = original;
+                view.defaultOutputs = roles;
+                view.notice.clear();
+            }
             {
                 auto devices = view.endpoints;
                 devices.push_back({L"guidance-other", L"Desk speakers", EndpointFlow::render, true});
@@ -36437,6 +36747,8 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
             roles[1] = {L"guidance-playback", 0, true};
             view.defaultOutputs = roles;
             view.updateControls();
+            check("an input already used by Windows media must not offer a player-only start",
+                !view.systemWiring->playerOnly.isVisible() && !view.systemWiring->playerOnly.isEnabled());
             roles[1] = roles[0];
             view.systemWiring->listen.onClick();
             check("when a partial default changes before the click, listening cannot turn into takeover",
@@ -36446,6 +36758,27 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
             view.defaultOutputs = roles;
             view.updateControls();
             const bool checked = view.prepareSystemWiring([] { return true; });
+            {
+                const juce::ScopedValueSetter<int> launches(starts, 0);
+                auto& panel = *view.systemWiring;
+                const bool offered = panel.playerOnly.isVisible() && panel.playerOnly.isEnabled()
+                    && panel.listen.isVisible() && panel.getComponentAt(panel.playerOnly.getBounds().getCentre()) == &panel.playerOnly
+                    && view.nextAction().contains(panel.playerOnly.getButtonText()) && view.nextAction().contains(panel.listen.getButtonText())
+                    && view.notice.contains(juce::String::fromUTF8("会切换默认输出"))
+                    && !panel.playerOnly.getBounds().intersects(panel.listen.getBounds())
+                    && !panel.playerOnly.getBounds().intersects(panel.stopPlaybackPolicy.getBounds());
+                const auto snapshot = juce::JSON::toString(view.preferences());
+                panel.playerOnly.onClick();
+                check("the prepared player action calls the ordinary audio executor once without requesting Windows output",
+                    checked && offered && starts == 1 && !view.takeoverRequested && !view.defaultLease.active()
+                    && !view.ownsRoute() && view.preparedSystemWiringCurrent() && juce::JSON::toString(view.preferences()) == snapshot
+                    && view.screenshot(evidence.getChildFile("wiring-player-prepared.png")).isEmpty());
+                roles[1] = {L"guidance-playback", 0, true};
+                panel.playerOnly.onClick();
+                check("a fresh role change at the player button cannot become an implicit Windows connection",
+                    starts == 1 && !view.takeoverRequested && !view.defaultLease.active() && !view.ownsRoute()
+                    && view.preparedSystemWiringCurrent() && view.preparedSystemWiring->playbackChanged);
+            }
             roles[1] = {L"guidance-other", 0, true};
             view.defaultOutputs = roles;
             view.listenAfterWiringCheck("guidance-playback", approved);
@@ -40048,55 +40381,68 @@ bool SystemControlView::canSearchStoppedRack() const
         && !eqTextPaste && !eqTextImportPending && !sessionFilePending && !sessionExportPending && !wiringPreparationJob
         && !inputTest.active() && !inputTestReadbackDeadline && !juce::Component::getCurrentlyModalComponent();
 }
+bool SystemControlView::showSavedEffects(juce::Component& anchor, const juce::String& stripId)
+{
+    const auto& display = programmeReadout.data();
+    if (!canSearchStoppedRack() || !display.hasSavedFinder() || !anchor.isShowing()) return false;
+    const ProgrammeReadout::Row* selected = nullptr;
+    if (stripId.isNotEmpty())
+    {
+        if (!display.savedGroups) return false;
+        const auto strip = std::find_if(display.rows.begin(), display.rows.end(), [&](const auto& row)
+        { return !row.machines.empty() && row.machines.front().savedInstance == stripId; });
+        if (strip == display.rows.end()) return false;
+        if (strip->machines.size() == 1)
+        {
+            requestWorkspace(Workspace::mixer, true, {{}, stripId, false});
+            return true;
+        }
+        selected = &*strip;
+    }
+    using Search = SignalCabinet::MachineSearch;
+    std::vector<Search::Entry> entries;
+    for (const auto& row : display.rows)
+    {
+        const auto group = row.stripLabel();
+        for (size_t i = 0; i < row.machines.size(); ++i)
+        {
+            const auto& m = row.machines[i];
+            auto address = group + "  /  " + juce::String(int(i + 1)).paddedLeft('0', 2);
+            if (m.bypassed) address += juce::String::fromUTF8("  ·  旁通");
+            if (row.muted) address += juce::String::fromUTF8("  ·  静音");
+            if (row.solo) address += juce::String::fromUTF8("  ·  独听");
+            auto original = m.savedBuiltin.isEmpty() ? m.name : listeningEffectName(m.savedBuiltin);
+            if (m.bypassed) original += juce::String::fromUTF8(" 旁路 已关闭 bypass");
+            const auto family = m.savedBuiltin == "intuitive-voicing" ? m.savedBuiltin : juce::String();
+            entries.push_back({m.savedInstance, m.name, {}, entries.size(), address, original, true, row.savedChannel, family});
+            entries.back().onSelectedStrip = selected == &row;
+            if (row.savedChannel > 0) entries.back().channelName = row.name;
+        }
+    }
+    return Search::launch(std::move(entries),
+        [safe = juce::Component::SafePointer<SystemControlView>(this), file = session, saved = savedProcessingSession]
+        (const Search::Entry& entry, const ListeningControlMatch::Option& target, bool locateOnly)
+        {
+            if (!safe || !safe->canSearchStoppedRack() || file != safe->session
+                || saved.getDynamicObject() != safe->savedProcessingSession.getDynamicObject()
+                || !safe->programmeReadout.data().hasSavedFinder()) return;
+            juce::String token;
+            if (!locateOnly && target.id.isNotEmpty())
+            {
+                token = target.request.isEmpty() ? target.id : target.request;
+                if (entry.controlFamily != "intuitive-voicing" || draftListeningTarget(token).id != target.id) return;
+            }
+            safe->requestWorkspace(Workspace::mixer, true, {token, entry.id, locateOnly});
+        }, *this, anchor, true, false, {}, selected ? selected->stripLabel() : juce::String(),
+        selected ? selected->savedChannel : 0, {}, nullptr, selected != nullptr);
+}
 bool SystemControlView::showProgrammeSearch(bool insideEditor)
 {
     const auto& display = programmeReadout.data();
     if (!insideEditor && display.draftSearch)
     {
         if (!canSearchStoppedRack()) return false;
-        if (display.hasSavedFinder())
-        {
-            using Search = SignalCabinet::MachineSearch;
-            std::vector<Search::Entry> entries;
-            for (const auto& row : display.rows)
-            {
-                auto group = row.master ? juce::String::fromUTF8("主输出") : row.name;
-                if (row.savedChannel > 0)
-                {
-                    const auto number = juce::String(row.savedChannel);
-                    group = juce::String::fromUTF8("通道 ") + number;
-                    if (row.name.isNotEmpty() && !row.name.equalsIgnoreCase("CHANNEL " + number)) group += "  " + row.name;
-                }
-                for (size_t i = 0; i < row.machines.size(); ++i)
-                {
-                    const auto& m = row.machines[i];
-                    auto address = group + "  /  " + juce::String(int(i + 1)).paddedLeft('0', 2);
-                    if (m.bypassed) address += juce::String::fromUTF8("  ·  旁通");
-                    if (row.muted) address += juce::String::fromUTF8("  ·  静音");
-                    if (row.solo) address += juce::String::fromUTF8("  ·  独听");
-                    auto original = m.savedBuiltin.isEmpty() ? m.name : listeningEffectName(m.savedBuiltin);
-                    if (m.bypassed) original += juce::String::fromUTF8(" 旁路 已关闭 bypass");
-                    const auto family = m.savedBuiltin == "intuitive-voicing" ? m.savedBuiltin : juce::String();
-                    entries.push_back({m.savedInstance, m.name, {}, entries.size(), address, original, true, row.savedChannel, family});
-                    if (row.savedChannel > 0) entries.back().channelName = row.name;
-                }
-            }
-            return Search::launch(std::move(entries),
-                [safe = juce::Component::SafePointer<SystemControlView>(this), file = session, saved = savedProcessingSession]
-                (const Search::Entry& entry, const ListeningControlMatch::Option& target, bool locateOnly)
-                {
-                    if (!safe || !safe->canSearchStoppedRack() || file != safe->session
-                        || saved.getDynamicObject() != safe->savedProcessingSession.getDynamicObject()
-                        || !safe->programmeReadout.data().hasSavedFinder()) return;
-                    juce::String token;
-                    if (!locateOnly && target.id.isNotEmpty())
-                    {
-                        token = target.request.isEmpty() ? target.id : target.request;
-                        if (entry.controlFamily != "intuitive-voicing" || draftListeningTarget(token).id != target.id) return;
-                    }
-                    safe->requestWorkspace(Workspace::mixer, true, {token, entry.id, locateOnly});
-                }, *this, programmeReadout.searchAnchor(), true, false, {}, {});
-        }
+        if (display.hasSavedFinder()) return showSavedEffects(programmeReadout.searchAnchor());
         return ListeningStart::launch(*this, programmeReadout.searchAnchor(),
             [safe = juce::Component::SafePointer<SystemControlView>(this), file = session, saved = savedProcessingSession]
             (const ListeningStart::Option& target)
@@ -43414,7 +43760,7 @@ void SystemControlView::showSystemWiring(bool fromMeasurements)
         {
             if (!safe || safe->inspection != Inspection::wiring || !safe->systemWiring->listen.isVisible()
                 || !safe->systemWiringEditable()) return;
-            if (safe->canCheckAndListen()) safe->startSystemWiringPreparation(true);
+            if (safe->canCheckAndListen()) safe->startSystemWiringPreparation(WiringStart::listen);
             else if (safe->start.isEnabled() && safe->preparedSystemWiringCurrent())
                 safe->onPowerPressed(true);
         };
@@ -43435,7 +43781,29 @@ void SystemControlView::showSystemWiring(bool fromMeasurements)
             if (safe->systemWiring->showsConnectionPreview())
                 safe->startInstalledIngressScan(InstalledIngressOrigin::wiring, true, {}, SystemWiringPanel::FirstRoute::connect);
             else if (safe->canCheckAndListen())
-                safe->startSystemWiringPreparation(true);
+                safe->startSystemWiringPreparation(WiringStart::listen);
+        };
+        systemWiring->playerOnly.onClick = [safe]
+        {
+            if (!safe || !safe->systemWiring || safe->inspection != Inspection::wiring
+                || !safe->systemWiring->playerOnly.isVisible() || !safe->systemWiring->playerOnly.isEnabled()
+                || !safe->systemWiringEditable() || safe->speakerSignal.active() || safe->installedIngressScan
+                || safe->wiringPreparationJob || safe->deviceQueriesPending() || safe->defaultRolesPending) return;
+            if (safe->systemWiring->showsConnectionPreview())
+            {
+                safe->startInstalledIngressScan(InstalledIngressOrigin::wiring, true, {}, SystemWiringPanel::FirstRoute::player);
+                return;
+            }
+            if (safe->canCheckAndListen(WiringStart::playerOnly))
+            {
+                safe->startSystemWiringPreparation(WiringStart::playerOnly);
+                return;
+            }
+            if (!safe->start.isEnabled() || !safe->preparedSystemWiringCurrent()) return;
+            const auto target = safe->preparedSystemWiring->binding.target;
+            const auto roles = confirmedOrdinaryPlayback(safe->defaultOutputs, safe->defaultRolesPending);
+            if (!roles || safe->ordinaryDefaultUses(target)) return;
+            safe->listenAfterWiringCheck(target, *roles, WiringStart::playerOnly);
         };
         systemWiring->windowsPlayback.onClick = [safe]
         {
@@ -43826,8 +44194,9 @@ void SystemControlView::startInstalledIngressScan(InstalledIngressOrigin origin,
     if (!installedIngressOriginReady(origin) || installedIngressScan) return;
     if (chooseOffered && (offeredIngress.playback.isEmpty() || offeredIngress != currentIngressShortcut())) return;
     using Step = SystemWiringPanel::FirstRoute;
-    const bool listenAfterChoice = intent == Step::ready || intent == Step::connect;
-    if (listenAfterChoice && (!chooseOffered || firstWiringPresentation() != intent
+    const bool player = intent == Step::player;
+    const bool listenAfterChoice = intent == Step::ready || intent == Step::connect || player;
+    if (listenAfterChoice && (!chooseOffered || firstWiringPresentation() != (player ? Step::connect : intent)
         || !offeredIngressOutput.equalsIgnoreCase(firstWiringShortcutOutput(offeredIngress)))) return;
     wiringIngressRefresh.reset();
     auto scan = std::make_shared<InstalledIngressScan>();
@@ -43839,6 +44208,7 @@ void SystemControlView::startInstalledIngressScan(InstalledIngressOrigin origin,
     scan->session = session;
     scan->listenAfterChoice = listenAfterChoice;
     scan->connectWindows = intent == Step::connect;
+    scan->playerOnly = player;
     scan->selectOnly = chooseOffered && intent == Step::detailed && origin == InstalledIngressOrigin::wiring
         && systemWiring && systemWiring->selectOnly.isVisible();
     scan->holdDirectOutput = holdDirectOutput;
@@ -43960,13 +44330,14 @@ void SystemControlView::pollInstalledIngressScan()
             const auto scope = ordinaryPlaybackAtIngress(defaultOutputs, defaultRolesPending, pending->shortcut.playback);
             const auto expected = pending->offeredDefaults ? confirmedOrdinaryPlayback(*pending->offeredDefaults, false) : std::nullopt;
             if (expected && sameOrdinaryPlayback(*expected, confirmedOrdinaryPlayback(defaultOutputs, defaultRolesPending))
-                && (pending->connectWindows ? !scope.any() && pending->holdDirectOutput == holdDirectOutput
-                                            : scope.console && scope.media)
+                && (pending->playerOnly ? !scope.any()
+                    : pending->connectWindows ? !scope.any() && pending->holdDirectOutput == holdDirectOutput
+                                              : scope.console && scope.media)
                 && (pending->shortcut.receiver.isEmpty() || pending->shortcut.playback.equalsIgnoreCase(wiringPlaybackTarget))
                 && selected["sourceId"].toString().equalsIgnoreCase(pending->shortcut.receiver.isEmpty()
                     ? pending->shortcut.playback : pending->shortcut.receiver)
                 && selected["outputId"].toString().equalsIgnoreCase(pending->shortcutOutput)
-                && startSystemWiringPreparation(true)) return;
+                && startSystemWiringPreparation(pending->playerOnly ? WiringStart::playerOnly : WiringStart::listen)) return;
             if (notice.isEmpty() && currentWiringRepair() == WiringRepair::none)
                 notice = juce::String::fromUTF8("接线需重新确认，请核对设备后再监听。");
         }
@@ -45023,7 +45394,7 @@ int SystemControlView::minimumReserveAfterFault() const
     if (observed.phase != RouteProcess::Phase::faulted || !observed.cleanupComplete
         || !AudioRecovery::outputReserveTooSmall(fault)) return 0;
     constexpr auto step = int(transport::frames);
-    const auto capacity = int(fault["renderBufferFrames"]);
+    const auto capacity = AudioRecovery::outputWriteFrames(fault);
     if (capacity > int(transport::maximumReservedQuanta) * step) return 0;
     const auto current = configuration();
     const bool sameRequest = current["outputId"].toString().isNotEmpty() && current["outputId"] == fault["outputId"]
@@ -45186,10 +45557,10 @@ bool SystemControlView::applyWiringBufferChoice(juce::ComboBox& choice, int repl
 }
 bool SystemControlView::canListenAfterWiringReserveRepair() const
 {
-    return systemWiring && !systemWiring->outputFormatControlsVisible() && wiringReserveListenPlayback
+    return systemWiring && !systemWiring->outputFormatControlsVisible() && wiringReserveListen
         && currentWiringRepair() == WiringRepair::reserve && wiringBufferAlternative > reserve.getSelectedId()
         && reserve.isItemEnabled(wiringBufferAlternative)
-        && sameOrdinaryPlayback(*wiringReserveListenPlayback, confirmedOrdinaryPlayback(defaultOutputs, defaultRolesPending));
+        && sameOrdinaryPlayback(wiringReserveListen->playback, confirmedOrdinaryPlayback(defaultOutputs, defaultRolesPending));
 }
 bool SystemControlView::canRecallMeasuredPrefill(const juce::var& trial) const
 {
@@ -45200,7 +45571,7 @@ bool SystemControlView::canRecallMeasuredPrefill(const juce::var& trial) const
         || options.sampleRate != uint32_t(rate.getSelectedId())
         || std::find(options.periods.begin(), options.periods.end(), uint32_t(period.getSelectedId())) == options.periods.end()) return false;
     const int frames = int(trial["prefillFrames"]);
-    const auto actualBuffer = SignalInspector::positiveCount(trial, "renderBufferFrames");
+    const auto actualBuffer = AudioRecovery::outputWriteFrames(trial);
     if (frames <= 0 || frames == prefill.getSelectedId() || prefill.indexOfItemId(frames) < 0 || !prefill.isItemEnabled(frames)
         || actualBuffer <= 0 || actualBuffer > reserve.getSelectedId() * int(transport::frames)
         || inputOptions.sampleRate != uint32_t(int(trial["inputRate"])) || options.sampleRate != uint32_t(int(trial["outputClientRate"]))
@@ -45313,7 +45684,7 @@ void SystemControlView::followWiringRepair()
     if (preparedRepair && wiringBufferAlternative && (repair == WiringRepair::reserve || repair == WiringRepair::prefill))
     {
         auto& choice = repair == WiringRepair::reserve ? reserve : prefill;
-        const auto approveListening = canListenAfterWiringReserveRepair() ? wiringReserveListenPlayback : std::nullopt;
+        const auto approveListening = canListenAfterWiringReserveRepair() ? wiringReserveListen : std::nullopt;
         if (approveListening)
         {
             const auto revision = systemOutputBindingRevision;
@@ -45324,7 +45695,7 @@ void SystemControlView::followWiringRepair()
             defaultOutputs = roles;
             defaultRolesPending = endpointNotifications.consumeDefaultChanges();
             if (defaultRolesPending) defaultRolesRefreshAt = GetTickCount64() + 250;
-            if (!sameOrdinaryPlayback(*approveListening, confirmedOrdinaryPlayback(defaultOutputs, defaultRolesPending)))
+            if (!sameOrdinaryPlayback(approveListening->playback, confirmedOrdinaryPlayback(defaultOutputs, defaultRolesPending)))
             {
                 notice = juce::String::fromUTF8(wiringPlaybackChangedNotice);
                 updateControls();
@@ -45334,7 +45705,7 @@ void SystemControlView::followWiringRepair()
         const auto replacement = std::exchange(wiringBufferAlternative, 0);
         if (applyWiringBufferChoice(choice, replacement))
         {
-            if (approveListening) startSystemWiringPreparation(true);
+            if (approveListening) startSystemWiringPreparation(approveListening->intent);
             return;
         }
     }
@@ -45848,7 +46219,7 @@ void SystemControlView::updateSystemWiring()
             + juce::String::fromUTF8(" 帧不可用。请改选输出缓冲。");
     }
     if (preparedRepair && repair == WiringRepair::reserve && wiringOutputBufferShortage)
-        repairStatus = juce::String::fromUTF8("设备缓冲 ") + juce::String(wiringOutputBufferShortage)
+        repairStatus = juce::String::fromUTF8("单次输出需要 ") + juce::String(wiringOutputBufferShortage)
             + juce::String::fromUTF8(" 帧，当前处理余量 ") + juce::String(reserve.getSelectedId() * int(transport::frames))
             + juce::String::fromUTF8(" 帧不足。");
     if (preparedRepair && wiringBufferAlternative && (repair == WiringRepair::reserve || repair == WiringRepair::prefill))
@@ -45857,11 +46228,16 @@ void SystemControlView::updateSystemWiring()
         if (repairStatus.isEmpty() && control.isItemEnabled(wiringBufferAlternative) && wiringBufferAlternative != control.getSelectedId())
             repairStatus = juce::String::fromUTF8(repair == WiringRepair::reserve
                 ? "处理余量不足，无法容纳设备输出缓冲。" : "入口预填充不足，无法按当前缓冲启动。");
-        if (canListenAfterWiringReserveRepair() && rate.getSelectedId() > 0)
+        if (canListenAfterWiringReserveRepair() && wiringReserveListen->outputRate > 0)
         {
             const auto extraFrames = (wiringBufferAlternative - reserve.getSelectedId()) * int(transport::frames);
-            repairStatus += juce::String::fromUTF8("\n处理延迟增加 ") + juce::String(extraFrames * 1000.0 / rate.getSelectedId(), 2)
-                + juce::String::fromUTF8(" ms。沿用当前 Windows 播放设备。");
+            repairStatus = juce::String::fromUTF8("建议将处理余量从 ")
+                + juce::String(reserve.getSelectedId() * int(transport::frames)) + juce::String::fromUTF8(" 帧调到 ")
+                + juce::String(wiringBufferAlternative * int(transport::frames)) + juce::String::fromUTF8(" 帧  ·  +")
+                + juce::String(extraFrames * 1000.0 / wiringReserveListen->outputRate, 2)
+                + juce::String::fromUTF8(wiringReserveListen->intent == WiringStart::playerOnly
+                    ? " ms\n确认后只接播放器，Windows 默认输出不变。"
+                    : " ms\n确认后启动监听，Windows 默认输出不变。");
         }
     }
     if (repair == WiringRepair::inputDownmix || (preparedRepair && repair == WiringRepair::inputDevice))
@@ -45958,6 +46334,9 @@ void SystemControlView::updateSystemWiring()
             ? (wiringRateAlternative ? &*wiringRateAlternative : nullptr) : queriedWiringRateAlternative();
         directRate && wiringRepairRateCompatible(directRate->sampleRate))
         systemWiring->repair.setButtonText(juce::String::fromUTF8("改选 ") + outputRateLabel(int(directRate->sampleRate)));
+    else if (preparedRepair && canListenAfterWiringReserveRepair() && wiringReserveListen->intent == WiringStart::playerOnly)
+        systemWiring->repair.setButtonText(juce::String::fromUTF8("调至 ") + juce::String(wiringBufferAlternative * int(transport::frames))
+            + juce::String::fromUTF8(" 帧 · 只接播放器"));
     else if (preparedRepair && wiringBufferAlternative && (repair == WiringRepair::reserve || repair == WiringRepair::prefill))
         systemWiring->repair.setButtonText(juce::String::fromUTF8(repair == WiringRepair::reserve ? "余量改为 " : "预填改为 ")
             + juce::String(repair == WiringRepair::reserve ? wiringBufferAlternative * int(transport::frames) : wiringBufferAlternative)
@@ -46045,7 +46424,7 @@ void SystemControlView::updateSystemWiring()
     if (suggestedConnection)
     {
         const auto level = session == juce::File{} ? juce::String::fromUTF8("直通 −30 dB") : wiringPresetLevel(savedProcessingSession);
-        const auto changes = juce::String::fromUTF8("将切换 Windows 常规与媒体播放。") + level;
+        const auto changes = juce::String::fromUTF8("接通 Windows 会切换默认输出。") + level;
         const auto afterStop = holdDirectOutput ? juce::String::fromUTF8("停止后保留入口，可能无声。")
             : newListeningDevice.isNotEmpty() ? juce::String::fromUTF8("停止后恢复「") + quickRestoreName
                 + juce::String::fromUTF8("」，音量可能更大。")
@@ -46053,7 +46432,8 @@ void SystemControlView::updateSystemWiring()
         const auto retry = notice == juce::String::fromUTF8(wiringShortcutChanged)
             || notice == juce::String::fromUTF8(wiringPreparationCancelledNotice);
         const auto summary = (retry ? notice + " " + level : changes) + "\n" + afterStop;
-        const auto detail = changes + juce::String::fromUTF8("\n原输出 · ") + quickRestoreName + "\n" + afterStop;
+        const auto detail = juce::String::fromUTF8("接通 Windows 会切换常规与媒体播放的默认输出。") + level
+            + juce::String::fromUTF8("\n原输出 · ") + quickRestoreName + "\n" + afterStop;
         systemWiring->connectAndListen.setTooltip(detail);
         wiringStatus = {summary, detail};
     }
@@ -46063,9 +46443,9 @@ void SystemControlView::updateSystemWiring()
             : session == juce::File() ? juce::String::fromUTF8("直通以 −30 dB 开始。") : juce::String();
         const auto readyFirstLine = quickPartialListen ? juce::String::fromUTF8("Windows ") + currentScope.roleName()
             + juce::String::fromUTF8("声音已指向此入口。")
-            : newListeningDevice.isNotEmpty() ? juce::String::fromUTF8("将通过「") + newListeningDevice
-                + juce::String::fromUTF8("」监听 Windows 声音。")
-            : juce::String::fromUTF8(connectAndListen ? "将接通 Windows 常规与媒体播放。" : "Windows 声音已指向此入口。");
+            : newListeningDevice.isNotEmpty() ? juce::String::fromUTF8("接通 Windows 会切换默认输出，通过「") + newListeningDevice
+                + juce::String::fromUTF8("」监听。")
+            : juce::String::fromUTF8(connectAndListen ? "接通 Windows 会切换默认输出。" : "Windows 声音已指向此入口。");
         const auto destination = quickPartialListen ? otherPlayback + juce::String::fromUTF8("。") + quickStopPolicy : quickStopPolicy;
         auto ready = readyFirstLine + level + "\n" + destination;
         if (connectAndListen && !inputOptions.supported && inputOptions.error && !InputFormatGuidance::needsStereo(inputOptions)
@@ -46139,6 +46519,40 @@ void SystemControlView::updateSystemWiring()
         && !checking && !failedPreparation && repair == WiringRepair::none && !deviceQueriesPending()
         && !defaultRolesPending && !splitQuickRestore && newListeningDevice.isEmpty()
         && (!hasReceiver || foldPair) && systemWiringEditable());
+    // Offer a separate, one-shot player route only if the chosen playback end
+    // is not already carrying a Windows default role. The ordinary listening
+    // action remains the only one for an already routed or split default.
+    const auto playerTarget = suggestedConnection ? offeredIngress.playback : ingressTarget;
+    const bool standalonePlayer = !checkAndListen && !prepared && !checking && systemWiring->prepare.isVisible()
+        && !systemWiring->hasPrimaryRepair() && canCheckAndListen(WiringStart::playerOnly);
+    const bool playerOption = (connectAndListen || standalonePlayer || (canListen && !existingInput && originalPlayback.has_value()))
+        && (suggestedConnection || (juce::isPositiveAndBelow(sourceIndex, int(endpoints.size()))
+                                    && juce::isPositiveAndBelow(outputIndex, int(endpoints.size()))))
+        && playerTarget.isNotEmpty() && !ordinaryDefaultUses(playerTarget)
+        && !checking && !checkingPreview && !installedIngressScan && !deviceQueriesPending() && !defaultRolesPending
+        && !systemWiring->repair.isVisible() && !playbackAction.isVisible() && systemWiringEditable();
+    auto& player = systemWiring->playerOnly;
+    SystemWiringPanel::StatusText playerText;
+    if (playerOption)
+    {
+        const auto outputId = suggestedConnection ? offeredIngressOutput : juce::String(endpoints[size_t(outputIndex)].id.c_str());
+        const auto receiverId = suggestedConnection ? offeredIngress.receiver
+            : hasReceiver ? juce::String(endpoints[size_t(sourceIndex)].id.c_str()) : juce::String();
+        player.bindPair(playerTarget, receiverId, outputId, systemOutputBindingRevision, prepared);
+        player.setButtonText(juce::String::fromUTF8(muted ? "静音 · 只接播放器" : "只接播放器"));
+        player.setTitle(player.getButtonText() + juce::String::fromUTF8(" · Windows 默认输出不变"));
+        const auto destination = suggestedConnection ? ingressName : playbackDeviceName(playerTarget.toWideCharPointer(), endpoints);
+        const auto where = juce::String::fromUTF8("播放器输出选「") + destination + juce::String::fromUTF8("」");
+        const auto consequence = juce::String::fromUTF8(mode.getSelectedId() == 2
+            ? "默认输出不变。独占可能使其他应用无声。" : "Windows 默认输出不变。");
+        const auto level = muted ? juce::String::fromUTF8("主输出已静音。")
+            : session == juce::File{} ? juce::String::fromUTF8("直通 −30 dB。") : wiringPresetLevel(savedProcessingSession);
+        playerText.caption = where + "\n" + consequence + level;
+        playerText.tooltip = playerText.caption + juce::String::fromUTF8("\n所有送往此入口的应用都会经过机架。停止后，把播放器切回听音设备。");
+    }
+    else player.bindPair({}, {}, {});
+    player.setEnabled(playerOption && !speakerSignal.active());
+    systemWiring->setPlayerOption(playerOption, playerText);
     const bool retryOutput = repair == WiringRepair::retryOutput;
     if (retryOutput)
     {
@@ -46152,6 +46566,12 @@ void SystemControlView::updateSystemWiring()
         systemWiring->prepare.setEnabled(false);
     // Match the final visible control, including the selected-preset path.
     // Never replace a repair, progress, or Windows playback disclosure.
+    if (standalonePlayer && player.isVisible() && player.isEnabled()
+        && (wiringStatus.caption == checkHint || wiringStatus.caption == juce::String::fromUTF8("按电源选择输入接线并开机。")))
+    {
+        const auto how = juce::String::fromUTF8("播放器可直接接入。接通 Windows 前，请先点「准备接线」。");
+        wiringStatus = {how, how + "\n" + playerText.tooltip};
+    }
     if (wiringStatus.caption == checkHint)
     {
         const auto& key = systemWiring->prepare;

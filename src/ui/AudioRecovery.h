@@ -193,13 +193,14 @@ struct AudioRecovery
         const auto frames = programmeInsertedFrames(status), limit = static_cast<juce::int64>(budget);
         return frames > 0 && frames <= limit && limit - frames < 256;
     }
+    static int outputWriteFrames(const juce::var& status);
     static bool outputReserveTooSmall(const juce::var& status)
     {
-        const auto error = status["error"], capacity = status["renderBufferFrames"], reserve = status["workerReserveFrames"];
+        const auto error = status["error"], reserve = status["workerReserveFrames"];
         return status["reason"] == juce::var("render-fault") && status["outputBackend"] == juce::var("wasapi")
             && (error.isInt() || error.isInt64()) && juce::int64(error) == int32_t(0x88890016u)
             && status["renderEverStarted"].isBool() && !bool(status["renderEverStarted"])
-            && capacity.isInt() && reserve.isInt() && int(reserve) > 0 && int(capacity) > int(reserve);
+            && reserve.isInt() && int(reserve) > 0 && outputWriteFrames(status) > int(reserve);
     }
     static AudioRecovery describe(const juce::var& status)
     {
@@ -272,8 +273,8 @@ struct AudioRecovery
             return {u("精密 SRC 的入口预填充不足"),
                 u("停止后增加入口预填充，或减小输出 buffer。精密转换的固定支撑和采集余量都计入该预算；也可关闭精密 SRC。当前配置保留，尚未启动 DSP 或音频。")};
         if (outputReserveTooSmall(status))
-            return {u("处理余量小于设备缓冲"), u("Windows 分配了 ") + status["renderBufferFrames"].toString()
-                + u(" 帧输出缓冲，当前处理余量为 ") + status["workerReserveFrames"].toString()
+            return {u("输出需要更多处理余量"), u("单次输出最多需要 ") + juce::String(outputWriteFrames(status))
+                + u(" 帧，当前处理余量为 ") + status["workerReserveFrames"].toString()
                 + u(" 帧。收尾后在「设置 → 设备与缓冲 → 缓冲细项」提高处理余量，再准备接线并手动开机。")};
         if (reason == "render-fault" && code == 0x80004005u)
         {

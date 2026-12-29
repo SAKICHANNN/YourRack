@@ -7137,7 +7137,8 @@ public:
         using Selection = std::function<void(const Entry&, const ListeningControlMatch::Option&, bool)>;
         using Library = std::function<void(const juce::String&)>;
         MachineSearch(std::vector<Entry> entries, Selection select, juce::Point<int> size, bool canFocusControls,
-                      bool delaysFirst, Library library, const juce::String& destination, int destinationChannel, DelaySnapshot timing)
+                      bool delaysFirst, Library library, const juce::String& destination, int destinationChannel, DelaySnapshot timing,
+                      bool startOnStrip = false)
             : machines(std::move(entries)), selectMachine(std::move(select)), openLibrary(std::move(library)),
               libraryChannel(destinationChannel)
         {
@@ -7237,11 +7238,13 @@ public:
                     return;
                 }
                 // Offer a local search only where it can narrow the list.
-                // The programme overview and the latency shortcut have no local scope.
+                // A saved strip shortcut can open here directly. The global
+                // finder and latency view still start on the entire rack.
                 if (!delaysFirst && destination.isNotEmpty() && size.x >= 300 && size.y >= 166
                     && std::any_of(machines.begin(), machines.end(), [](const auto& e) { return !e.onSelectedStrip; }))
                 {
                     stripLabel = destination;
+                    localOnly = startOnStrip;
                     for (auto* button : { &allStrips, &thisStrip })
                     {
                         addChildComponent(button);
@@ -7380,7 +7383,7 @@ public:
         static bool launch(std::vector<Entry> entries, Selection select, juce::Component& host,
                            juce::Component& anchor, bool canFocusControls, bool delaysFirst,
                            Library library, const juce::String& destination, int destinationChannel = 0, DelaySnapshot timing = {},
-                           juce::Component::SafePointer<juce::CallOutBox>* floating = nullptr)
+                           juce::Component::SafePointer<juce::CallOutBox>* floating = nullptr, bool startOnStrip = false)
         {
             if (host.getWidth() < 160 || host.getHeight() < 144) return false;
             if (entries.empty())
@@ -7391,7 +7394,7 @@ public:
                 [](const auto& item) { return item.delayFrames > 0; }))) return false;
             auto content = std::make_unique<MachineSearch>(std::move(entries), std::move(select),
                 juce::Point<int>{juce::jmin(400, host.getWidth() - 40), juce::jmin(delaysFirst ? 336 : 310, host.getHeight() - 40)},
-                canFocusControls, delaysFirst, std::move(library), destination, destinationChannel, std::move(timing));
+                canFocusControls, delaysFirst, std::move(library), destination, destinationChannel, std::move(timing), startOnStrip);
             auto* panel = content.get();
             // An embedded plug-in owns a native child above the JUCE canvas.
             // Like a native dropdown, only this case needs its own peer.
