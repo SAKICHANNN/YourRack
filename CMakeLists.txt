@@ -161,12 +161,18 @@ if(AURA_BUILD_WINDOWS_APP AND NOT WIN32)
   message(FATAL_ERROR "AURA system-output app currently requires Windows; use -DAURA_BUILD_WINDOWS_APP=OFF for the portable numerical foundation.")
 endif()
 include(FetchContent)
+if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)
+endif()
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 if(EXISTS "${CMAKE_SOURCE_DIR}/.deps/JUCE/CMakeLists.txt")
   set(AURA_JUCE_SOURCE "${CMAKE_SOURCE_DIR}/.deps/JUCE")
   add_subdirectory(.deps/JUCE EXCLUDE_FROM_ALL)
 else()
-  FetchContent_Declare(JUCE GIT_REPOSITORY https://github.com/juce-framework/JUCE.git GIT_TAG 91ad83ae34a81e0833b1a2b0866f54846370ae53)
+  FetchContent_Declare(JUCE
+    URL https://codeload.github.com/juce-framework/JUCE/tar.gz/91ad83ae34a81e0833b1a2b0866f54846370ae53
+    URL_HASH SHA256=04f8d5055382582c757be9da069ea98338005f98248facd9c2804435ac853e70
+    TLS_VERIFY TRUE)
   FetchContent_MakeAvailable(JUCE)
   set(AURA_JUCE_SOURCE "${juce_SOURCE_DIR}")
 endif()
@@ -182,7 +188,10 @@ if(AURA_ENABLE_CLAP)
   if(EXISTS "${CMAKE_SOURCE_DIR}/.deps/clap/include/clap/clap.h")
     set(CLAP_INCLUDE "${CMAKE_SOURCE_DIR}/.deps/clap/include")
   else()
-    FetchContent_Declare(clap GIT_REPOSITORY https://github.com/free-audio/clap.git GIT_TAG 195b42a004144fab0b3cf95e9c067187d15365b7)
+    FetchContent_Declare(clap
+      URL https://codeload.github.com/free-audio/clap/tar.gz/195b42a004144fab0b3cf95e9c067187d15365b7
+      URL_HASH SHA256=30f68830ee462dbe86acf0cdb57743cfb9539c6f1fa0d3e2275aa1b06b179cca
+      TLS_VERIFY TRUE)
     FetchContent_MakeAvailable(clap)
     set(CLAP_INCLUDE "${clap_SOURCE_DIR}/include")
   endif()

@@ -27,7 +27,9 @@ cmake --build build/ninja --config Release --target AuraRack --parallel 2
 
 ### Dependencies
 
-With no local override, CMake uses the revisions in [CMakeLists.txt](../CMakeLists.txt) to obtain [JUCE](https://github.com/juce-framework/JUCE/tree/91ad83ae34a81e0833b1a2b0866f54846370ae53) and [CLAP](https://github.com/free-audio/clap/tree/195b42a004144fab0b3cf95e9c067187d15365b7). The first configure can take several minutes as it also builds `juceaide`.
+With no local override, CMake downloads source archives for [JUCE](https://github.com/juce-framework/JUCE/tree/91ad83ae34a81e0833b1a2b0866f54846370ae53) and [CLAP](https://github.com/free-audio/clap/tree/195b42a004144fab0b3cf95e9c067187d15365b7) and verifies their SHA-256 digests against [CMakeLists.txt](../CMakeLists.txt). The first configure can take several minutes as it also builds `juceaide`.
+
+If a checksum fails, keep verification enabled. [GitHub may change archive compression](https://docs.github.com/en/repositories/working-with-files/using-files/downloading-source-code-archives) without changing the source tree. Report the affected revision and use a dedicated checkout of that exact commit as described below.
 
 To reuse local sources, place dedicated copies at `.deps/JUCE` and `.deps/clap` before configuration. Alternatively, with those paths absent, pass `-DFETCHCONTENT_SOURCE_DIR_JUCE=<absolute path>` and `-DFETCHCONTENT_SOURCE_DIR_CLAP=<absolute path>`. Pin both checkouts to the exact revisions above. **Configuration patches the selected JUCE source tree in place.** Never point it at a shared checkout. Read the [patch notes](PLUGIN_STATE.md) before upgrading.
 
