@@ -1,0 +1,15 @@
+# Use the same inputs for source verification on Windows and Unix.
+* text=auto eol=lf
+*.png binary
+*.wav binary
+*.jpg binary
+*.ico binary
+
+# Retain exact upstream bytes, notices, assets and pinned inputs.
+third_party/** -text
+licenses/** -text
+assets/listening-curves/** -text
+scripts/generate-listening-curves.py -text
+src/transport/DefaultOutputLease.cpp -text
+scripts/*.ps1 text eol=lf
+drivers/virtual/render-only.patch -text

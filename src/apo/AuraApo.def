@@ -1,0 +1,4 @@
+LIBRARY AuraApo
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

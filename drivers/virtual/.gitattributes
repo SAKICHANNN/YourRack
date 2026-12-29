@@ -1,0 +1,4 @@
+# Pinned hashes and the strict patch reader require stable LF bytes on Windows.
+* text eol=lf
+# Unified-diff context/removal lines intentionally retain upstream whitespace.
+render-only.patch whitespace=-blank-at-eol

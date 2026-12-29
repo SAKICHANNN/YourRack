@@ -1,0 +1,65 @@
+; AURA AGPL-3.0 componentized APO development package. Not signed or installed.
+[Version]
+Signature="$Windows NT$"
+Class=AudioProcessingObject
+ClassGuid={5989fce8-9cd0-467d-8a6a-5419e31529d4}
+Provider=%Provider%
+DriverVer=12/09/2026,0.3.8.0
+CatalogFile=AuraApoComponent.cat
+PnpLockDown=1
+
+[Manufacturer]
+%Provider%=AURA,NTamd64.10.0...22621
+[AURA.NTamd64.10.0...22621]
+%Description%=Apo,SWC\VEN_AURA&CID_TONEEQ
+
+[Apo.NT]
+CopyFiles=Apo.Copy
+AddReg=Apo.Register
+[Apo.NT.HW]
+AddReg=Apo.Name
+[Apo.Name]
+HKR,,FriendlyName,,%Description%
+[Apo.NT.Services]
+AddService=,2
+
+[Apo.Copy]
+AuraApo.dll
+[SourceDisksNames]
+1=%Description%
+[SourceDisksFiles]
+AuraApo.dll=1
+[DestinationDirs]
+Apo.Copy=13
+[SignatureAttributes]
+AuraApo.dll=SignatureAttributes.PETrust
+[SignatureAttributes.PETrust]
+PETrust=true
+
+[Apo.Register]
+HKR,Classes\CLSID\%ApoClsid%,,,%ApoName%
+HKR,Classes\CLSID\%ApoClsid%\InProcServer32,,0x00020000,%13%\AuraApo.dll
+HKR,Classes\CLSID\%ApoClsid%\InProcServer32,ThreadingModel,,"Both"
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,FriendlyName,,%ApoName%
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,Copyright,,"AURA Rack contributors"
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,MajorVersion,0x00010001,0
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,MinorVersion,0x00010001,7
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,Flags,0x00010001,0x0000000f
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,MinInputConnections,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,MaxInputConnections,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,MinOutputConnections,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,MaxOutputConnections,0x00010001,1
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,MaxInstances,0x00010001,0xffffffff
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,NumAPOInterfaces,0x00010001,6
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,APOInterface0,,"{FD7F2B29-24D0-4B5C-B177-592C39F9CA10}"
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,APOInterface1,,"{9E1D6A6D-DDBC-4E95-A4C7-AD64BA37846C}"
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,APOInterface2,,"{0E5ED805-ABA6-49C3-8F9A-2B8C889C4FA8}"
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,APOInterface3,,"{5FA00F27-ADD6-499A-8A9D-6B98521FA75B}"
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,APOInterface4,,"{BAFE99D2-7436-44CE-9E0E-4D89AFBFFF56}"
+HKR,AudioEngine\AudioProcessingObjects\%ApoClsid%,APOInterface5,,"{C58B31CD-FC6A-4255-BC1F-AD29BB0A4A17}"
+
+[Strings]
+Provider="AURA Project"
+Description="AURA tone EQ component (development)"
+ApoName="AURA EQ/crossfeed/field/alignment/limiter APO prototype"
+ApoClsid="{633EFB20-501B-4B55-A1A5-54F5139CC1A7}"

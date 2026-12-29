@@ -1,0 +1,15 @@
+ISO226:2003 coefficient data derived from PyDSM iso226.py.
+Copyright (c) 2013, Sergio Callegari. All rights reserved.
+Upstream: https://github.com/sergiocallegari/PyDSM
+Pinned commit: a835c1b2944acdfa0c286772295c072977f1d5c2
+
+PyDSM is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It is distributed WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+See COPYING in this directory for the full GPL version3 text.
+
+YourRack's offline generator implements the contour-difference model and
+adds explicit1kHz anchoring, endpoint hold, fixed preamp and importable text.
+This is not an ISO publication, certification or personal hearing calibration.

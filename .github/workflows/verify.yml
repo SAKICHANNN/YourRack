@@ -1,0 +1,40 @@
+name: Verify source
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dsp:
+    name: DSP and signal path tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure standalone tests
+        run: cmake -S . -B build/dsp -DCMAKE_BUILD_TYPE=Release -DAURA_BUILD_WINDOWS_APP=OFF -DAURA_BUILD_GRAPH=OFF
+      - name: Compile
+        run: cmake --build build/dsp --parallel 2
+      - name: Run DSP tests
+        run: ctest --test-dir build/dsp --output-on-failure --no-tests=error
+      - name: Check the embedded response data
+        run: python3 scripts/verify-kemar.py
+
+  desktop:
+    name: Windows x64 desktop build
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure
+        run: cmake -S . -B build/windows -G "Visual Studio 17 2022" -A x64
+      - name: Compile the desktop app and route tests
+        run: cmake --build build/windows --config Release --target AuraRack AuraSystemRouteTests AuraWorkerLifecycleFixture --parallel 2
+      - name: Run the route contract
+        run: ctest --test-dir build/windows -C Release -R "^system-route-contract$" --output-on-failure --no-tests=error

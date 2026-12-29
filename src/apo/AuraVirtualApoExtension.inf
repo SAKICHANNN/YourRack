@@ -1,0 +1,51 @@
+; Optional isolated-target qualification extension. Matches ONLY AURA's own
+; root virtual driver. MFX DEFAULT only; no arbitrary physical/OEM endpoint.
+; AURA AGPL-3.0. Unsigned; preparing this file does not authorize installation.
+[Version]
+Signature="$Windows NT$"
+Class=Extension
+ClassGuid={e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+ExtensionId={75A4F452-417B-4235-8D37-AB007D0869A0}
+Provider=%Provider%
+DriverVer=10/06/2026,0.3.0.0
+CatalogFile=AuraVirtualApoExtension.cat
+PnpLockDown=1
+
+[Manufacturer]
+%Provider%=AURA,NTamd64.10.0...22621
+[AURA.NTamd64.10.0...22621]
+%Description%=Extension,Root\AURA_VIRTUAL_AUDIO
+[Extension.NT]
+[Extension.NT.Components]
+AddComponent=AuraToneEq,,Apo.Component
+[Apo.Component]
+ComponentIDs=VEN_AURA&CID_TONEEQ
+Description="AURA tone EQ component (development)"
+[Extension.NT.Interfaces]
+AddInterface=%KSCATEGORY_AUDIO%,"TopologyAura",Apo.Interface
+AddInterface=%KSCATEGORY_TOPOLOGY%,"TopologyAura",Apo.Interface
+[Apo.Interface]
+AddReg=Apo.Effects
+[Apo.Effects]
+HKR,FX\0,%PKEY_FX_Association%,,%KSNODETYPE_ANY%
+HKR,FX\0,%PKEY_FX_ModeEffectClsid%,,%ApoClsid%
+HKR,FX\0,%PKEY_MFX_Modes%,0x00010000,%ModeDefault%
+; Windows 11 CAPX settings only. Do not add legacy custom properties at FX\0.
+HKR,FX\0\%ApoContext%,%PKEY_FX_Association%,,%KSNODETYPE_ANY%
+HKR,FX\0\%ApoContext%\Default,,0x00000010
+HKR,FX\0\%ApoContext%\User,,0x00000010
+; No custom properties: this checked-in binding is neutral. A separately
+; reviewed generated profile may add PID2 EQP1 for distinguishable testing.
+
+[Strings]
+Provider="AURA Project"
+Description="AURA virtual endpoint tone EQ extension (development)"
+ApoClsid="{633EFB20-501B-4B55-A1A5-54F5139CC1A7}"
+ApoContext="{78337292-0EB1-45BA-9DF9-9A30AFF68A37}"
+PKEY_FX_Association="{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},0"
+PKEY_FX_ModeEffectClsid="{D04E05A6-594B-4FB6-A80D-01AF5EED7D1D},6"
+PKEY_MFX_Modes="{D3993A3F-99C2-4402-B5EC-A92A0367664B},6"
+ModeDefault="{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}"
+KSNODETYPE_ANY="{00000000-0000-0000-0000-000000000000}"
+KSCATEGORY_AUDIO="{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_TOPOLOGY="{DDA54A40-1E4C-11D1-A050-405705C10000}"
