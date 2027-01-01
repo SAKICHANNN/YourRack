@@ -49,10 +49,10 @@ inline juce::var spectralPaintChecks(const juce::File& directory)
             if (std::memcmp(left.getLinePointer(y), right.getLinePointer(y), size_t(a.getWidth() * left.pixelStride))) return false;
         return true;
     };
-    const auto initial = render(); const auto initialFascia = panel.fascia;
+    const auto initial = render(); const auto initialFascia = panel.fascia.cachedImage();
     auto* protection = find(find, panel, "spectralProtectionPlot");
     auto* focus = find(find, panel, "spectralFocusPlot");
-    check("actual Spectral editor exposes its original protection and focus components", protection && focus && panel.fascia.isValid());
+    check("actual Spectral editor exposes its original protection and focus components", protection && focus && panel.fascia.cachedImage().isValid());
     if (!protection || !focus)
     {
         auto* result = new juce::DynamicObject; result->setProperty("checks", checks); result->setProperty("count", checks.size());
@@ -73,7 +73,7 @@ inline juce::var spectralPaintChecks(const juce::File& directory)
     // Counting caches replace rendering. Remove them before every image check.
     protection->setCachedComponentImage(nullptr); panel.setCachedComponentImage(nullptr);
     effect.getStateInformation(afterIdle);
-    check("idle polling preserves processor bytes and the existing fascia Image identity", beforeIdle == afterIdle && initialFascia == panel.fascia
+    check("idle polling preserves processor bytes and the existing fascia Image identity", beforeIdle == afterIdle && initialFascia == panel.fascia.cachedImage()
         && samePixels(initial, render()) && !effect.isPrepared());
 
     auto observation = panel.spectralObservation(); observation.sampleRate = 48000; observation.frames = 1;
@@ -131,7 +131,7 @@ inline juce::var spectralPaintChecks(const juce::File& directory)
     { juce::Graphics graphics(composed); graphics.reduceClipRegion(area); panel.paintEntireComponent(graphics, true); }
     const auto forced = render();
     check("stale-only local damage composes the same pixels as a forced complete paint", damage == BuiltinEditor::spectralReduction
-        && samePixels(composed, forced) && panel.fascia == initialFascia);
+        && samePixels(composed, forced) && panel.fascia.cachedImage() == initialFascia);
     std::array<double, 5> paintMs{};
     for (auto& ms : paintMs)
     { const auto at = juce::Time::getHighResolutionTicks(); const auto image = render();
@@ -154,7 +154,7 @@ inline juce::var spectralPaintChecks(const juce::File& directory)
     { const auto now = juce::Time::getCurrentTime(); return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), point,
         juce::ModifierKeys::leftButtonModifier, 1, 0, 0, 0, 0, target, target, now, point, now, clicks, false); };
     panel.spectralDetails.onClick();
-    check("same-size explicit disclosure invalidates fascia without changing the chassis size", panel.spectralAdvanced && !panel.fascia.isValid()
+    check("same-size explicit disclosure invalidates fascia without changing the chassis size", panel.spectralAdvanced && !panel.fascia.cachedImage().isValid()
         && panel.getWidth() == 1080 && panel.getHeight() == 426);
     auto* frequency = parameter("focusHz"); auto* enabled = parameter("protectEnabled"); auto* low = parameter("protectLowHz");
     frequency->addListener(&focusGesture); low->addListener(&protectionGesture);

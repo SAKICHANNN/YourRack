@@ -163,6 +163,7 @@ class RackView final : public juce::Component, private juce::Timer, public juce:
     void showMachinePicker(const juce::String& context, bool includeIr, std::function<void(MachinePicker::Choice)>,
         bool includeEq = false, std::function<void()> cancelled = {}, const juce::Array<PluginRecord>& imported = {});
     using PluginImportReturn = std::function<void(const juce::Array<PluginRecord>&, const juce::String&)>;
+    void showLocalPluginFiles(LocalPluginFiles, PluginImportReturn);
     void showHeadphoneProfiles(const juce::String& context, std::function<void(MachinePicker::Choice)> selected,
         const juce::String& previousQuery, const juce::String& previousCaption, PluginImportReturn back);
     PluginImportReturn capturePluginImportReturn(const juce::String& context, bool includeIr, std::function<void(MachinePicker::Choice)>,
@@ -214,6 +215,7 @@ class RackView final : public juce::Component, private juce::Timer, public juce:
     juce::String machineEditorId;
     juce::String starterPreviewMachine;
     bool showingStarterPreview() const noexcept;
+    juce::String draftActionHint() const;
     std::unique_ptr<AuthoringNodeCanvas> nodeCanvas;
     juce::TextButton nodesTab{juce::String::fromUTF8("组合效果")}, mixTab{juce::String::fromUTF8("混合与音量")},
         fitNodes{juce::String::fromUTF8("适应画面")};
@@ -225,7 +227,8 @@ class RackView final : public juce::Component, private juce::Timer, public juce:
     juce::String initialInsertSearch;
     juce::String initialSavedInstance;
     bool initialLocateOnly = false;
-    juce::String initialVoicingControl, initialVoicingPhrase;
+    juce::String initialVoicingControl, initialVoicingPhrase, firstListeningChoice, afterListeningInsert;
+    bool focusedPanel = false;
     bool initialFullLibrary = false;
     bool saveAsPresetRequested = false;
     uint64_t requestedWorkspaceToken = 0, completedWorkspaceRequest = 0;

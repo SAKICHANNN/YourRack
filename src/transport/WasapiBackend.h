@@ -141,6 +141,7 @@ public:
         CaptureFault captureFault;
         uint64_t captureWaveformConcealedFrames = 0;
         bool stoppedOnActiveDeadline = false;
+        uint64_t sharedWriteDeferrals = 0;
         // Immutable preparation metadata. Clock/captureFault fill uses
         // source.clockInputRate; capture positions and repair budgets remain raw.
         CaptureClockBridge::Metadata source{};

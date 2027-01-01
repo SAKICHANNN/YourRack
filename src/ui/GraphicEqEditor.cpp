@@ -184,6 +184,10 @@ GraphicEqEditor::GraphicEqEditor(GraphicEqProcessor& owner)
     exportCurve.onClick = [this] { chooseCurveExport(); }; addAndMakeVisible(exportCurve);
     curveTools.setComponentID("curveTools"); curveTools.setButtonText(u("曲线工具  ▾"));
     curveTools.onClick = [this] { showCurveTools(); }; addAndMakeVisible(curveTools);
+    detailView.setComponentID("curveDetails");
+    detailView.setTooltip(u("切换混合、输出、相位和延迟详情，保留当前曲线。"));
+    detailView.onClick = [this] { setDetailView(!detailShown); };
+    addChildComponent(detailView);
     viewport.setScrollBarsShown(true, false);
     viewport.setTitle(u("已应用曲线的文本 · 只读")); addChildComponent(viewport);
     const auto configureDraftDial = [this](juce::Slider& slider, const char* id, const char* title,
@@ -228,23 +232,31 @@ GraphicEqEditor::GraphicEqEditor(GraphicEqProcessor& owner)
     preamp.onValueChange = [this]
     {
         if (!syncingControls && canEdit())
-        { auto before = draftState(); draft.preampDb = preamp.getValue(); draftEdited(std::move(before)); }
+        {
+            auto before = gestureStart ? std::nullopt : std::optional{draftState()};
+            draft.preampDb = preamp.getValue();
+            draftEdited(std::move(before));
+        }
     };
     const auto configureButton = [this](juce::TextButton& button, const char* id, const char* text)
     { button.setComponentID(id); button.setButtonText(u(text)); addChildComponent(button); };
     configureButton(addPoint, "curveAdd", "添加频点");
     configureButton(deletePoint, "curveDelete", "删除频点");
+    addPoint.setTooltip(u("在间距最大的两个频点之间加点。也可在图上双击或直接拖动空白处。"));
+    deletePoint.setTooltip(u("删除选中的频点，至少保留一个。选中图上的频点后也可以按 Delete。"));
     configureButton(applyCurve, "curveApply", "应用曲线");
+    applyCurve.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff88542f));
     applyCurve.setDescription(u("将曲线和相位应用到机架草稿。保存整个机架请用顶部按钮。"));
-    configureButton(resetCurve, "curveReset", "恢复已应用曲线");
+    configureButton(resetCurve, "curveReset", "还原曲线");
+    resetCurve.setTooltip(u("还原到已应用的曲线和相位，保留混合与输出微调。"));
     phase.setComponentID("curvePhase");
     phase.setTitle(u("曲线 EQ 相位"));
     for (const auto mode : {PhaseMode::minimumPhase, PhaseMode::linearPhase, PhaseMode::shortLinearPhase})
         phase.addItem(phaseLabel(mode), int(mode) + 1);
     addChildComponent(phase);
-    configureButton(undoCurve, "curveUndo", "撤销 / UNDO");
-    configureButton(redoCurve, "curveRedo", "重做 / REDO");
-    configureButton(headroom, "curveHeadroom", "曲线余量 / HEADROOM");
+    configureButton(undoCurve, "curveUndo", "撤销");
+    configureButton(redoCurve, "curveRedo", "重做");
+    configureButton(headroom, "curveHeadroom", "预留余量");
     headroom.setTooltip(u("按目标曲线最高增益，降低前级以预留1dB；保留已有更低前级，可撤销。不是限幅器，不保证FIR瞬态或整链不削波；MIX、TRIM与后续处理不计入。前级最低-24dB，不足时提示。"));
     headroom.onClick = [this] { reserveHeadroom(); };
     undoCurve.setTooltip(u("撤销本次打开内的一步曲线编辑；连续拖动算一步。Ctrl+Z / ⌘Z。MIX、TRIM和机架接线保持。"));
@@ -314,6 +326,14 @@ GraphicEqEditor::~GraphicEqEditor()
 {
     stopTimer(); curveExportChooser.reset(); viewport.setViewedComponent(nullptr, false); attachment.reset(); trimAttachment.reset(); setLookAndFeel(nullptr);
 }
+void GraphicEqEditor::setDetailView(bool open)
+{
+    if (!canEdit() || graphDragging || axesFrozen || sourceShown || detailShown == open) return;
+    detailShown = open;
+    updateDraftControls();
+    resized();
+    repaint();
+}
 void GraphicEqEditor::setPreviewSampleRate(double rate)
 {
     const auto next = supportedInternalProcessingSampleRate(rate) ? uint32_t(rate) : 0u;
@@ -342,7 +362,7 @@ void GraphicEqEditor::setLiveCurveEditing(bool enabled)
                                 : "连续调节选中频点的增益，双击回到0dB；只改草稿。"));
     preamp.setTooltip(u(liveEditing ? "实时曲线前级，-24至0dB；双击回到0dB。后台生成后平滑生效。"
                                   : "草稿曲线整体前级，-24至0dB；双击回到0dB。"));
-    gain.setTooltip(gain.getTooltip() + u(" 按住 Shift 拖动频点可锁定频率。") + gain.getDescription());preamp.setTooltip(preamp.getTooltip()+preamp.getDescription());
+    gain.setTooltip(gain.getTooltip() + u(" 按住 Shift 拖动可锁定频率。选中频点后，左右键换点，上下键调节 0.5 dB，按住 Shift 可细调 0.1 dB。") + gain.getDescription());preamp.setTooltip(preamp.getTooltip()+preamp.getDescription());
     displayedAudible = effect.audibleCurveGeneration(); liveDirty = false;
     ownsLiveDraft = false; localDraftGeneration = 0;
     deferredDraftFollow = false;
@@ -429,19 +449,61 @@ void GraphicEqEditor::chooseCurveExport(bool show)
 }
 GraphicEqEditor::PanelLayout GraphicEqEditor::panelLayout() const
 {
-    // At short drawer heights, keep the graph tall by taking height out of
-    // the three lower rotary controls. Their numeric boxes keep full height.
-    const int compact = juce::jlimit(0, 32, 400 - getHeight());
-    const int controls = getHeight() - 154 + compact;
-    return {{24, 78, getWidth() - 372, controls - 90}, {getWidth() - 508, controls + 76, 484, 34},
-        {24, 64, getWidth() - 396, 16}, {64.f, 108.f, float(getWidth() - 445), float(controls - 152)}, controls};
+    // Keep the numeric boxes, action row and point selection stationary when
+    // opening the extra controls. The plot itself owns the released width.
+    const int controls = getHeight() - 146 + juce::jlimit(0, 28, 388 - getHeight());
+    const int actionWidth = juce::jlimit(273, 484, getWidth() - 488);
+    const auto actions = juce::Rectangle<int>{getWidth() - 24 - actionWidth, controls, actionWidth, 80};
+    const int side = isDetailView() ? 318 : 0;
+    const int top = isDetailView() ? 66 : 46;
+    const auto graph = juce::Rectangle<int>{24, top, getWidth() - 48 - side, controls - top - 12};
+    return {graph, {actions.getX(), controls + 80, actionWidth, 32}, {24, 40, getWidth() - 48, 22}, actions,
+        graph.toFloat().withTrimmedLeft(40.f).withTrimmedRight(33.f).withTrimmedTop(30.f).withTrimmedBottom(32.f), controls};
 }
-std::array<juce::Rectangle<int>, 3> GraphicEqEditor::dragPaintBounds() const
+juce::Rectangle<int> GraphicEqEditor::dragReadoutBounds(const GraphicEqPoint& point) const
 {
+    const auto handle = pointPosition(point).roundToInt();
+    const auto area = plotBounds().getSmallestIntegerContainer().reduced(2);
+    constexpr int width = 150, height = 22, gap = 12;
+    const int left = handle.x + gap + width <= area.getRight() ? handle.x + gap : handle.x - width - gap;
+    const int top = handle.y - height - gap >= area.getY() ? handle.y - height - gap : handle.y + gap;
+    return juce::Rectangle<int>(left, top, width, height).constrainedWithin(area);
+}
+GraphicEqEditor::PointMove GraphicEqEditor::capturePointMove() const
+{
+    return {draft.points[size_t(selectedPoint)], draftChanged(), liveEditing && effect.liveCurveEditPending(),
+        commitError.isNotEmpty() || headroomNotice.isNotEmpty()};
+}
+std::array<juce::Rectangle<int>, 5> GraphicEqEditor::dragPaintBounds(const PointMove& previous) const
+{
+    // A point cannot cross either neighbour. With axes frozen, its two
+    // straight segments and both readout positions bound the moving ink.
     const auto layout = panelLayout();
-    // The graph frame covers both handle positions, drag readout and legend.
-    // Expand for the display halo. Numeric controls repaint their own bounds.
-    return {layout.graph.expanded(2), layout.summary.expanded(2), layout.status.expanded(2)};
+    const auto index = size_t(selectedPoint);
+    const auto& current = draft.points[index];
+    const auto a = pointPosition(previous.point), b = pointPosition(current);
+    const auto left = index > 0 ? pointPosition(draft.points[index - 1]) : a.withX(layout.plot.getX());
+    const auto right = index + 1 < draft.points.size() ? pointPosition(draft.points[index + 1]) : b.withX(layout.plot.getRight());
+    // The coloured envelope follows the target all the way to 0 dB,
+    // including when both neighbours are on the same side of zero.
+    const auto zero = pointPosition({1000., -draft.preampDb}).y;
+    const auto top = std::min({left.y, right.y, a.y, b.y, zero});
+    const auto bottom = std::max({left.y, right.y, a.y, b.y, zero});
+    const auto moving = juce::Rectangle<float>::leftTopRightBottom(left.x, top, right.x, bottom)
+        .expanded(12.f).getSmallestIntegerContainer().getIntersection(layout.graph);
+    const bool pendingChanged = liveEditing && previous.livePending != effect.liveCurveEditPending();
+    const bool statusChanged = pendingChanged || previous.notice || commitError.isNotEmpty()
+        || (!liveEditing && previous.changed != draftChanged());
+    // The label follows a grabbed point but stays in the top-right
+    // legend when turning a dial. Erase the old position in both cases.
+    const bool followsHandle = graphDragging && layout.canFloatReading();
+    const auto legend = layout.legend();
+    const auto fixed = layout.hasPointReading() ? legend.withTrimmedLeft(legend.getWidth() - PanelLayout::readingWidth).expanded(3)
+                                               : juce::Rectangle<int>{};
+    return {moving, followsHandle ? dragReadoutBounds(previous.point).expanded(2) : fixed,
+        followsHandle ? dragReadoutBounds(current).expanded(2) : juce::Rectangle<int>{},
+        pendingChanged ? layout.graph.withHeight(26).expanded(2) : juce::Rectangle<int>{},
+        statusChanged ? layout.status.expanded(2) : juce::Rectangle<int>{}};
 }
 juce::Rectangle<float> GraphicEqEditor::plotBounds() const
 { return authoring() ? panelLayout().plot : juce::Rectangle<float>{76, 177, float(getWidth() - 445), 199}; }
@@ -562,7 +624,7 @@ void GraphicEqEditor::pushUndo(DraftState before)
     if (undoStates.size() == 64) undoStates.erase(undoStates.begin());
     undoStates.push_back(std::move(before)); redoStates.clear();
 }
-void GraphicEqEditor::draftEdited(std::optional<DraftState> before)
+void GraphicEqEditor::draftEdited(std::optional<DraftState> before, std::optional<PointMove> previousHandle)
 {
     if (!before || before->curve != draft || before->phase != stagedPhase)
     {
@@ -570,8 +632,19 @@ void GraphicEqEditor::draftEdited(std::optional<DraftState> before)
         liveDirty = true; commitError.clear(); headroomNotice.clear(); submitLiveDraft();
     }
     updateDraftControls();
-    if (graphDragging && axesFrozen)
-        for (const auto& damage : dragPaintBounds()) repaint(damage);
+    if (axesFrozen && previousHandle && selectedPoint >= 0 && size_t(selectedPoint) < draft.points.size())
+    {
+        for (const auto& damage : dragPaintBounds(*previousHandle))
+            if (!damage.isEmpty()) repaint(damage);
+    }
+    else if (axesFrozen && gestureStart && !before && !previousHandle)
+    {
+        // A held preamp dial shifts every segment. The other controls
+        // repaint themselves, including a change of Apply availability.
+        const auto layout = panelLayout();
+        repaint(layout.graph.expanded(2));
+        repaint(layout.status.expanded(2));
+    }
     else repaint();
 }
 void GraphicEqEditor::reserveHeadroom()
@@ -628,6 +701,7 @@ void GraphicEqEditor::reserveTransientHeadroom()
 void GraphicEqEditor::stepHistory(bool redo)
 {
     if (!canEdit() || axesFrozen || graphDragging) return;
+    highlightPoint(-1);
     auto& from = redo ? redoStates : undoStates;
     auto& to = redo ? undoStates : redoStates;
     if (from.empty()) return;
@@ -641,6 +715,41 @@ void GraphicEqEditor::stepHistory(bool redo)
 bool GraphicEqEditor::keyPressed(const juce::KeyPress& key)
 {
     const int modifiers = key.getModifiers().getRawFlags();
+    const auto code = key.getKeyCode();
+    // The plot owns these keys only when it has focus itself. Never
+    // steal Delete from a number box, or let it remove the rack slot.
+    if (authoring() && !sourceShown && hasKeyboardFocus(false))
+    {
+        const bool erase = modifiers == 0 && code == juce::KeyPress::deleteKey;
+        const bool choose = modifiers == 0 && (code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey);
+        const bool nudge = (modifiers == 0 || modifiers == juce::ModifierKeys::shiftModifier)
+            && (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey);
+        if (erase || choose || nudge)
+        {
+            if (!canEdit() || axesFrozen || graphDragging || draft.points.empty()) return true;
+            highlightPoint(-1);
+            if (choose)
+            {
+                const int last = int(draft.points.size()) - 1;
+                const int step = code == juce::KeyPress::leftKey ? -1 : 1;
+                selectedPoint = selectedPoint < 0 ? (step < 0 ? last : 0)
+                                                  : juce::jlimit(0, last, selectedPoint + step);
+                updateDraftControls();
+                repaint();
+            }
+            else if (erase)
+            {
+                if (deletePoint.isEnabled()) deletePoint.onClick();
+            }
+            else if (selectedPoint >= 0 && size_t(selectedPoint) < draft.points.size())
+            {
+                const auto point = draft.points[size_t(selectedPoint)];
+                const double step = modifiers == 0 ? .5 : .1;
+                setSelectedPoint(point.frequencyHz, point.gainDb + (code == juce::KeyPress::upKey ? step : -step));
+            }
+            return true;
+        }
+    }
     const bool redo = modifiers == (juce::ModifierKeys::commandModifier | juce::ModifierKeys::shiftModifier);
     if ((key.getKeyCode() != 'Z' && key.getKeyCode() != 'z')
         || (!redo && modifiers != juce::ModifierKeys::commandModifier)) return false;
@@ -664,8 +773,9 @@ void GraphicEqEditor::setSelectedPoint(double hz, double db)
     // The press already captured the undo state. Moving the same point does
     // not need another copy of the curve until a new gesture starts.
     auto before = gestureStart ? std::nullopt : std::optional{draftState()};
+    const auto previous = capturePointMove();
     draft.points[index] = next;
-    draftEdited(std::move(before));
+    draftEdited(std::move(before), previous);
 }
 void GraphicEqEditor::insertPoint(double hz, double db)
 {
@@ -686,9 +796,20 @@ void GraphicEqEditor::updateDraftControls()
     const bool betweenGestures = enabled && !axesFrozen && !graphDragging;
     // Set each final state once. JUCE repaints and can move keyboard focus on
     // each enablement change, even if two changes leave a control unchanged.
-    for (juce::Component* component : std::array<juce::Component*, 10>{&frequency, &gain, &preamp,
-        &addPoint, &deletePoint, &resetCurve, &phase, &undoCurve, &redoCurve, &headroom})
+    for (juce::Component* component : std::array<juce::Component*, 6>{&frequency, &gain, &preamp,
+        &addPoint, &deletePoint, &headroom})
         component->setVisible(visible);
+    // Keep fixed key positions. The main face exposes history and
+    // commit actions only when they can refer to a real edit.
+    undoCurve.setVisible(visible && (isDetailView() || !undoStates.empty()));
+    redoCurve.setVisible(visible && (isDetailView() || !redoStates.empty()));
+    phase.setVisible(isDetailView());
+    mix.setVisible(!visible || detailShown);
+    trim.setVisible(!visible || detailShown);
+    detailView.setVisible(visible && !sourceShown);
+    detailView.setEnabled(betweenGestures);
+    detailView.setButtonText(u(detailShown ? "返回常用" : "精细调节"));
+    detailView.setToggleState(detailShown, juce::dontSendNotification);
     const bool hasPoint = selectedPoint >= 0 && size_t(selectedPoint) < draft.points.size();
     frequency.setEnabled(enabled && hasPoint); gain.setEnabled(enabled && hasPoint); preamp.setEnabled(enabled);
     syncingControls = true;
@@ -716,7 +837,9 @@ void GraphicEqEditor::updateDraftControls()
     phase.setTooltip(liveEditing ? u("相位和延迟在开机期间固定；停止后可切换。")
         : u("切换后点「应用曲线」。线性相位可能产生前振铃，精细曲线需要更长延迟。")
             + (delay.isNotEmpty() ? "\n" + delay : juce::String()));
-    applyCurve.setVisible(visible && !liveEditing);
+    const bool showCommit = visible && (isDetailView() || changed || commitPending);
+    resetCurve.setVisible(showCommit);
+    applyCurve.setVisible(showCommit && !liveEditing);
     applyCurve.setTooltip(commitError.isNotEmpty() ? commitError : applyCurve.getDescription());
     mix.setEnabled(!commitPending); trim.setEnabled(!commitPending); showSource.setEnabled(!commitPending);
     exportCurve.setEnabled(!commitPending && !exportPending && !axesFrozen && !graphDragging);
@@ -742,8 +865,36 @@ void GraphicEqEditor::showCurveTools()
         else if (choice == 3 && safe->transientHeadroom.isEnabled()) safe->reserveTransientHeadroom();
     });
 }
+void GraphicEqEditor::highlightPoint(int index)
+{
+    if (hoveredPoint == index) return;
+    const auto invalidate = [&](int i)
+    {
+        if (i < 0 || size_t(i) >= draft.points.size()) return;
+        const auto p = pointPosition(draft.points[size_t(i)]).roundToInt();
+        repaint(juce::Rectangle<int>(29, 29).withCentre(p));
+    };
+    invalidate(hoveredPoint);
+    hoveredPoint = index;
+    invalidate(hoveredPoint);
+}
+void GraphicEqEditor::mouseMove(const juce::MouseEvent& event)
+{
+    const bool available = canEdit() && !sourceShown && !axesFrozen;
+    const int hit = available ? nearestPoint(event.position, pointHitRadius) : -1;
+    highlightPoint(hit);
+    const bool insert = available && draft.points.size() < GraphicEqDesign::maxPoints && plotBounds().contains(event.position);
+    setMouseCursor(hit >= 0 ? juce::MouseCursor::DraggingHandCursor
+                   : insert ? juce::MouseCursor::CrosshairCursor : juce::MouseCursor::NormalCursor);
+}
+void GraphicEqEditor::mouseExit(const juce::MouseEvent&)
+{
+    highlightPoint(-1);
+    setMouseCursor(juce::MouseCursor::NormalCursor);
+}
 void GraphicEqEditor::mouseDown(const juce::MouseEvent& event)
 {
+    highlightPoint(-1);
     if (!canEdit() || sourceShown || !event.mods.isLeftButtonDown()) return;
     const int hit = nearestPoint(event.position, pointHitRadius);
     if (hit < 0 && !plotBounds().contains(event.position)) return;
@@ -915,23 +1066,40 @@ void GraphicEqEditor::fitSourceDisplay()
 
 void GraphicEqEditor::resized()
 {
+    highlightPoint(-1);
     const auto layout = panelLayout();
     viewport.setBounds(authoring() ? layout.graph.reduced(12).withTrimmedTop(20)
                                   : juce::Rectangle<int>{45, 151, getWidth() - 401, 252});
     fitSourceDisplay();
     if (authoring())
     {
-        const int y = layout.controlsY;
-        const int headroomY = juce::jmin(238, y - 28);
-        mix.setBounds(getWidth()-328, 104, 140, headroomY - 110);
-        trim.setBounds(getWidth()-176, 104, 140, headroomY - 110);
-        undoCurve.setBounds(getWidth()-352, 16, 96, 26); redoCurve.setBounds(getWidth()-248, 16, 96, 26);
-        curveTools.setBounds(getWidth()-144, 16, 120, 26);
-        const int dialHeight = getHeight() - y - 50;
-        frequency.setBounds(24,y+18,132,dialHeight); gain.setBounds(172,y+18,132,dialHeight); preamp.setBounds(320,y+18,132,dialHeight);
-        addPoint.setBounds(getWidth()-508,y+5,100,28); deletePoint.setBounds(getWidth()-400,y+5,100,28);
-        phase.setBounds(getWidth()-292,y+5,268,28); resetCurve.setBounds(getWidth()-508,y+41,228,30);
-        applyCurve.setBounds(getWidth()-272,y+41,248,30); headroom.setBounds(getWidth()-328,headroomY,292,26);
+        const int y = layout.controlsY, right = getWidth() - 24;
+        auto keys = juce::Rectangle<int>{right - 326, 9, 326, 30};
+        undoCurve.setBounds(keys.removeFromLeft(60)); keys.removeFromLeft(4);
+        redoCurve.setBounds(keys.removeFromLeft(60)); keys.removeFromLeft(8);
+        curveTools.setBounds(keys.removeFromLeft(94)); keys.removeFromLeft(6);
+        detailView.setBounds(keys);
+        showSource.setBounds(keys);
+        const int pitch = juce::jmin(148, (layout.actions.getX() - 24) / 3);
+        const int dialHeight = getHeight() - y - 42;
+        int x = 24;
+        for (auto* dial : std::array<juce::Slider*, 3>{&frequency, &gain, &preamp})
+        {
+            dial->setBounds(x, y + 20, 132, dialHeight);
+            x += pitch;
+        }
+        auto top = layout.actions.withTrimmedTop(3).withHeight(32);
+        const int keyWidth = (top.getWidth() - 14) / 3;
+        addPoint.setBounds(top.removeFromLeft(keyWidth)); top.removeFromLeft(7);
+        deletePoint.setBounds(top.removeFromLeft(keyWidth)); top.removeFromLeft(7);
+        headroom.setBounds(top);
+        auto bottom = layout.actions.withTrimmedTop(41).withHeight(36);
+        resetCurve.setBounds(bottom.removeFromLeft(bottom.getWidth() * (liveEditing ? 100 : 40) / 100));
+        applyCurve.setBounds(liveEditing ? juce::Rectangle<int>() : bottom.withTrimmedLeft(7));
+        const int selectorY = juce::jmin(276, layout.graph.getBottom() - 32);
+        mix.setBounds(right - 294, 89, 140, selectorY - 96);
+        trim.setBounds(right - 144, 89, 140, selectorY - 96);
+        phase.setBounds(right - 296, selectorY, 292, 30);
         return;
     }
     mix.setBounds(getWidth() - 330, 170, 134, 169);
@@ -949,56 +1117,121 @@ void GraphicEqEditor::resized()
 }
 void GraphicEqEditor::paint(juce::Graphics& g)
 {
-    hifi::chassis(g, getLocalBounds());
     const bool linear = GraphicEqDesign::isLinearPhase(savedPhase);
     const bool compact = authoring(); const auto layout = panelLayout();
-    const bool livePending = liveEditing && effect.liveCurveEditPending();
-    const auto mode = u(liveEditing ? "实时调节" : compact ? "机架草稿" : "曲线只读");
-    hifi::screenLabel(g, u("曲线 EQ  /  ") + mode + u("  ·  ") + phaseLabel(savedPhase),
-        compact ? juce::Rectangle<int>{24,16,getWidth()-400,24} : juce::Rectangle<int>{36,29,630,25}, compact ? 16 : 18, hifi::accent);
-    const auto subtitle = savedTitle.isNotEmpty() && savedTitle != "Curve EQ" && savedTitle != u("曲线 EQ")
-        ? savedTitle : u(sourceShown ? "在「曲线工具」中选择「返回曲线」查看频响图"
-            : !compact ? "仍可调节混合与输出微调" : "拖动频点调节音色，双击空白处添加频点");
-    hifi::screenLabel(g, subtitle, compact ? juce::Rectangle<int>{24,44,getWidth()-396,18} : juce::Rectangle<int>{36,64,getWidth()-72,24}, compact ? 12 : 14);
-    const auto& visibleCurve = authoring() ? draft : savedCurve;
-    hifi::screenLabel(g, juce::String(int(visibleCurve.points.size())) + (compact ? "/" + juce::String(int(GraphicEqDesign::maxPoints)) : juce::String()) + u(" 个频点 · 左右共用 · ")
-        + u(liveEditing ? "目标前级 " : authoring() ? "前级 " : "文件前级 ") + juce::String(visibleCurve.preampDb, 2) + " dB"
-        + (compact && !liveEditing && draftChanged() ? u(" · 曲线未应用") : juce::String()),
-        compact ? layout.summary : juce::Rectangle<int>{36,102,getWidth()-404,22}, compact ? 11 : 12, hifi::muted);
     const auto graphBounds = compact ? layout.graph : juce::Rectangle<int>{32,137,getWidth()-372,280};
     const bool paintGraph = g.clipRegionIntersects(graphBounds.expanded(2));
-    if (paintGraph) hifi::inset(g, graphBounds);
-    hifi::screenLabel(g, u("MIX / 校正混合"), {getWidth() - (compact ? 328 : 332), compact ? 82 : 139, 148, 23}, 12, hifi::accent);
-    hifi::screenLabel(g, u("TRIM / 输出微调"), {getWidth() - (compact ? 176 : 179), compact ? 82 : 139, 148, 23}, 12, hifi::accent);
-    if (preparedRate)
+    const auto plot = plotBounds();
+    const auto [minimum, maximum] = plotRange();
+    const auto x = [&](double hz) { return plot.getX() + float(std::log(hz / 20) / std::log(1000.0)) * plot.getWidth(); };
+    const auto y = [&](double db) { return plot.getBottom() - float((db - minimum) / (maximum - minimum)) * plot.getHeight(); };
+    face.paint(g, getLocalBounds(), {compact, isDetailView(), sourceShown, minimum, maximum}, [&](juce::Graphics& ink)
     {
-        hifi::screenLabel(g, u(authoring() ? "已应用误差 " : "频点误差 ") + juce::String(gridErrorDb, 3) + " dB"
-            + (compact ? " @ " + juce::String(gridErrorHz,1) + " Hz" : juce::String()), {getWidth() - (compact ? 352 : 332), compact ? 64 : 340, compact ? 328 : 296, compact ? 16 : 20}, compact ? 10 : 12,
-            gridErrorDb > .1 ? hifi::copper : hifi::muted);
-        if (!compact) hifi::screenLabel(g, "@ " + juce::String(gridErrorHz, 1) + u(" Hz / 抽样"), {getWidth() - 332, 399, 296, 18}, 10, hifi::muted);
+        hifi::chassis(ink, getLocalBounds());
+        hifi::inset(ink, graphBounds);
+        if (sourceShown) return;
+        const double step = maximum - minimum > 48 ? 24 : 6;
+        for (double db = minimum; db <= maximum; db += step)
+        {
+            hifi::screenLine(ink, plot.getX(), y(db), plot.getRight(), y(db), hifi::muted.withAlpha(db == 0 ? .5f : .18f), .7f);
+            hifi::screenLabel(ink, juce::String(db, 0), {39, int(y(db)) - 8, 34, 18}, 11, hifi::muted);
+        }
+        for (const auto hz : {20, 100, 1000, 10000, 20000})
+        {
+            hifi::screenLine(ink, x(hz), plot.getY(), x(hz), plot.getBottom(), hifi::muted.withAlpha(.15f), .7f);
+            hifi::screenLabel(ink, hz >= 1000 ? juce::String(hz / 1000) + "k" : juce::String(hz), {int(x(hz)) - 12, int(plot.getBottom())+3, 39, 20}, 11, hifi::muted);
+        }
+        if (compact && plot.getWidth() >= 480.f)
+        {
+            const auto mark = [&](int hz, const char* label, juce::Colour colour)
+            {
+                const auto zone = juce::Rectangle<int>{int(x(hz)) - 32, int(plot.getBottom()) + 3, 64, 20};
+                hifi::screenText(ink, u(label), zone, 11, colour, juce::Justification::centred);
+            };
+            mark(46, "低音", juce::Colour(0xffecad7d));
+            mark(410, "中音", juce::Colour(0xffbed4a7));
+            mark(4200, "高音", juce::Colour(0xffa6d5dc));
+        }
+    });
+    const bool livePending = liveEditing && effect.liveCurveEditPending();
+    const auto rateText = preparedRate ? juce::String(preparedRate / 1000.0, 1) + (compact ? "kHz · " : " kHz · ") + juce::String(int(preparedTaps))
+        + (compact ? "taps · " : " taps · ") + juce::String(effect.getLatencySamples()) + (compact ? "smp / " : " samples / ")
+        + juce::String(1000.0 * effect.getLatencySamples() / preparedRate, 2) + (compact ? "ms" : " ms")
+        : previewRate ? juce::String(previewRate / 1000.0, 1) + u(" kHz 预览 · 启动时生成 FIR")
+        : u(compact ? "启动时计算延迟" : "尚未准备 · 启动时按实际内部采样率生成 FIR");
+    const auto& visibleCurve = compact ? draft : savedCurve;
+    const bool hasTitle = savedTitle.isNotEmpty() && savedTitle != "Curve EQ" && savedTitle != u("曲线 EQ");
+    const auto pointCount = juce::String(int(visibleCurve.points.size())) + u(" 个频点");
+    if (compact && g.clipRegionIntersects(getLocalBounds().withHeight(graphBounds.getY() + 2)))
+    {
+        auto info = layout.summary;
+        if (isDetailView())
+        {
+            const auto title = u(liveEditing ? "曲线 EQ   ·   实时" : "曲线 EQ   ·   草稿")
+                + (hasTitle ? "    " + savedTitle : juce::String());
+            hifi::screenLabel(g, title, {24, 10, getWidth() - 388, 28}, 17, hifi::accent);
+            hifi::screenLabel(g, pointCount + "    " + phaseLabel(savedPhase), info.removeFromLeft(226), 12, hifi::accent);
+            if (preparedRate)
+                hifi::screenLabel(g, u("已应用误差 ") + juce::String(gridErrorDb, 3) + " dB @ "
+                    + juce::String(gridErrorHz, 1) + " Hz", info.removeFromLeft(248), 11,
+                    gridErrorDb > .1 ? hifi::copper : hifi::muted);
+            hifi::screenText(g, rateText, info, 11, hifi::muted, juce::Justification::centredRight);
+        }
+        else
+        {
+            const auto wet = effect.wetMixPercent(), out = effect.outputTrimDb();
+            auto actual = phaseLabel(stagedPhase);
+            if (stagedPhase != savedPhase) actual += u("（未应用）");
+            else if (preparedRate) actual += u("   ·   延迟 ") + juce::String(1000.0 * effect.getLatencySamples() / preparedRate, 2) + " ms";
+            if (wet != 100.f) actual += u("   ·   混合 ") + juce::String(wet, 2) + "%";
+            if (out != 0.f) actual += u("   ·   输出 ") + juce::String(out, 2) + " dB";
+            // Keep the curve at full height. File names and phase stay
+            // visible even when undo and redo both appear.
+            info = {24, 9, undoCurve.getX() - 36, 30};
+            const auto heading = (sourceShown ? u("已应用曲线文本") : hasTitle ? savedTitle : pointCount)
+                + u(liveEditing ? "  ·  实时" : "  ·  草稿");
+            const bool more = wet != 100.f || out != 0.f || preparedRate || stagedPhase != savedPhase;
+            const auto left = more ? juce::jmin(232, info.getWidth() * 2 / 5) : info.getWidth() - 136;
+            hifi::screenText(g, heading, info.removeFromLeft(left).reduced(0, 1), 15.f, hifi::accent);
+            info.removeFromLeft(8);
+            hifi::screenText(g, actual, info, 12, wet == 0.f || out > 0.f ? hifi::copper : hifi::accent,
+                juce::Justification::centredRight);
+        }
+    }
+    else if (!compact)
+    {
+        hifi::screenLabel(g, u("曲线 EQ   ·   只读   ·   ") + phaseLabel(savedPhase), {36,29,630,25}, 18, hifi::accent);
+        hifi::screenLabel(g, sourceShown ? u("已应用曲线文本") : hasTitle ? savedTitle : u("仍可调节混合与输出微调"),
+            {36,64,getWidth()-72,24}, 14);
+        hifi::screenLabel(g, pointCount + u(" · 左右共用 · 文件前级 ") + juce::String(visibleCurve.preampDb, 2) + " dB",
+            {36,102,getWidth()-404,22}, 12, hifi::muted);
+    }
+    const auto dialTitle = [&](const juce::Slider& dial, const char* caption)
+    {
+        const auto area = dial.getBounds().withY(dial.getY() - 21).withHeight(20);
+        if (g.clipRegionIntersects(area.expanded(2)))
+            hifi::screenText(g, u(caption), area, 13, hifi::accent, juce::Justification::centred);
+    };
+    if (!compact || isDetailView())
+    {
+        dialTitle(mix, "混合");
+        dialTitle(trim, "输出微调");
+    }
+    if (!compact && preparedRate)
+    {
+        hifi::screenLabel(g, u("频点误差 ") + juce::String(gridErrorDb, 3) + " dB",
+            {getWidth()-332,340,296,20}, 12, gridErrorDb > .1 ? hifi::copper : hifi::muted);
+        hifi::screenLabel(g, "@ " + juce::String(gridErrorHz, 1) + u(" Hz / 抽样"), {getWidth() - 332, 399, 296, 18}, 10, hifi::muted);
     }
     if (!sourceShown && paintGraph)
     {
-        const auto plot = plotBounds();
-        const auto [minimum, maximum] = plotRange();
         const bool showResponse = response.isAvailable() && (liveEditing || !responseNeedsRefresh);
         const auto targetColour = liveEditing ? hifi::copper
             : !authoring() && showResponse ? hifi::copper.withAlpha(.65f) : hifi::accent;
         const auto responseColour = liveEditing ? juce::Colour(0xffa8d6ad)
             : authoring() ? hifi::accent.withAlpha(.30f) : hifi::accent;
-        const auto x = [&](double hz) { return plot.getX() + float(std::log(hz / 20) / std::log(1000.0)) * plot.getWidth(); };
-        const auto y = [&](double db) { return plot.getBottom() - float((db - minimum) / (maximum - minimum)) * plot.getHeight(); };
-        const double step = maximum - minimum > 48 ? 24 : 6;
-        for (double db = minimum; db <= maximum; db += step)
-        {
-            hifi::screenLine(g, plot.getX(), y(db), plot.getRight(), y(db), hifi::muted.withAlpha(db == 0 ? .5f : .18f), .7f);
-            hifi::screenLabel(g, juce::String(db, 0), {39, int(y(db)) - 8, 34, 18}, 11, hifi::muted);
-        }
-        for (const auto hz : {20, 100, 1000, 10000, 20000})
-        {
-            hifi::screenLine(g, x(hz), plot.getY(), x(hz), plot.getBottom(), hifi::muted.withAlpha(.15f), .7f);
-            hifi::screenLabel(g, hz >= 1000 ? juce::String(hz / 1000) + "k" : juce::String(hz), {int(x(hz)) - 12, int(plot.getBottom())+3, 39, 20}, 11, hifi::muted);
-        }
+        const bool paintPlot = g.clipRegionIntersects(plot.getSmallestIntegerContainer().expanded(3));
+        if (paintPlot)
         {
             const juce::Graphics::ScopedSaveState clipped(g);
             if (authoring()) g.reduceClipRegion(plot.toNearestInt());
@@ -1009,63 +1242,94 @@ void GraphicEqEditor::paint(juce::Graphics& g)
                 // so these segments are the curve itself, including its end caps.
                 const auto& points = visibleCurve.points;
                 juce::Path target;
+                target.preallocateSpace(int(points.size() + 2) * 3);
                 target.startNewSubPath(plot.getX(), y(points.front().gainDb + visibleCurve.preampDb));
                 for (const auto& point : points)
                     if (point.frequencyHz > 20.0 && point.frequencyHz < 20000.0)
                         target.lineTo(x(point.frequencyHz), y(point.gainDb + visibleCurve.preampDb));
                 target.lineTo(plot.getRight(), y(points.back().gainDb + visibleCurve.preampDb));
+                if (compact && (target.getBounds().getHeight() > 0.f || target.getBounds().getY() != y(0)))
+                {
+                    auto envelope = target;
+                    envelope.lineTo(plot.getRight(), y(0));
+                    envelope.lineTo(plot.getX(), y(0));
+                    envelope.closeSubPath();
+                    juce::ColourGradient tint(juce::Colour(0x34ecad7d), plot.getX(), 0.f,
+                                              juce::Colour(0x34a6d5dc), plot.getRight(), 0.f, false);
+                    tint.addColour(.46, juce::Colour(0x2ebed4a7));
+                    g.setGradientFill(tint);
+                    g.fillPath(envelope);
+                }
                 hifi::screenPath(g, target, targetColour, 1.2f);
             }
         }
-        if (showResponse)
+        if (showResponse && paintPlot)
         {
             const juce::Graphics::ScopedSaveState clipped(g); g.reduceClipRegion(plot.toNearestInt());
             hifi::screenPath(g, appliedResponsePath(plot, minimum, maximum), responseColour, 1.6f);
         }
-        if (authoring())
+        if (compact && g.clipRegionIntersects(plot.getSmallestIntegerContainer().expanded(13)))
+        {
+            // Draw passive handles as a pair of filled paths. Even a dense
+            // import keeps every anchor, without stacking alpha on neighbours
+            // or covering the handle the listener is actually moving.
+            const float radius = draft.points.size() <= 32 ? 3.75f : 2.5f;
+            juce::Path glow, dots;
+            const auto visible = g.getClipBounds().toFloat().expanded(radius + 3.f);
             for (size_t i = 0; i < draft.points.size(); ++i)
             {
                 const auto& node = draft.points[i];
-                const juce::Point<float> point{x(node.frequencyHz), juce::jlimit(plot.getY(), plot.getBottom(), y(node.gainDb + draft.preampDb))};
-                const bool selected = int(i) == selectedPoint;
-                const float radius = selected ? 4.5f : 2.5f;
-                g.setColour(targetColour.withAlpha(selected ? .14f : .06f));
-                g.fillEllipse(point.x - radius - 2, point.y - radius - 2, radius * 2 + 4, radius * 2 + 4);
-                g.setColour(targetColour.withAlpha(selected ? 1.0f : .65f));
-                g.fillEllipse(point.x - radius, point.y - radius, radius * 2, radius * 2);
-                if (selected)
-                {
-                    g.setColour(targetColour.withAlpha(.46f));
-                    g.drawEllipse(point.x - 8.f, point.y - 8.f, 16.f, 16.f, 1.f);
-                }
+                const float px = x(node.frequencyHz);
+                if (px > visible.getRight()) break;
+                if (int(i) == selectedPoint || px < visible.getX()) continue;
+                const float py = juce::jlimit(plot.getY(), plot.getBottom(), y(node.gainDb + draft.preampDb));
+                if (!visible.contains(px, py)) continue;
+                glow.addEllipse(px - radius - 2, py - radius - 2, radius * 2 + 4, radius * 2 + 4);
+                dots.addEllipse(px - radius, py - radius, radius * 2, radius * 2);
             }
+            g.setColour(targetColour.withAlpha(.06f)); g.fillPath(glow);
+            g.setColour(targetColour.withAlpha(.65f)); g.fillPath(dots);
+            if (hoveredPoint >= 0 && size_t(hoveredPoint) < draft.points.size() && canEdit() && !graphDragging)
+            {
+                const auto hover = pointPosition(draft.points[size_t(hoveredPoint)]);
+                g.setColour(hifi::copper.withAlpha(.22f));
+                g.fillEllipse(hover.x - 11, hover.y - 11, 22, 22);
+                g.setColour(hifi::copper.brighter(.45f));
+                g.drawEllipse(hover.x - 10, hover.y - 10, 20, 20, 1.25f);
+            }
+            if (selectedPoint >= 0 && size_t(selectedPoint) < draft.points.size())
+            {
+                const auto point = pointPosition(draft.points[size_t(selectedPoint)]);
+                g.setColour(targetColour.withAlpha(.14f));
+                g.fillEllipse(point.x - 7.f, point.y - 7.f, 14.f, 14.f);
+                g.setColour(targetColour);
+                g.fillEllipse(point.x - 5.f, point.y - 5.f, 10.f, 10.f);
+                g.setColour(targetColour.withAlpha(.6f));
+                g.drawEllipse(point.x - 8.f, point.y - 8.f, 16.f, 16.f, 1.f);
+            }
+        }
         const auto legend = responseNeedsRefresh ? u("目标曲线 · 正在加载频响预览") : authoring()
-            ? u(response.isAvailable() ? "亮线 目标 · 淡线 已应用 FIR + MIX / TRIM" : "目标曲线 / dB")
+            ? u(response.isAvailable() ? "目标曲线   ·   淡线为已应用频响" : "目标曲线   dB")
             : u(response.isAvailable() ? "铜线 文件目标 · 亮线 MIX + TRIM 稳态预览 / dB" : "100% 文件目标 / dB · 准备后显示混合频响");
         // Leave the top tick and its glow in the scale gutter, even when
         // the editor is fitted to the smallest rack.
-        auto legendBounds = compact ? layout.graph.reduced(12, 5).withTrimmedLeft(28).withHeight(18)
+        auto legendBounds = compact ? layout.legend()
                                     : juce::Rectangle<int>{46,147,getWidth()-400,21};
         if (authoring() && selectedPoint >= 0 && size_t(selectedPoint) < draft.points.size())
         {
             const auto& point = draft.points[size_t(selectedPoint)];
             const auto reading = juce::String(point.frequencyHz, 1) + " Hz   "
                 + (point.gainDb > 0 ? "+" : "") + juce::String(point.gainDb, 2) + " dB";
-            if (graphDragging && plot.getWidth() >= 160 && plot.getHeight() >= 60)
+            if (graphDragging && layout.canFloatReading())
             {
-                const auto handle = pointPosition(point).roundToInt();
-                const auto area = plot.getSmallestIntegerContainer().reduced(2);
-                constexpr int width = 150, height = 22, gap = 12;
-                const int left = handle.x + gap + width <= area.getRight() ? handle.x + gap : handle.x - width - gap;
-                const int top = handle.y - height - gap >= area.getY() ? handle.y - height - gap : handle.y + gap;
-                const auto box = juce::Rectangle<int>(left, top, width, height).constrainedWithin(area);
+                const auto box = dragReadoutBounds(point);
                 g.setColour(juce::Colour(0xff191b1a));
                 g.fillRoundedRectangle(box.toFloat(), 3.0f);
                 hifi::screenText(g, reading, box.reduced(4, 0), 11, hifi::accent, juce::Justification::centred);
             }
-            else if (legendBounds.getWidth() >= 440)
+            else if (layout.hasPointReading())
             {
-                const auto pointBounds = legendBounds.removeFromRight(156);
+                const auto pointBounds = legendBounds.removeFromRight(PanelLayout::readingWidth);
                 legendBounds.removeFromRight(8);
                 hifi::screenText(g, reading, pointBounds, 11, hifi::accent, juce::Justification::centredRight);
             }
@@ -1078,15 +1342,9 @@ void GraphicEqEditor::paint(juce::Graphics& g)
             else
                 hifi::screenLabel(g, u("正在载入频响"), legendBounds, 11, hifi::muted);
         }
-        else hifi::screenLabel(g, legend, legendBounds, compact ? 10 : 11, hifi::accent);
+        else hifi::screenLabel(g, legend, legendBounds, compact ? 10.f : 11.f, hifi::accent);
     }
-    const auto rateText = preparedRate ? juce::String(preparedRate / 1000.0, 1) + (compact ? "kHz · " : " kHz · ") + juce::String(int(preparedTaps))
-        + (compact ? "taps · " : " taps · ") + juce::String(effect.getLatencySamples()) + (compact ? "smp / " : " samples / ")
-        + juce::String(1000.0 * effect.getLatencySamples() / preparedRate, 2) + (compact ? "ms" : " ms")
-        : previewRate ? juce::String(previewRate / 1000.0, 1) + u(" kHz 预览 · 启动时生成 FIR")
-        : u(compact ? "未准备 · 启动时生成 FIR" : "尚未准备 · 启动时按实际内部采样率生成 FIR");
-    hifi::screenLabel(g, rateText,
-        compact ? juce::Rectangle<int>{getWidth()-352,44,328,18} : juce::Rectangle<int>{36,432,getWidth()-72,22}, compact ? 10 : 13, hifi::accent);
+    if (!compact) hifi::screenLabel(g, rateText, {36,432,getWidth()-72,22}, 13, hifi::accent);
     if (!compact) hifi::screenLabel(g, !authoring() && headroomNotice.isNotEmpty() ? headroomNotice
         : !authoring() && preparedRate > GraphicEqProcessor::maximumLiveSampleRate
         ? u("此内部采样率需停止后编辑曲线 · MIX / TRIM仍可实时调节")
@@ -1094,20 +1352,23 @@ void GraphicEqEditor::paint(juce::Graphics& g)
         : u("有限长度最小相位 · TRIM不改文件曲线 · 非自动响度补偿、实测耳机校准或整机延迟"), {36, 469, getWidth() - 72, 20}, 12, hifi::muted);
     if (authoring())
     {
-        const int y = layout.controlsY;
-        hifi::screenLine(g, 24, float(y-6), float(getWidth()-24), float(y-6), hifi::muted.withAlpha(.18f), .7f);
-        hifi::screenLabel(g, u("FREQUENCY / 频率"), {32,y,132,18}, 12, hifi::accent);
-        hifi::screenLabel(g, u("GAIN / 增益"), {180,y,132,18}, 12, hifi::accent);
-        hifi::screenLabel(g, u("PREAMP / 前级"), {328,y,132,18}, 12, hifi::accent);
+        if (!sourceShown && g.getClipBounds().getBottom() < layout.controlsY - 10) return;
+        const auto divider = float(layout.controlsY - 6);
+        hifi::screenLine(g, 24, divider, float(getWidth()-24), divider, hifi::muted.withAlpha(.18f), .7f);
+        dialTitle(frequency, "频率");
+        dialTitle(gain, "增益");
+        dialTitle(preamp, "前级");
         juce::String status;
         if (commitPending) status = u("正在检查曲线，请稍候…");
         else if (commitError.isNotEmpty()) status = u("曲线应用失败 · ") + commitError;
         else if (liveEditing)
-            status = u(livePending ? "正在更新声音…" : responseNeedsRefresh ? "正在更新频响图…" : "实时调节 · 曲线自动应用");
+            status = u(livePending ? "正在更新声音…" : responseNeedsRefresh ? "正在更新频响图…" : "实时调节中");
         else if (stagedPhase != savedPhase && GraphicEqDesign::isLinearPhase(stagedPhase))
             status = phaseLabel(stagedPhase) + u("未应用 · ")
                 + linearPhaseMinimumDelay(previewRate ? previewRate : preparedRate, stagedPhase);
-        else status = u(draftChanged() ? "曲线未应用 · 点「应用曲线」更新机架草稿" : "曲线修改已保留");
+        else if (draftChanged()) status = u("点「应用曲线」更新机架草稿");
+        else if (isDetailView()) status = u("与机架草稿一致");
+        else if (!sourceShown) status = u("拖动频点调节，双击空白处加点");
         if (exportNotice.isNotEmpty() && !commitPending && commitError.isEmpty()
             && (!liveEditing || !effect.liveCurveEditPending())) status = exportNotice;
         if (headroomNotice.isNotEmpty() && !commitPending && commitError.isEmpty()

@@ -9,6 +9,10 @@
 #include <functional>
 #include <optional>
 #include "HifiLookAndFeel.h"
+#include "EditorFaceCache.h"
+#include "ReadoutChange.h"
+#include "PanelSwitch.h"
+#include "audio/CompressorKernel.h"
 #include "GraphicEqPhaseControl.h"
 #include "audio/QShelfKernel.h"
 #include "audio/StereoObservation.h"
@@ -32,6 +36,8 @@ public:
     std::optional<float> colourReturnMix();
     void restoreColourReturnMix(float);
     void setShelfPhaseAction(std::function<void(GraphicEqDesign::PhaseMode)>);
+    bool supportsResponsiveBasicLayout() const noexcept;
+    bool supportsResponsiveOutputLayout() const noexcept;
     bool supportsResponsiveColourLayout() const noexcept;
     bool supportsResponsiveCompressorLayout() const noexcept;
     bool supportsResponsiveSpectralLayout() const noexcept;
@@ -42,6 +48,33 @@ private:
     void timerCallback() override;
     void refreshLevelMatch();
     void refreshPeakHold();
+    void refreshPanelReadings();
+    void refreshDialTargets();
+    juce::String colourDelayText() const;
+    juce::String limiterDelayText() const;
+    float limiterReductionDb() const;
+    void paintOutput(juce::Graphics&);
+    struct LampReading
+    {
+        juce::String text;
+        bool emphatic;
+        bool operator==(const LampReading&) const = default;
+    };
+    LampReading colourMixReading() const;
+    LampReading limiterPeakReading() const;
+    struct StereoReading
+    {
+        bool observed, fresh, validSignal, validCorrelation;
+        double left, right, correlation;
+        bool operator==(const StereoReading&) const = default;
+    };
+    StereoReading stereoReading() const;
+    ReadoutChange<CompressorSettings> compressorCurve;
+    ReadoutChange<juce::String> compressorValue, colourDelay, colourMatch, limiterDelay;
+    ReadoutChange<LampReading> limiterPeak, colourMix;
+    ReadoutChange<StereoReading> stereoOutput;
+    ReadoutChange<float> stereoWidth, limiterReduction;
+    ReadoutChange<hifi::Skin> panelSkin;
     void refreshSpectralDisplay();
     void refreshComparison();
     void refreshToneComparison();
@@ -93,7 +126,7 @@ private:
     {
         juce::Rectangle<int> title, start, details, compareA, compareB, copy;
         std::array<juce::Rectangle<int>, 13> controls;
-        std::array<juce::Rectangle<int>, 3> groups, hints;
+        std::array<juce::Rectangle<int>, 3> groups;
         juce::Rectangle<int> summary, band, bandTitle, bandScope, reduction, reductionTitle, reductionMaximum, reductionStatus;
         juce::Rectangle<int> protectToggle, protectValue, focus, focusTitle, focusValue, note, dry, restore, difference, listening;
         juce::Rectangle<float> bandPlot, reductionPlot, focusPlot;
@@ -123,6 +156,13 @@ private:
     };
     ColourLayout colourLayout() const;
     void paintColour(juce::Graphics&);
+    struct ReductionGrid
+    {
+        double top = 0;
+        bool detailed = false;
+        bool operator==(const ReductionGrid&) const = default;
+    };
+    EditorFaceCache<ReductionGrid> reductionGrid;
     void paintSpectralDisplay(juce::Graphics&);
     void paintSpectralGroups(juce::Graphics&);
     void paintSpectralFocus(juce::Graphics&);
@@ -172,7 +212,6 @@ private:
     static const WarmthCycle& warmthInput();
     WarmthCycle warmthOutput() const;
     void paintWarmthExample(juce::Graphics&, bool fixedLayer) const;
-    hifi::Skin fasciaSkin = hifi::currentSkin();
     std::optional<double> observedHighPassRate;
     void paintHighPassResponse(juce::Graphics&);
     juce::Rectangle<float> highPassPlot() const;
@@ -192,7 +231,7 @@ private:
     void parameterValueChanged(int, float) override { comparisonChanges.fetch_add(1, std::memory_order_relaxed); }
     void parameterGestureChanged(int, bool) override {}
     hifi::LookAndFeel theme;
-    juce::Image fascia;
+    EditorFaceCache<bool> fascia;
     PanelTooltip tooltips{this, 650};
     std::vector<std::unique_ptr<Knob>> knobs;
     std::unique_ptr<FocusControl> spectralFocus;
@@ -210,8 +249,8 @@ private:
     juce::AudioProcessorParameter* comparisonMixParameter = nullptr;
     std::atomic<uint64_t> comparisonChanges{0};
     uint64_t comparisonGeneration = 0;
-    juce::TextButton fieldMono{"MONO / 0%"}, fieldStereo{"STEREO / 100%"};
-    juce::TextButton fieldSwap{juce::String::fromUTF8("交换左右")};
+    juce::TextButton fieldMono{juce::String::fromUTF8("单声道  0%")}, fieldStereo{juce::String::fromUTF8("原始宽度  100%")};
+    hifi::PanelSwitch fieldSwap;
     std::unique_ptr<juce::ButtonParameterAttachment> fieldSwapAttachment;
     juce::TextButton fieldLoad{juce::String::fromUTF8("载入参数")}, fieldSave{juce::String::fromUTF8("保存参数")};
     std::unique_ptr<juce::FileChooser> fieldChooser;

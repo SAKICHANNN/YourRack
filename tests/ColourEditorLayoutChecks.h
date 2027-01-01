@@ -259,11 +259,23 @@ inline juce::var colourEditorLayoutChecks(const juce::File& directory)
             && effect.oversamplingFactor() == factor && close(values(effect), beforeQuality));
         panel->setColourQualityAction({}); panel->removeFromDesktop();
     }
-    for (const auto* type : {"Warmth", "Trim"})
+    for (const auto* type : {"Warmth", "Trim", "High-pass"})
     {
-        Builtin effect(type); BuiltinEditor panel(effect); panel.stopTimer(); const auto bounds = panel.getBounds();
-        check(juce::String(type) + " simple fixed machine remains outside Color-only opt-in", !panel.supportsResponsiveColourLayout()
-            && !NativeEditorViewport::fitOwnedEditor(panel, {960, 426}, 12) && panel.getBounds() == bounds);
+        Builtin effect(type); BuiltinEditor panel(effect); panel.stopTimer();
+        juce::MemoryBlock previous, current;
+        effect.getStateInformation(previous);
+        juce::Point<int> editorMinimum;
+        check(juce::String(type) + " uses its own responsive face without enabling Color options",
+            panel.supportsResponsiveBasicLayout() && !panel.supportsResponsiveColourLayout()
+            && NativeEditorViewport::fitOwnedEditor(panel, {960, 426}, 12, &editorMinimum)
+            && editorMinimum == juce::Point<int>(640, 270)
+            && panel.getLocalBounds() == juce::Rectangle<int>(960, 426)
+            && NativeEditorViewport::fitOwnedEditor(panel, {700, 270}, 12)
+            && panel.getLocalBounds() == juce::Rectangle<int>(700, 270)
+            && !panel.supportsResponsiveColourLayout());
+        effect.getStateInformation(current);
+        check(juce::String(type) + " keeps its stored setting across both face sizes",
+            previous.getSize() > 0 && current == previous);
     }
     juce::Component vendor; vendor.setSize(1379, 811); const auto vendorBounds = vendor.getBounds();
     check("unknown vendor geometry remains untouched", !NativeEditorViewport::fitOwnedEditor(vendor, {960, 426}, 12) && vendor.getBounds() == vendorBounds);

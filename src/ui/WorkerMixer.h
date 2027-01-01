@@ -2,6 +2,7 @@
 #include "PanelTooltip.h"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "HifiLookAndFeel.h"
+#include "DualPositionFace.h"
 #include "SignalCabinet.h"
 #include "RoutingMap.h"
 #include "transport/WorkerControl.h"
@@ -47,9 +48,17 @@ public:
     void setWorkspaceNavigationExternal(bool external)
     { navigationExternal = external; cabinet.setWorkspaceNavigationExternal(external); resized(); repaint(); }
     void setComparisonInHost(bool enabled);
+    void setListeningStack(bool value, bool tools = false)
+    {
+        tools &= value;
+        if (listeningStackRequested == value && stackTools == tools) return;
+        listeningStackRequested = value;
+        stackTools = tools;
+        resized(); repaint();
+    }
     void setOutputReadout(const juce::String& device, const juce::String& format, const juce::String& detail);
     std::function<void()> onOutputSettings;
-    enum class DraftAction { edit, serialEffect, parallelEffect, searchEffect, listenFirstEffect };
+    enum class DraftAction { edit, serialEffect, parallelEffect, searchEffect, listenFirstEffect, browseLibrary };
     std::function<void(DraftAction, const juce::String& starterOrSearch)> onEditRouting;
     enum class InsertUndo { add, reorder, remove, parallel, parallelMove };
     void setInsertUndo(const juce::String& effect, bool enabled, InsertUndo kind, const juce::String& pendingLabel = {});
@@ -117,13 +126,61 @@ private:
     juce::ToggleButton protection{juce::String::fromUTF8("输出保护")};
     juce::TextButton reference{juce::String::fromUTF8("处理声音 / PROCESSED")};
     juce::TextButton editRouting{juce::String::fromUTF8("编辑接线")};
-    juce::TextButton listenFirst{juce::String::fromUTF8("添加并试听")}, editFirst{juce::String::fromUTF8("先编辑再应用")};
+    // Keep two independently enabled, accessible contacts. Only the
+    // non-interactive bed travels between them.
+    struct FirstModeBed final : juce::Component
+    {
+        FirstModeBed() { setInterceptsMouseClicks(false, false); }
+        void select(bool edit, bool ready)
+        {
+            if (draft == edit && isEnabled() == ready) return;
+            draft = edit;
+            setEnabled(ready);
+            repaint();
+        }
+        void paint(juce::Graphics& g) override
+        {
+            const auto pose = hifi::controlPose(*this, false, false, draft ? 1.f : 0.f);
+            hifi::dualPositionFace(g, getLocalBounds().toFloat(), draft, isEnabled(), pose);
+        }
+        bool draft = false;
+    } firstModeBed;
+    struct FirstModeKey final : juce::TextButton
+    {
+        using juce::TextButton::TextButton;
+        std::function<void(bool)> selectSide;
+        bool keyPressed(const juce::KeyPress& key) override
+        {
+            const auto left = key == juce::KeyPress::leftKey || key == juce::KeyPress::homeKey;
+            const auto right = key == juce::KeyPress::rightKey || key == juce::KeyPress::endKey;
+            if (!(left || right) || key.getModifiers().isAnyModifierKeyDown() || !selectSide || !isEnabled())
+                return juce::TextButton::keyPressed(key);
+            selectSide(right);
+            return true;
+        }
+        void paintButton(juce::Graphics& g, bool over, bool down) override
+        {
+            const bool focus = hasKeyboardFocus(false) && isEnabled();
+            const auto pose = hifi::controlPose(*this, over || focus, down);
+            const auto colour = !isEnabled() ? hifi::muted.withAlpha(.65f) : getToggleState() ? hifi::ink
+                              : hifi::muted.interpolatedWith(hifi::ink, .85f * pose.light);
+            const auto face = getLocalBounds().translated(0, juce::roundToInt(pose.press) - 1);
+            hifi::glowText(g, getButtonText(), face, juce::Font(juce::FontOptions(14.f)),
+                           colour, juce::Justification::centred);
+            if (!focus) return;
+            g.setColour(hifi::accent);
+            g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(.75f), 6.f, 1.5f);
+        }
+    } listenFirst{juce::String::fromUTF8("添加并试听")}, editFirst{juce::String::fromUTF8("先编辑再应用")};
+    void placeFirstMode(juce::Rectangle<int>);
     bool preferFirstDraft = false;
     void refreshFirstEffectMode();
     juce::TextButton undoInsert{juce::String::fromUTF8("撤销添加")};
     juce::TextButton matchMeasure{juce::String::fromUTF8("测量")}, matchApply{juce::String::fromUTF8("应用匹配")}, matchReset{juce::String::fromUTF8("清除匹配")};
     juce::TextButton matchTools{juce::String::fromUTF8("响度匹配  ▾")};
     bool matchControlsOpen = false, navigationExternal = false, comparisonInHost = false;
+    bool listeningStackRequested = false, singleHeader = false, stackTools = false;
+    juce::String shortStatus;
     juce::String matchStatus;
     control::Snapshot observed{};
     topology::Snapshot wiring;

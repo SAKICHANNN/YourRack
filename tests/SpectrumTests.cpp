@@ -1,4 +1,5 @@
 #include "ui/SpectrumEditor.h"
+#include "ui/NativeEditorViewport.h"
 #include "audio/PluginLibrary.h"
 #include <algorithm>
 #include <atomic>
@@ -81,6 +82,8 @@ juce::var runSpectrumTests(const juce::File& directory) {
     check("valid encoded but unsupported state retained as missing machine", invalidError.isEmpty() && !invalid.master.slots.empty() && !invalid.master.slots[0]->processor && invalid.master.slots[0]->error.contains("restore failed") && invalid.session()["master"]["slots"][0]["state"] == bad["master"]["slots"][0]["state"]);
     SpectrumProcessor effect; effect.prepareToPlay(48000, 4096); std::unique_ptr<juce::AudioProcessorEditor> editor(effect.createEditor());
     auto* native = dynamic_cast<SpectrumEditor*>(editor.get()); juce::MemoryBlock before, after; effect.getStateInformation(before);
+    check("spectrum hides the destructive action while there is no reference", native
+        && !native->clearReference.isVisible() && !native->clearReference.isEnabled() && native->remember.isVisible());
     check("native awaiting audio hardware screen", native && native->screenshot(directory.getChildFile("spectrum-waiting.png")).isEmpty());
     juce::AudioBuffer<float> audio(2, 4096); juce::MidiBuffer midi;
     for (int ch = 0; ch < 2; ++ch) for (int i = 0; i < 4096; ++i) audio.setSample(ch, i, float((ch ? .125 : .5) * std::sin(juce::MathConstants<double>::twoPi * (ch ? 173 : 85) * i / 4096)));
@@ -90,8 +93,11 @@ juce::var runSpectrumTests(const juce::File& directory) {
     effect.processBlock(audio, midi); if (native) native->refresh();
     const auto time = juce::Time::getCurrentTime();
     auto move = [&](double hz) {
-        const double lower = 20, upper = 20000;
-        const juce::Point<float> point(108 + float(std::log(hz / lower) / std::log(upper / lower)) * 686, 210);
+        const auto plot = native->plotBounds();
+        const auto rate = native->displayedRate();
+        const double lower = std::max(20., rate / 4096.), upper = std::min(20000., rate * .49);
+        const juce::Point<float> point(plot.getX() + float(std::log(hz / lower) / std::log(upper / lower)) * plot.getWidth(),
+                                       plot.getCentreY());
         return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), point, {}, 1, 0, 0, 0, 0, native, native, time, point, time, 0, false);
     };
     if (native) native->mouseMove(move(996.09375));
@@ -162,6 +168,49 @@ juce::var runSpectrumTests(const juce::File& directory) {
         && std::abs(*comparison->leftReferenceDb + 6.0205999f) < .002f);
     check("native reference overlay and probe screen", native
         && native->screenshot(directory.getChildFile("spectrum-reference.png")).isEmpty());
+    if (native) {
+        auto fit = [&](int width, int height) {
+            if (!NativeEditorViewport::fitOwnedEditor(*native, {width, height}, 14)
+                || native->getWidth() != width || native->getHeight() != height) return false;
+            auto area = native->getLocalBounds();
+            const auto glass = native->screenBounds();
+            if (!area.contains(glass) || !glass.toFloat().contains(native->plotBounds())
+                || native->plotBounds().getHeight() < 120.f) return false;
+            int edge = 135;
+            for (auto* key : {&native->clearReference, &native->remember, &native->hold, &native->range}) {
+                if (!key->isVisible() || !key->getWantsKeyboardFocus() || key->getX() < edge
+                    || key->getWidth() < 80 || key->getBottom() >= glass.getY() || !area.contains(key->getBounds())) return false;
+                edge = key->getRight();
+            }
+            return true;
+        };
+        check("compact spectrum fits the scale and all four physical controls", fit(680, 330));
+        effect.processBlock(audio, midi); native->refresh(); native->mouseMove(move(996.09375));
+        auto reading = native->probeReading();
+        check("compact frequency probe retains calibrated reference difference", reading && reading->bin == 85
+            && reading->leftDifferenceDb && std::abs(*reading->leftDifferenceDb + 6.0f) < .002f);
+        check("compact reference comparison renders", native->screenshot(directory.getChildFile("spectrum-compact.png")).isEmpty());
+        check("wide spectrum grows in both dimensions", fit(3040, 676));
+        effect.processBlock(audio, midi); native->refresh(); native->mouseMove(move(18000));
+        reading = native->probeReading();
+        juce::Image surface(juce::Image::RGB, 3040, 676, false);
+        juce::Graphics g(surface);
+        native->paint(g);
+        const auto idx = native->binColumns[1536];
+        const auto expected = native->plotBounds().getWidth() * float(std::log(900.) / std::log(1000.));
+        check("18 kHz peak and probe stay aligned beyond 2048 pixels", reading && reading->bin == 1536
+            && idx >= 0 && idx < native->plotColumnCount && expected > 2048
+            && std::abs(float(native->columnX[std::size_t(idx)]) - expected) <= .51f
+            && native->currentTraces[0].getBounds().getRight() > native->plotBounds().getRight() - 2.f);
+        check("reference survives resizing back to the natural face", fit(880, 480) && effect.spectrumReference());
+        effect.processBlock(audio, midi); native->refresh(); native->mouseMove(move(996.09375));
+        juce::Image scaled(juce::Image::RGB, 1100, 600, false);
+        juce::Graphics dpi(scaled);
+        dpi.addTransform(juce::AffineTransform::scale(1.25f));
+        native->paint(dpi);
+        check("fractional DPI reuses a single device-sized face and grid",
+              native->panel.cachedImage().getBounds() == scaled.getBounds());
+    }
     std::array<double, 32> referencePaintMs{};
     if (native) {
         juce::Image pixels(juce::Image::RGB, native->getWidth(), native->getHeight(), false);
@@ -235,7 +284,8 @@ juce::var runSpectrumTests(const juce::File& directory) {
     check("SPA1 stays exact and does not reload a transient reference", before == after && after.getSize() == 8
         && std::memcmp(after.getData(), "SPA1\0\0\0\0", 8) == 0 && reloaded.stateWasAccepted() && !reloaded.spectrumReference());
     check("physical clear button removes only the transient reference", click("spectrum-clear-reference")
-        && !effect.spectrumReference() && native && native->probeReading() && !native->probeReading()->leftReferenceDb);
+        && !effect.spectrumReference() && native && !native->clearReference.isVisible()
+        && native->probeReading() && !native->probeReading()->leftReferenceDb);
     auto* result = new juce::DynamicObject(); result->setProperty("count", cases.size()); result->setProperty("failed", failed); result->setProperty("emptyStateError", missingError); result->setProperty("audioStreamsStarted", false); result->setProperty("cases", juce::var(cases));
     if (native) {
         result->setProperty("referencePaintMedianMs", (referencePaintMs[15] + referencePaintMs[16]) / 2);

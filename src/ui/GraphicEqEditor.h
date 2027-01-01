@@ -1,5 +1,6 @@
 #pragma once
 #include "PanelTooltip.h"
+#include "EditorFaceCache.h"
 #include "ControlLevelMeter.h"
 #include "audio/GraphicEqProcessor.h"
 #include "HifiLookAndFeel.h"
@@ -36,12 +37,16 @@ public:
     // replacement. Selection is not curve state or a history operation.
     int selectedCurvePoint() const noexcept { return selectedPoint; }
     bool restoreCurvePointSelection(int index);
+    bool isDetailView() const noexcept { return authoring() && detailShown; }
+    void setDetailView(bool);
     bool hasUnappliedDraft() const noexcept { return bool(commitAction) && draftChanged(); }
     bool canApplyDraft() const noexcept { return applyCurve.isVisible() && applyCurve.isEnabled(); }
     bool supportsResponsiveLayout() const noexcept { return authoring(); }
     // Discard only this stopped editor's curve draft; processor tuning and
     // rack undo remain untouched. A pending Apply cannot be revoked here.
     bool discardUnappliedDraft();
+    void mouseMove(const juce::MouseEvent&) override;
+    void mouseExit(const juce::MouseEvent&) override;
     void mouseDown(const juce::MouseEvent&) override;
     void mouseDrag(const juce::MouseEvent&) override;
     void mouseUp(const juce::MouseEvent&) override;
@@ -79,12 +84,19 @@ private:
     std::vector<DraftState> undoStates, redoStates;
     std::optional<DraftState> gestureStart;
     DraftState draftState() const { return {draft, stagedPhase, selectedPoint}; }
-    void draftEdited(std::optional<DraftState> before);
+    struct PointMove
+    {
+        GraphicEqPoint point;
+        bool changed, livePending, notice;
+    };
+    PointMove capturePointMove() const;
+    void draftEdited(std::optional<DraftState> before, std::optional<PointMove> previousHandle = {});
     void pushUndo(DraftState);
     void stepHistory(bool redo);
     void clearHistory();
     juce::TextButton exportCurve, transientHeadroom;
-    juce::TextButton curveTools;
+    juce::TextButton curveTools, detailView;
+    bool detailShown = false;
     void showCurveTools();
     std::unique_ptr<NonModalExportPicker> curveExportChooser;
     juce::String exportNotice;
@@ -134,15 +146,29 @@ private:
     bool draftChanged() const noexcept { return draft != savedCurve || stagedPhase != savedPhase; }
     struct PanelLayout
     {
-        juce::Rectangle<int> graph, status, summary;
+        juce::Rectangle<int> graph, status, summary, actions;
         juce::Rectangle<float> plot;
         int controlsY = 0;
+        static constexpr int readingWidth = 156;
+        juce::Rectangle<int> legend() const noexcept { return graph.reduced(12, 5).withTrimmedLeft(28).withHeight(18); }
+        bool canFloatReading() const noexcept { return plot.getWidth() >= 160 && plot.getHeight() >= 60; }
+        bool hasPointReading() const noexcept { return legend().getWidth() >= 440; }
     };
+    struct GridKey
+    {
+        bool editing, detail, source;
+        double minimum, maximum;
+        bool operator==(const GridKey&) const = default;
+    };
+    EditorFaceCache<GridKey> face;
     PanelLayout panelLayout() const;
-    std::array<juce::Rectangle<int>, 3> dragPaintBounds() const;
+    juce::Rectangle<int> dragReadoutBounds(const GraphicEqPoint&) const;
+    std::array<juce::Rectangle<int>, 5> dragPaintBounds(const PointMove& previous) const;
     juce::Rectangle<float> plotBounds() const;
     std::pair<double, double> plotRange() const;
     juce::Point<float> pointPosition(const GraphicEqPoint&) const;
+    int hoveredPoint = -1;
+    void highlightPoint(int);
     int nearestPoint(juce::Point<float>, float maximumDistance) const;
     void selectInitialPoint();
     void setSelectedPoint(double hz, double db);

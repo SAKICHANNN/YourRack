@@ -1,5 +1,6 @@
 #pragma once
 #include "PanelTooltip.h"
+#include "EditorFaceCache.h"
 #include "audio/ParametricEqProcessor.h"
 #include "HifiLookAndFeel.h"
 #include "ControlLevelMeter.h"
@@ -119,6 +120,18 @@ private:
     std::array<std::unique_ptr<BandControls>, 5> bands;
     std::array<juce::TextButton, 5> bandSelectors;
     int selectedBand = -1;
+    bool detailed = false;
+    juce::TextButton detailView;
+    void showDetails(bool);
+    void arrangeControls();
+    void highlightBand(int);
+    struct PlateKey
+    {
+        bool details, linear;
+        double sampleRate;
+        bool operator==(const PlateKey&) const = default;
+    };
+    EditorFaceCache<PlateKey> plate;
     juce::TextButton actions{juce::String::fromUTF8("预设 ⋯")};
     ParameterSlider<MeteredSlider> preamp;
     std::unique_ptr<juce::SliderParameterAttachment> preampAttachment;

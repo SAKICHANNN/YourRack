@@ -78,7 +78,10 @@ private:
     void resetAllToNeutral();
     void refreshNeutralAction();
     void refreshComparison();
+    void showComparison(bool);
+    bool refreshNavigation();
     void refreshAdjustedBanks();
+    void refreshBankCaptions();
     juce::Rectangle<int> headerBounds() const noexcept { return {12, 10, juce::jmax(1, getWidth() - 24), 66}; }
     // At the 350px minimum, retain 220px for each strip (120px travel).
     // Recover four pixels from each gap before using two of the bottom lip.
@@ -107,10 +110,24 @@ private:
     std::array<juce::TextButton, 3> questionButtons;
     juce::String topicText, chosenQuestion;
     ReversibleButton neutral, copyComparison;
-    juce::TextButton compareA{"A"}, compareB{"B"}, differences;
+    juce::TextButton compareA{"A"}, compareB{"B"}, differences, comparisonTools;
+    bool comparing = false;
     int differenceCount = -1;
     juce::TextEditor searchEditor;
     juce::TextButton clearQuery, review;
+    // One match in the everyday view is already the real fader. These
+    // two contacts nudge that same attachment, with a local return point.
+    ReversibleButton less, more, restoreStep;
+    juce::String stepQuery;
+    std::size_t stepIndex = controlCount;
+    struct StepRecall { int bank, before, after; };
+    std::optional<StepRecall> stepRecall;
+    void layoutSteps();
+    void refreshSteps();
+    void stepBy(int sign);
+    juce::Rectangle<int> stepArea() const;
+    void paintSteps(juce::Graphics&) const;
+    bool stepping = false;
     juce::ComboBox results;
     bool filtered = false, reviewing = false;
     std::size_t savedSelection = 0, firstMatch = 0;

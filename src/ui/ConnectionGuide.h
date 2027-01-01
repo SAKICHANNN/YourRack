@@ -26,7 +26,11 @@ public:
             bool operator==(const StopPlan&) const = default;
         };
         std::optional<StopPlan> stop;
+        // Present only for the checked, independent player connection. With a
+        // cable receiver, this is the render end the player can actually select.
+        juce::String playerEntry;
         bool feedsRack() const { return consoleToInput || mediaToInput; }
+        bool playerOnly() const { return !feedsRack() && !stop && playerEntry.isNotEmpty(); }
         // An existing Windows input has no restore lease. A split default
         // may *also* start playing directly when the exclusive DAC is released.
         juce::String manualStopCaption() const
@@ -145,7 +149,8 @@ public:
         rate = selectedRate; period = selectedPeriod; mode = selectedMode; status = phase; stale = deferred;
         asio = std::move(asioSelection);
         const bool compatible = playback && (playback->viaReceiver
-            ? route() == Route::capture && playback->consoleToInput && playback->mediaToInput
+            ? route() == Route::capture && ((playback->consoleToInput && playback->mediaToInput)
+                || (playback->playerOnly() && playback->playerEntry == pairedPlaybackName))
             : route() == Route::render);
         playerPlayback = !asio && compatible && !output.id.empty() && !source.name.empty()
             && !output.name.empty() ? std::move(playback) : std::nullopt;
@@ -519,7 +524,10 @@ private:
             else line += u("停止处理不会自动切换 Windows 播放设备。");
             return line + u("这里只显示接线，不识别正在播放的应用。");
         }
-        return u("播放器输出选 ") + juce::String(source.name.c_str()) + u("（共享）。机架输出到 ")
+        const auto chosen = p.playerOnly() ? p.playerEntry : juce::String(source.name.c_str());
+        return u("播放器输出选 ") + chosen + u("（共享）。")
+            + (p.viaReceiver ? u("机架接收端为 ") + juce::String(source.name.c_str()) + u("。") : juce::String())
+            + u("机架输出到 ")
             + juce::String(output.name.c_str()) + (p.media.isEmpty() ? u("。Windows 默认播放到 ") + p.windows
                 : u("。Windows 常规播放到 ") + p.windows + u("，媒体播放到 ") + p.media)
             + u("。这里只显示接线，不识别正在播放的应用。");
@@ -562,8 +570,9 @@ private:
             hifi::screenText(g, value, screen.reduced(6, 3), 16.f, colour, juce::Justification::centred, 2);
         };
         const auto copper = juce::Colour(0xffe9bd8b);
-        plate(28, 296, u(p.viaReceiver ? "机架输入 · 接收端" : p.feedsRack() ? "机架输入 · 回采" : "播放器中选择 · 共享模式"),
-              juce::String(source.name.c_str()), copper);
+        const bool separateReceiver = p.viaReceiver && p.playerOnly();
+        plate(28, 296, u(!p.feedsRack() ? "播放器中选择 · 共享模式" : p.viaReceiver ? "机架输入 · 接收端" : "机架输入 · 回采"),
+            separateReceiver ? p.playerEntry : juce::String(source.name.c_str()), copper);
         plate(348, 124, u("效果架"), "YourRack", hifi::ink);
         plate(496, 296, u(p.exclusive ? "机架输出 · 独占" : p.sharedRaw ? "机架输出 · 共享 RAW" : "机架输出 · 共享"),
               juce::String(output.name.c_str()), copper);
@@ -581,7 +590,8 @@ private:
         }
         text(g, p.feedsRack() ? defaultRouteText() : u("在播放器里选左侧设备，或在 Windows 中为该应用单独设置输出。"),
              32, 205, 553, 20, 14);
-        text(g, u(p.viaReceiver && !p.stop ? "单独设置播放器输出时，选下方播放端，不要选接收端。"
+        text(g, separateReceiver ? u("机架接收端 · ") + juce::String(source.name.c_str())
+                : u(p.viaReceiver && !p.stop ? "单独设置播放器输出时，选下方播放端，不要选接收端。"
                 : p.viaReceiver ? "播放器使用上面的播放端，机架从左侧接收端获取信号。"
                 : p.feedsRack() ? "播放器若单独指定了其他设备，声音可能绕过机架。"
                                  : "先核对虚拟输入。普通扬声器回采可能让原声和处理声同时播放。"),
@@ -613,8 +623,8 @@ private:
         }
         if (p.media.isEmpty())
         {
-            destination(p.viaReceiver ? "配对播放端" : "Windows 默认播放", p.windows, 258);
-            text(g, u(p.viaReceiver ? "常规和媒体都使用这个播放端。" :
+            destination(p.viaReceiver && !separateReceiver ? "配对播放端" : "Windows 默认播放", p.windows, 258);
+            text(g, u(p.viaReceiver && !separateReceiver ? "常规和媒体都使用这个播放端。" :
                      p.feedsRack() ? "常规和媒体都使用上方输入。" : "跟随默认设备的应用未选择上方输入。"),
                  42, 282, 730, 19, 12, hifi::muted);
         }

@@ -1,5 +1,9 @@
 #pragma once
 #include "BuiltinEditor.h"
+#include "BandLimitEditor.h"
+#include "ChannelAlignmentEditor.h"
+#include "LoudnessEditor.h"
+#include "SpectrumEditor.h"
 #include "ParametricEqEditor.h"
 #include "GraphicEqEditor.h"
 #include "CrossfeedEditor.h"
@@ -62,14 +66,24 @@ public:
     static juce::Point<int> minimumOwnedEditorSize(juce::Component& content)
     {
         juce::Point<int> minimum;
-        if (dynamic_cast<IntuitiveEditor*>(&content)) minimum = {800, 350};
+        if (dynamic_cast<LoudnessEditor*>(&content)) minimum = {724, 318};
+        else if (dynamic_cast<ChannelAlignmentEditor*>(&content)) minimum = {704, 390};
+        else if (dynamic_cast<SpectrumEditor*>(&content)) minimum = {680, 330};
+        else if (dynamic_cast<BandLimitEditor*>(&content)) minimum = {740, 350};
+        else if (dynamic_cast<IntuitiveEditor*>(&content)) minimum = {800, 350};
         else if (dynamic_cast<TransparentToneEditor*>(&content)) minimum = {900, 460};
+        else if (dynamic_cast<CrossfeedEditor*>(&content)) minimum = {CrossfeedEditor::minimumWidth, CrossfeedEditor::minimumHeight};
         else if (auto* response = dynamic_cast<MatrixIrEditor*>(&content); response && response->supportsResponsiveLayout()) minimum = {880, 460};
-        else if (dynamic_cast<ParametricEqEditor*>(&content)) minimum = {980, 420};
-        else if (auto* curve = dynamic_cast<GraphicEqEditor*>(&content); curve && curve->supportsResponsiveLayout()) minimum = {960, 360};
+        else if (dynamic_cast<ParametricEqEditor*>(&content)) minimum = {740, 360};
+#if defined(AURA_DYNAMIC_EQ_EDITOR)
+    else if (dynamic_cast<DynamicEqEditor*>(&content)) minimum = {740, 360};
+#endif
+        else if (auto* curve = dynamic_cast<GraphicEqEditor*>(&content); curve && curve->supportsResponsiveLayout()) minimum = {740, 360};
+        else if (auto* builtin = dynamic_cast<BuiltinEditor*>(&content); builtin && builtin->supportsResponsiveBasicLayout()) minimum = {640, 270};
+        else if (auto* builtin = dynamic_cast<BuiltinEditor*>(&content); builtin && builtin->supportsResponsiveOutputLayout()) minimum = {668, 364};
         else if (auto* builtin = dynamic_cast<BuiltinEditor*>(&content); builtin && builtin->supportsResponsiveColourLayout()) minimum = {760, 412};
         else if (auto* builtin = dynamic_cast<BuiltinEditor*>(&content); builtin && builtin->supportsResponsiveCompressorLayout()) minimum = {860, 418};
-        else if (auto* builtin = dynamic_cast<BuiltinEditor*>(&content); builtin && builtin->supportsResponsiveSpectralLayout()) minimum = {1080, 426};
+        else if (auto* builtin = dynamic_cast<BuiltinEditor*>(&content); builtin && builtin->supportsResponsiveSpectralLayout()) minimum = {920, 360};
         else if (dynamic_cast<juce::GenericAudioProcessorEditor*>(&content)) minimum = {480, 160};
         else if (dynamic_cast<Lv2ParameterEditor*>(&content)) minimum = {480, 256};
         return minimum;
@@ -100,6 +114,7 @@ public:
     static bool install(juce::DocumentWindow& window, juce::AudioProcessorEditor* editor)
     {
         if (!dynamic_cast<BuiltinEditor*>(editor) && !dynamic_cast<ParametricEqEditor*>(editor) && !dynamic_cast<GraphicEqEditor*>(editor)
+            && !dynamic_cast<SpectrumEditor*>(editor)
             && !dynamic_cast<CrossfeedEditor*>(editor) && !dynamic_cast<MatrixIrEditor*>(editor)
             && !dynamic_cast<IntuitiveEditor*>(editor) && !dynamic_cast<TransparentToneEditor*>(editor)
 #if defined(AURA_DYNAMIC_EQ_EDITOR)

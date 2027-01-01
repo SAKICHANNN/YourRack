@@ -6,7 +6,8 @@ namespace aura
 // Visual hints only. Never use a display name to resolve a parameter or a
 // processor. A renamed slot keeps the device's symbol, unknown devices use
 // a patch plug and an unavailable device keeps the existing warning.
-enum class MachineSymbol { module, tone, valve, phones, resonance, eq, level, dynamics, limiter, stereo, time, room, analyser, voicing };
+enum class MachineSymbol { module, tone, valve, phones, resonance, eq, level, dynamics, limiter, stereo, time, room, analyser, voicing,
+                           fiveBand, linear, shortLinear, dynamicEq, highPass, loudness };
 
 inline MachineSymbol machineSymbol(const juce::String& key)
 {
@@ -15,9 +16,14 @@ inline MachineSymbol machineSymbol(const juce::String& key)
     if (key == "Warmth" || key.startsWith("harmonic-color-") || key.startsWith("Harmonic Color ")) return MachineSymbol::valve;
     if (key == "crossfeed" || key == "Adjustable Crossfeed") return MachineSymbol::phones;
     if (key.startsWith("spectral-resonance") || key.startsWith("Spectral Resonance")) return MachineSymbol::resonance;
-    if (key == "__curve_minimum__" || key.startsWith("parametric-eq") || key == "graphic-eq" || key == "dynamic-eq"
-        || key.endsWith("Parametric EQ") || key == "Graphic EQ" || key == "Dynamic EQ"
-        || key == "High-pass" || key == "band-limit" || key == "Band Limit" || key.endsWith("-q-shelf")
+    if (key == "parametric-eq" || key == "Parametric EQ") return MachineSymbol::fiveBand;
+    if (key == "parametric-eq-linear" || key == "Linear Parametric EQ") return MachineSymbol::linear;
+    if (key == "parametric-eq-linear-short" || key == "Short Linear Parametric EQ") return MachineSymbol::shortLinear;
+    if (key == "dynamic-eq" || key == "Dynamic EQ") return MachineSymbol::dynamicEq;
+    if (key == "High-pass") return MachineSymbol::highPass;
+    if (key == "__curve_minimum__" || key.startsWith("parametric-eq") || key == "graphic-eq"
+        || key.endsWith("Parametric EQ") || key == "Graphic EQ"
+        || key == "band-limit" || key == "Band Limit" || key.endsWith("-q-shelf")
         || key.startsWith("High Q Shelf") || key.startsWith("Low Q Shelf")) return MachineSymbol::eq;
     if (key == "Trim") return MachineSymbol::level;
     if (key == "stereo-compressor" || key == "Stereo Compressor") return MachineSymbol::dynamics;
@@ -27,8 +33,8 @@ inline MachineSymbol machineSymbol(const juce::String& key)
     if (key == "channel-alignment" || key == "precision-alignment" || key == "Precision Alignment"
         || key == "Channel Alignment") return MachineSymbol::time;
     if (key == "matrix-ir" || key == "Matrix IR") return MachineSymbol::room;
-    if (key == "loudness-meter" || key == "spectrum-analyzer" || key == "Loudness Meter"
-        || key == "Spectrum Analyzer") return MachineSymbol::analyser;
+    if (key == "loudness-meter" || key == "Loudness Meter") return MachineSymbol::loudness;
+    if (key == "spectrum-analyzer" || key == "Spectrum Analyzer") return MachineSymbol::analyser;
     return MachineSymbol::module;
 }
 
@@ -100,6 +106,53 @@ inline void paintMachineSymbol(juce::Graphics& g, juce::Rectangle<int> area,
         detail.cubicTo(19, 8, 19, 23, 24, 23); detail.quadraticTo(27, 23, 30, 16);
         detail.addEllipse(11, 6, 4, 4); detail.addEllipse(22, 21, 4, 4);
     }
+    else if (symbol == MachineSymbol::fiveBand)
+    {
+        light = juce::Colour(0xffbcb5ff);
+        constexpr float positions[] = {18, 11, 20, 15, 9};
+        for (int i = 0; i < 5; ++i)
+        {
+            const float x = float(4 + i * 6);
+            outline.startNewSubPath(x, 5); outline.lineTo(x, 27);
+            detail.startNewSubPath(x - 1.6f, positions[i]); detail.lineTo(x + 1.6f, positions[i]);
+        }
+    }
+    else if (symbol == MachineSymbol::dynamicEq)
+    {
+        light = juce::Colour(0xff96c6ec);
+        outline.startNewSubPath(2, 14); outline.lineTo(30, 14);
+        detail.startNewSubPath(2, 14); detail.cubicTo(12, 14, 10, 26, 16, 26);
+        detail.cubicTo(22, 26, 20, 14, 30, 14);
+        detail.startNewSubPath(16, 3); detail.lineTo(16, 17);
+        detail.startNewSubPath(12, 13); detail.lineTo(16, 17); detail.lineTo(20, 13);
+    }
+    else if (symbol == MachineSymbol::highPass)
+    {
+        light = juce::Colour(0xff96c6ec);
+        outline.startNewSubPath(12, 4); outline.lineTo(12, 28);
+        detail.startNewSubPath(3, 27); detail.cubicTo(9, 25, 8, 9, 17, 9);
+        detail.lineTo(30, 9); detail.addEllipse(10, 9, 4, 4);
+    }
+    else if (symbol == MachineSymbol::linear || symbol == MachineSymbol::shortLinear)
+    {
+        // Symmetric impulse, with a shorter support for the low-latency version.
+        light = juce::Colour(0xffcab9ff);
+        const bool brief = symbol == MachineSymbol::shortLinear;
+        outline.startNewSubPath(2, 18); outline.lineTo(30, 18);
+        for (float sign : {-1.f, 1.f})
+        {
+            const float step = sign * (brief ? 3.f : 4.5f);
+            detail.startNewSubPath(16, 4);
+            detail.cubicTo(16 + step, 4, 16 + step * .6f, 24, 16 + step * 1.4f, 24);
+            detail.cubicTo(16 + step * 2, 24, 16 + step * 2, 14, 16 + step * 2.4f, 14);
+            detail.lineTo(16 + step * 3, 18);
+        }
+        if (brief)
+        {
+            detail.startNewSubPath(2, 5); detail.lineTo(6, 9); detail.lineTo(2, 13);
+            detail.startNewSubPath(30, 5); detail.lineTo(26, 9); detail.lineTo(30, 13);
+        }
+    }
     else if (symbol == MachineSymbol::level)
     {
         light = juce::Colour(0xffb9d7ea);
@@ -135,6 +188,13 @@ inline void paintMachineSymbol(juce::Graphics& g, juce::Rectangle<int> area,
         detail.startNewSubPath(4, 5); detail.lineTo(10, 11); detail.lineTo(22, 11); detail.lineTo(28, 5);
         detail.startNewSubPath(10, 11); detail.lineTo(10, 22); detail.lineTo(4, 27);
         detail.startNewSubPath(22, 11); detail.lineTo(22, 22); detail.lineTo(28, 27);
+    }
+    else if (symbol == MachineSymbol::loudness)
+    {
+        light = juce::Colour(0xff8bd5bb);
+        outline.addRoundedRectangle(2, 6, 28, 20, 3);
+        detail.addCentredArc(16, 22, 10, 10, 0, -1.10f, 1.10f, true);
+        detail.startNewSubPath(16, 22); detail.lineTo(21, 10);
     }
     else if (symbol == MachineSymbol::analyser)
     {

@@ -230,6 +230,128 @@ juce::var runIntuitiveComparisonTests(const juce::File& directory)
     auto* copy = dynamic_cast<juce::TextButton*>(find(*editor, "voicingCompareCopy"));
     auto* zero = dynamic_cast<juce::TextButton*>(find(*editor, "voicingNeutral"));
     auto* state = dynamic_cast<juce::Label*>(find(*editor, "voicingState"));
+    auto* tools = dynamic_cast<juce::TextButton*>(find(*editor, "voicingComparisonTools"));
+    auto* initialReview = dynamic_cast<juce::TextButton*>(find(*editor, "voicingReview"));
+    auto* initialMenu = dynamic_cast<juce::ComboBox*>(find(*editor, "voicingResults"));
+    auto* initialQuery = dynamic_cast<juce::TextEditor*>(find(*editor, "voicingSearch"));
+    auto* depthStrip = find(*editor, "voicing-fader:depth");
+    const auto pairBefore = effect.voicingComparisonTargets();
+    editor->setSize(800, 350);
+    const auto depthBefore = depthStrip ? depthStrip->getBounds() : juce::Rectangle<int>();
+    const auto keyBefore = tools ? tools->getBounds() : juce::Rectangle<int>();
+    check("everyday face keeps one comparison key, omits inactive controls and identifies a saved B",
+        tools && tools->isShowing() && tools->getWantsKeyboardFocus() && state && state->getText().contains("B")
+        && a && !a->isShowing() && b && !b->isShowing() && copy && !copy->isVisible() && zero && !zero->isVisible()
+        && initialMenu && !initialMenu->isShowing() && initialReview && initialReview->isShowing()
+        && editor->screenshot(directory.getChildFile("daily-controls.png")).isEmpty());
+    if (initialQuery && initialReview && tools && initialMenu && depthStrip && zero)
+    {
+        // A change of bank moves the available faders to their final
+        // hit areas immediately. Inactive banks retain their last layout.
+        auto* firstPage = find(*editor, "voicingBank0");
+        auto* lastPage = find(*editor, "voicingBank5");
+        auto* lastStrip = find(*editor, "voicing-fader:liveliness");
+        const auto dormant = lastStrip ? lastStrip->getBounds() : juce::Rectangle<int>();
+        editor->setSize(1040, 550);
+        const bool stable = lastStrip && !lastStrip->isShowing() && lastStrip->getBounds() == dormant;
+        if (firstPage) firstPage->grabKeyboardFocus();
+        auto* peer = editor->getPeer();
+        const auto arrow = [&](int code) { return peer && peer->handleKeyPress(juce::KeyPress(code)); };
+        const bool left = stable && lastPage && arrow(juce::KeyPress::leftKey) && lastPage->hasKeyboardFocus(false)
+            && lastStrip->isShowing() && editor->selectedBank() == 5 && lastStrip->getBounds() == depthStrip->getBounds();
+        editor->setSize(800, 350);
+        const auto reached = left && arrow(juce::KeyPress::rightKey) && firstPage && firstPage->hasKeyboardFocus(false)
+            && editor->selectedBank() == 0 && !lastStrip->isShowing() && depthStrip->getBounds() == depthBefore;
+        check("left and right on the bank keys wrap both ways without laying out hidden faders or changing sound",
+            reached && effect.voicingComparisonTargets() == pairBefore);
+        if (!reached) editor->showBank(0);
+        const auto click = [&](juce::TextButton& item) { return item.isShowing() && item.isEnabled() && editor_test::click(item); };
+        const bool reviewed = click(*initialReview) && initialMenu->isShowing() && zero->isShowing()
+            && initialReview->getButtonText() == u("返回") && click(*initialReview)
+            && !initialMenu->isShowing() && !zero->isShowing() && depthStrip->getBounds() == depthBefore;
+        check("one click isolates edited strips and return restores the same page without changing either tuning",
+            reviewed && effect.voicingComparisonTargets() == pairBefore);
+        initialQuery->setText(u("低音轰头"), false); initialQuery->onTextChange();
+        auto* weight = find(*editor, "voicing-fader:weight");
+        const auto rail = weight ? weight->getBounds() : juce::Rectangle<int>();
+        const bool simple = weight && weight->isShowing() && !initialMenu->isShowing() && initialMenu->getNumItems() == 1
+            && editor->screenshot(directory.getChildFile("daily-weight.png")).isEmpty();
+        auto* lower = dynamic_cast<juce::TextButton*>(find(*editor, "voicingStepDown"));
+        auto* raise = dynamic_cast<juce::TextButton*>(find(*editor, "voicingStepUp"));
+        auto* restore = dynamic_cast<juce::TextButton*>(find(*editor, "voicingStepRestore"));
+        const auto shown = [&](juce::Component* key)
+        {
+            return key && key->isShowing() && editor->getLocalBounds().contains(key->getBounds())
+                && editor->getComponentAt(key->getBounds().getCentre()) == key;
+        };
+        std::size_t slot = 0;
+        for (const auto& descriptor : IntuitiveKernel::descriptors())
+        {
+            if (std::string_view(descriptor.id) == "weight") break;
+            ++slot;
+        }
+        const bool controls = slot < second.size() && simple && shown(lower) && shown(raise) && restore && !restore->isShowing()
+            && lower->getButtonText().contains(u("低频轻")) && raise->getButtonText().contains(u("低频重"))
+            && !lower->getBounds().intersects(raise->getBounds()) && !lower->getBounds().intersects(rail);
+        check("a single daily match offers its two audible directions beside the real fader", controls);
+        if (controls)
+        {
+            struct StepListener final : juce::AudioProcessorParameter::Listener
+            {
+                int begins = 0, ends = 0, changes = 0;
+                void parameterGestureChanged(int, bool start) override { if (start) ++begins; else ++ends; }
+                void parameterValueChanged(int, float) override { ++changes; }
+            } observer;
+            auto* parameter = effect.getParameters()[int(slot)];
+            const auto only = [&](float offset)
+            {
+                if (!parameter) return false;
+                auto stepped = pairBefore;
+                stepped[1][slot] += offset;
+                stepped[1] = IntuitiveKernel::canonical(stepped[1]);
+                return effect.voicingComparisonTargets() == stepped && effect.voicingComparisonSelection() == 1;
+            };
+            if (parameter) parameter->addListener(&observer);
+            const bool one = click(*lower) && only(-.02f) && shown(restore)
+                && !restore->getBounds().intersects(lower->getBounds())
+                && observer.begins == 1 && observer.ends == 1 && observer.changes == 1;
+            if (parameter) parameter->removeListener(&observer);
+            check("each directional press is one bounded host gesture on only the displayed B fader", one);
+            const bool several = one && click(*lower) && only(-.04f) && click(*raise) && only(-.02f)
+                && weight->getBounds() == rail && editor->screenshot(directory.getChildFile("daily-weight-step.png")).isEmpty();
+            check("one return key restores the exact nonzero starting point of a series of small edits",
+                several && click(*restore) && !restore->isShowing() && effect.voicingComparisonTargets() == pairBefore);
+            initialQuery->setText(u("人声听不清"), false);
+            if (lower->onClick) lower->onClick();
+            check("unprocessed search text never nudges the previous fader", effect.voicingComparisonTargets() == pairBefore);
+            initialQuery->setText(u("低音轰头"), false); initialQuery->onTextChange();
+            const bool bounded = effect.setParameterPlain("weight", .994f) && click(*raise)
+                && !raise->isEnabled() && only(1.f - second[slot]);
+            if (restore->onClick) restore->onClick();
+            check("a partial last step stops at the endpoint and can return to the original tenth",
+                bounded && only(.994f - second[slot]));
+            const bool moved = click(*lower) && shown(restore) && effect.setParameterPlain("weight", -.031f);
+            if (restore->onClick) restore->onClick();
+            check("a manual change retires the return point before another click can overwrite it",
+                moved && !restore->isShowing() && std::abs(effect.settings()[slot] + .031f) < .0001f);
+            effect.setParameterPlain("weight", second[slot]);
+        }
+        check("the same listening request and physical strip survive a comparison round trip", simple
+            && click(*tools) && b && b->isShowing() && tools->getBounds() == keyBefore && weight->getBounds() == rail
+            && click(*tools) && !b->isShowing() && weight->getBounds() == rail
+            && initialQuery->getText() == u("低音轰头") && effect.voicingComparisonTargets() == pairBefore);
+        initialQuery->onEscapeKey();
+        initialQuery->setText(u("温暖 空气感"), false); initialQuery->onTextChange();
+        check("two distinct results retain the alternative chooser on the listening surface",
+            initialMenu->isShowing() && initialMenu->getNumItems() == 2 && !initialReview->isShowing()
+            && effect.voicingComparisonTargets() == pairBefore);
+        initialQuery->onEscapeKey();
+    }
+    check("one comparison click exposes the existing utilities with the same strips and tunings",
+        tools && !tools->getToggleState() && editor_test::click(*tools) && tools->getToggleState()
+        && depthStrip && depthStrip->getBounds() == depthBefore && tools->getBounds() == keyBefore
+        && effect.voicingComparisonTargets() == pairBefore && effect.voicingComparisonSelection() == 1);
+    editor->setSize(960, 672);
     const auto editing = [&](const char* bank) { return state && state->getText().endsWith(bank); };
     check("real hardware face opens at current B with correct copy direction", a && b && copy && zero && b->getToggleState() && editing("B")
         && copy->isShowing() && copy->getButtonText() == u("B 复制到 A"));
@@ -895,6 +1017,9 @@ juce::var runIntuitiveComparisonTests(const juce::File& directory)
         && effect.selectVoicingComparison(1) && effect.settings() == first);
     editor->addToDesktop(juce::ComponentPeer::windowIsTemporary);
     editor->setVisible(true);
+    auto* openedTools = dynamic_cast<juce::TextButton*>(find(*editor, "voicingComparisonTools"));
+    check("the tools reopen explicitly on the new hardware face", openedTools && !openedTools->getToggleState()
+        && editor_test::click(*openedTools) && reopenedB && reopenedB->isShowing());
     editor->revealControl("warmth", {});
     auto* typedFader = dynamic_cast<juce::Slider*>(find(*editor, "warmth"));
     auto* copyAction = dynamic_cast<juce::TextButton*>(find(*editor, "voicingCompareCopy"));
@@ -923,6 +1048,18 @@ juce::var runIntuitiveComparisonTests(const juce::File& directory)
         check("unused utility keys disappear together and return on the first edit without shifting the fader or A/B",
             firstUse && copyAction->isShowing() && resetAction->isShowing() && copyAction->isEnabled() && resetAction->isEnabled()
             && typedFader->getScreenBounds() == cap && reopenedB->getBounds() == key);
+        auto* one = dynamic_cast<juce::TextButton*>(find(*editor, "voicingReview"));
+        auto* menu = find(*editor, "voicingResults");
+        const bool request = firstUse && openedTools && one && menu && editor_test::click(*openedTools)
+            && editor->screenshot(directory.getChildFile("ordinary-edit.png")).isEmpty()
+            && one->isShowing() && !menu->isShowing() && !resetAction->isShowing() && editor_test::click(*one);
+        const auto cell = typedFader->getScreenBounds();
+        check("the one edited strip remains pinned through reset and undo without a redundant menu",
+            request && typedFader->isShowing() && !menu->isShowing() && resetAction->isShowing()
+            && editor_test::click(*resetAction) && typedFader->getValue() == 0. && typedFader->getScreenBounds() == cell
+            && editor_test::click(*resetAction) && std::abs(typedFader->getValue()-.225)<.0011
+            && typedFader->getScreenBounds() == cell && editor_test::click(*one)
+            && typedFader->getScreenBounds() == cap && !resetAction->isShowing());
     }
     editor.reset();
     PluginLibrary library; auto graph = std::make_unique<ProcessGraph>(); auto slot = library.builtin("intuitive-voicing");

@@ -4,6 +4,11 @@
 #include "audio/GraphicEqDesign.h"
 #include "ControlLevelMeter.h"
 #include "EditorFaceCache.h"
+#include "ListeningFrontPanel.h"
+#include "ListeningPanelSwitch.h"
+#include "DeviceSetupDisplay.h"
+#include "SettingsPlate.h"
+#include "SettingsHardware.h"
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <functional>
@@ -23,6 +28,7 @@
 #include "SourceSetup.h"
 #include "SystemWiringPanel.h"
 #include "HifiLookAndFeel.h"
+#include "EffectOrderKeys.h"
 #include "NativeAuthoringHost.h"
 #include "MachineDrawer.h"
 #include "PopupComboBox.h"
@@ -35,6 +41,15 @@ namespace aura
 {
 class EqTextFilePreview;
 class EqTextPastePanel;
+// Computed once per prepared graph. A visible strip can contain inserts
+// drawn from several storage lanes, and a lane can supply several strips.
+struct ProgrammeStrip
+{
+    juce::String name;
+    int channelNumber = 0;
+    bool master = false, orderedOutput = false;
+    std::vector<ProgrammeReadout::Target> slots;
+};
 // Decorate only the popup copy. The collapsed value, IDs, normal JUCE callback
 // and accessibility/keyboard popup path retain the original choices.
 class DecoratedMenuSelector final : public juce::ComboBox
@@ -195,6 +210,15 @@ public:
     explicit SystemControlView(bool rememberSettings = true, bool developerControls = false);
     SystemControlView(bool rememberSettings, bool developerControls, const juce::File& playbackData);
     ~SystemControlView() override;
+    // The desktop opts into the simplified listening face. Embedded control
+    // panels and standalone measurement tools retain their own navigation.
+    enum class ListeningFace { instrument, compact, expanded };
+    void setListeningFace(ListeningFace);
+    // Only the desktop wrapper opts in. Directly hosted views keep the
+    // bounds and transform chosen by their own parent.
+    static constexpr int compactDeskWidth = 844, compactDeskHeight = 620;
+    static constexpr int fullDeskWidth = 1040, fullDeskHeight = 720;
+    void fitDesktopArea(int width, int height);
     void paint(juce::Graphics&) override;
     void resized() override;
     bool keyPressed(const juce::KeyPress&) override;
@@ -278,7 +302,7 @@ private:
     };
     std::optional<WiringIngressRefresh> wiringIngressRefresh;
     void refreshLiveOutputChoices();
-    enum class InstalledIngressOrigin { wiring, mainInput };
+    enum class InstalledIngressOrigin { wiring, mainInput, settingsInput };
     static constexpr int manualInputChoice = 20001;
     static constexpr int installedIngressHelpChoice = 20002;
     static constexpr int firstManualIngressDevice = 21000;
@@ -298,6 +322,9 @@ private:
     };
     IngressShortcut currentIngressShortcut() const;
     IngressShortcut verifiedIngressShortcut(const juce::String& playbackId, bool windowsDefault) const;
+    size_t preferredCableIndex(const std::vector<InstalledIngress>&, const juce::String& outputId) const;
+    IngressShortcut recommendedWiringInput() const;
+    void previewWiringInput(const IngressShortcut&, const juce::String& original, const juce::String& proposedOutput);
     juce::String currentWindowsListeningOutput() const;
     WiringOutputSuggestion wiringOutputSuggestion() const;
     WiringOutputSuggestion wiringOutputSuggestionForIngress(const juce::String& sourceId, const juce::String& playback) const;
@@ -360,6 +387,7 @@ private:
     bool noListeningDevicesChosen() const;
     bool usesQuietRackDefault() const;
     bool firstPowerOpensWiring() const;
+    void showFirstWiringChoices();
     FirstStartGuidance savedDraftSetupGuidance() const;
     void followFirstStartGuidance();
     bool selectDirectListeningPreset(uint32_t baseRate, std::optional<double> initialGain = {}, bool initialMute = false);
@@ -735,6 +763,11 @@ private:
     void layoutInputActions();
     void layoutInputActions(const InputActionPresentation&);
     bool liveInputMatches(const AudioEndpoint&, const AudioEndpoint&) const;
+    juce::String independentPlayerEntry(const AudioEndpoint&, const AudioEndpoint&, const OrdinaryPlaybackDefaults&) const;
+    juce::String stoppedPlayerEntry() const;
+    juce::String stoppedPlayerAdvice() const;
+    bool playerRepeatReady() const;
+    void repeatPlayerConnection();
     std::optional<ConnectionGuide::PlayerPlayback> currentPlaybackPath() const;
     std::optional<OrdinaryPlaybackDefaults> separatePlayerPlayback() const;
     void openPlaybackPath(bool refreshCatalog = false);
@@ -744,6 +777,7 @@ private:
     enum class SettingsSection { devices, processing, application };
     void selectSettingsSection(SettingsSection);
     void layoutSettingsControls();
+    void refreshSettingsSection();
     void layoutProgrammeActions();
     juce::StringArray idleCabinetPaintState;
     void updateInputSignal(uint64_t now);
@@ -969,7 +1003,7 @@ private:
     struct SrcPlan
     {
         juce::String caption, detail, problem;
-        bool attention = false, formatKnown = false, preciseFormatAvailable = false;
+        bool attention = false, formatKnown = false, preciseFormatAvailable = false, regularReady = false;
     };
     SrcPlan srcPlan() const;
     juce::String phaseText() const;
@@ -987,7 +1021,12 @@ private:
     void requestRouteStop(bool cancelOutputChange = true);
     void closeWorkerControls();
     // Scoped to the initiating click. A deferred tab switch never replays it.
-    struct DraftFocus { juce::String voicing, instance; bool locateOnly; };
+    struct DraftFocus
+    {
+        juce::String voicing, instance;
+        bool locateOnly, appendSaved;
+        juce::String firstChoice, libraryFilter;
+    };
     void startAuthoring(bool createNew, const DraftFocus& focus = {});
     void launchAuthoring(bool createNew, const juce::File& input, const DraftFocus& focus = {});
     void pollGraphEditing();
@@ -1034,7 +1073,28 @@ private:
     void serviceWorkspaceNavigation(const DraftFocus& focus = {});
     bool acceptAuthoringViewResult(uint64_t token, bool accepted);
     bool isWorkspaceHeaderControl(const juce::Component*) const noexcept;
-    void layoutWorkspaceHeader();
+    void layoutWorkspaceHeader(const SessionFileObservation* = nullptr);
+    bool simpleListening() const noexcept;
+    bool simpleDraftReview() const;
+    juce::Point<int> desktopArea;
+    bool desktopCompact = false;
+    bool refitDesktop(bool resizedArea);
+    bool dailySettings() const;
+    bool canFoldDeviceSettings() const;
+    bool canOpenFrontDevice() const;
+    bool canReviewSettingsDevices() const;
+    bool canEditSettingsDevices() const;
+    bool offersProcessingPreset() const;
+    bool needsSettingsConnection() const;
+    bool reviewingSettingsConnection() const;
+    juce::String frontDeviceName() const;
+    void openFrontDevice(bool allowFirstConnection = true);
+    bool listeningRack() const noexcept;
+    bool listeningEditor() const noexcept;
+    bool showRackComparisonTools() const noexcept;
+    bool onListeningFace() const noexcept;
+    void layoutListeningFront(const SessionFileObservation*);
+    void paintListeningFront(juce::Graphics&, bool confirmed);
     bool authoringVisible = false, workspacePending = false, authoringViewSent = false;
     bool workspaceOpenFirstEffect = false;
     Workspace workspace = Workspace::system, requestedWorkspace = Workspace::system;
@@ -1053,21 +1113,26 @@ private:
     bool liveMixerReady() const;
     bool programmeEditorsReady() const;
     bool canSearchStoppedRack() const;
+    bool canNavigateStoppedProgramme() const;
     bool showProgrammeSearch(bool insideEditor = false);
+    void openListeningControl(const juce::String& id, const juce::String& request, bool live);
     bool showSavedEffects(juce::Component& anchor, const juce::String& stripId = {});
     void dismissEditorSearch();
     const topology::Endpoint* programmeEndpoint(uint32_t lane, uint32_t slot) const;
     void switchProgrammeEffect(uint64_t epoch, ProgrammeReadout::Target, bool bypass);
     bool programmeAppendAvailable() const;
-    void appendFromProgramme(uint64_t epoch, std::optional<juce::String> selection = std::nullopt);
+    void appendFromProgramme(uint64_t epoch, std::optional<juce::String> selection = std::nullopt,
+                             uintptr_t fader = 0, const juce::String& filter = {});
     juce::String quickOutputTail() const;
     bool programmeStarterAvailable() const;
-    void selectProgrammeStarter(uint64_t epoch, const juce::String& selection);
+    void selectProgrammeStarter(uint64_t epoch, const juce::String& selection, const juce::String& filter = {});
     void addFromProgramme(const juce::String& selection, const juce::String& previous, uintptr_t starterFader = 0);
     enum class AddOrigin { programmeFirst, programme, editor, rack };
+    bool showListeningGuide();
+    bool offerListeningEffects(bool live, juce::Component* append = nullptr);
     bool offerQuickAppend(juce::Component& anchor, AddOrigin);
     void appendLiveStarter(const juce::String& id, AddOrigin);
-    void appendFromOutputRack(bool fromProgramme, const std::optional<juce::String>& selection);
+    void appendFromOutputRack(bool fromProgramme, const std::optional<juce::String>& selection, const juce::String& filter = {});
     void openProgrammeEditor(std::optional<ProgrammeReadout::Target> shortcut = {});
     std::optional<control::Command> programmeResumeCommand() const;
     std::optional<control::Command> preparedEditorCommand(const juce::String& endpoint) const;
@@ -1128,6 +1193,11 @@ private:
         uint32_t lane = 0, slot = 0;
         int itemId = 0;
         juce::String screenName, screenPath;
+        bool bypassed = false;
+        juce::String displayPath() const
+        {
+            return bypassed ? juce::String::fromUTF8("已关闭 · ") + screenPath : screenPath;
+        }
     };
     class LiveMachineRail final : public juce::ListBox, private juce::ListBoxModel
     {
@@ -1187,7 +1257,12 @@ private:
     void restoreReopenedCabinet();
     std::optional<MixerTargetOwner> programmeFirstEffectOrigin;
     topology::Snapshot mixerTargetTopology;
-    std::vector<ProgrammeReadout::Target> programmeOutputChain;
+    std::vector<ProgrammeStrip> programmeStrips;
+    size_t programmeOutputCount() const noexcept
+    {
+        return programmeStrips.size() == 1 && programmeStrips.front().orderedOutput
+            ? programmeStrips.front().slots.size() : 0;
+    }
     uint64_t mixerTopologyEpoch = 0;
     struct LiveInsertSplice
     {
@@ -1237,20 +1312,25 @@ private:
     void repaintLiveMachineCaption();
     void retireLiveEditor();
     hifi::LookAndFeel theme;
-    EditorFaceCache<juce::uint32> workspacePlate;
+    EditorFaceCache<juce::uint32> workspacePlate, frontMeterWell;
+    ListeningFrontArt frontPlate;
+    ListeningFace listeningFace = ListeningFace::instrument;
+    ListeningPanelSwitch faceToggle;
+    bool detailedConnection = false, rackToolsOpen = false;
+    ListeningReadout frontStatus;
+    ListeningDeviceKey frontDevice;
     juce::Rectangle<int> lastWorkspaceBounds;
-    juce::Image listeningCabinetSurface;
+    ListeningFrontArt listeningCabinetSurface;
     bool firstSetupOnInterface = false;
     juce::String highlightedConnectionStep;
     enum class DeviceChoice { inlinePair, automatic, manual };
     DeviceChoice deviceChoice = DeviceChoice::inlinePair;
     juce::TextButton deskManualPair;
-    juce::Image settingsCabinetSurface;
-    int settingsSurfaceLayout = -1;
+    hifi::SettingsPlate settingsCabinetSurface;
     const bool developerControlsEnabled;
     const bool managesAppearance;
     hifi::Skin appearanceSkin = hifi::currentSkin();
-    juce::TextButton appearanceButton;
+    hifi::FinishSelector appearanceButton;
     bool appearanceChangeReady() const;
     bool setAppearance(hifi::Skin, bool persist = true);
     PanelTooltip tooltips{this, 650};
@@ -1272,16 +1352,17 @@ private:
     std::function<bool(const std::wstring&, AsioOutputInfo&, std::string&)> asioInputProbeQuery = AsioOutput::probeWithInputs;
     DecoratedMenuSelector rate, oversampling;
     PopupComboBox sampleFormat;
+    DeviceSetupDisplay deviceSetupDisplay{{&source, &output, &mode, &rate, &sampleFormat, &period}};
     juce::TextButton inputReceptionControl, inputRateControl;
     GlobalMuteHotkey globalMuteHotkey;
-    juce::ToggleButton globalMuteOption{juce::String::fromUTF8("全局静音 · 本次开启")};
+    hifi::SettingsSwitch globalMuteOption{juce::String::fromUTF8("全局静音快捷键")};
     juce::ComboBox globalMuteChordChoice;
-    juce::ToggleButton stayInTray{juce::String::fromUTF8("关闭窗口时后台运行")};
+    hifi::SettingsSwitch stayInTray{juce::String::fromUTF8("关闭窗口后继续运行")};
     juce::ToggleButton startupReserve{juce::String::fromUTF8("保留启动缓冲（实验）")};
     // Session-only opt-in: never exported as a listening preference.
     juce::ToggleButton clockTracking{juce::String::fromUTF8("设备时钟跟踪（实验）")};
-    juce::ToggleButton dither{juce::String::fromUTF8("TPDF 抖动 · 整数输出")};
-    juce::ToggleButton highQualitySrc{juce::String::fromUTF8("精密 SRC · 预览")};
+    hifi::SettingsSwitch dither{juce::String::fromUTF8("整数输出抖动 · TPDF")};
+    hifi::SettingsSwitch highQualitySrc{juce::String::fromUTF8("精密采样率转换 · 预览")};
     juce::Label srcPlanReadout, srcPlanHelp;
     juce::TextButton refresh{juce::String::fromUTF8("刷新设备")}, sessionButton{juce::String::fromUTF8("会话 / 预设")}, start{juce::String::fromUTF8("启动处理")};
     juce::TextButton presetUndoButton{juce::String::fromUTF8("撤销切换")};
@@ -1296,6 +1377,7 @@ private:
     bool advancedSettingsOpen = false;
     SettingsSection settingsSection = SettingsSection::devices;
     bool bufferDetailsOpen = false;
+    juce::Range<int> settingsEndpointBand = hifi::SettingsBands{true}.endpoints(false);
     juce::TextButton settingsDevices{juce::String::fromUTF8("设备与缓冲")},
         settingsProcessing{juce::String::fromUTF8("处理与转换")}, settingsApplication{juce::String::fromUTF8("应用偏好")};
     juce::TextButton bufferDetails{juce::String::fromUTF8("缓冲细项  ▸")};
@@ -1307,6 +1389,7 @@ private:
     juce::TextButton quickPrefill;
     juce::TextButton liveReservePicker;
     juce::TextButton deviceTiming;
+    juce::TextButton processingPreset{juce::String::fromUTF8("选择效果预设  ▾")};
     struct DeviceReadout : juce::Label
     {
         void paint(juce::Graphics&) override;
@@ -1386,13 +1469,14 @@ private:
     struct CabinetMotion final : private juce::Timer
     {
         explicit CabinetMotion(SystemControlView& desk) : owner(desk) {}
-        ~CabinetMotion() override { stopTimer(); }
-        bool draw(juce::Graphics&, const auto& paintBlank);
+        ~CabinetMotion() override { stopTimer(); owner.monitorPeaks.setResizing(nullptr); }
+        void sheetResized(juce::Rectangle<int> previous);
+        bool inMotion() const { return isTimerRunning(); }
         MovingMonitorGlass glass;
     private:
         void timerCallback() override;
+        void setResizing(bool moving);
         SystemControlView& owner;
-        juce::Image metal;
         juce::Rectangle<int> target;
         hifi::Skin skin{};
     } cabinetMotion{*this};
@@ -1462,6 +1546,7 @@ private:
     juce::TextButton soundRecovery{juce::String::fromUTF8("Windows 声音面板")};
     juce::TextButton systemConnect{juce::String::fromUTF8("输入接线…")};
     juce::TextButton inputPairPlayback{juce::String::fromUTF8("配对播放端")};
+    SystemWiringPanel::PlayerButton repeatPlayer{juce::String::fromUTF8("重接播放器")};
     juce::TextButton inspectPlayback{juce::String::fromUTF8("检查播放器去向")};
     juce::TextButton inputActions{juce::String::fromUTF8("输入  ⋯")};
     DefaultOutputLease defaultLease;
@@ -1658,6 +1743,20 @@ private:
         HANDLE worker = nullptr;
         DWORD workerPid = 0, routePid = 0;
         uint64_t workerCreated = 0, routeCreated = 0;
+        // Some native editors take seconds to tear down during their first
+        // redraws. A quick fold can share the measurement parking mechanism.
+        // Time starts at first admission, never on each fold or reopen.
+        uint64_t admittedChild = 0, foldDeadline = 0;
+        bool folded = false;
+        void releaseHold()
+        {
+            folded = false;
+            slot.endInspection();
+        }
+        bool foldedChildReady() const
+        {
+            return folded && GetTickCount64() < foldDeadline && slot.parkedChildReady(admittedChild, workerPid);
+        }
         ~LiveEditorHost() { if (worker) CloseHandle(worker); }
     };
     // Reverse member destruction reclaims the exact route Job before either
@@ -1667,6 +1766,9 @@ private:
     RouteProcess route;
     NativeAuthoringHost authoringHost;
     bool embeddedCabinet = false, surfaceAccepted = false;
+    hifi::ControlMotion rackWake;
+    bool wakingRack = false;
+    juce::String openingSubject;
     RouteProcess authoring;
     RouteProcess::Snapshot authored;
     juce::File authoringDirectory;
@@ -1692,6 +1794,7 @@ private:
         void paintButton(juce::Graphics&, bool, bool) override;
     } editorBypass{juce::String::fromUTF8("效果旁通")};
     juce::TextButton liveMachinePrevious{juce::String::fromUTF8("‹")}, liveMachineNext{juce::String::fromUTF8("›")};
+    EffectOrderKeys liveEffectKeys;
     PopupComboBox liveMachineChoice;
     juce::Component::SafePointer<juce::CallOutBox> editorSearch;
     LiveMachineRail liveMachineRail{*this};

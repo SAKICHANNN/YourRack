@@ -1,6 +1,7 @@
 #pragma once
 #include "HifiLookAndFeel.h"
 #include "EffectSwitchFace.h"
+#include "EffectShelf.h"
 #include <array>
 #include <cmath>
 #include <vector>
@@ -62,6 +63,9 @@ public:
         bool bypassed = false;
         Target target{};
         juce::String savedInstance, savedBuiltin;
+        // A read-only machine still has timing data. Only target can open
+        // an editor or toggle a switch, independent of the displayed order.
+        Target liveSlot{};
         bool operator==(const Machine&) const = default;
     };
     struct Row
@@ -69,13 +73,14 @@ public:
         juce::String name;
         std::vector<Machine> machines;
         bool master = false, muted = false, solo = false, orderedOutput = false;
-        int savedChannel = 0;
+        int channelNumber = 0;
+        bool routed = false;
         bool operator==(const Row&) const = default;
         juce::String stripLabel() const
         {
             if (master) return juce::String::fromUTF8("主输出");
-            if (savedChannel <= 0) return name;
-            const auto number = juce::String(savedChannel);
+            if (channelNumber <= 0) return name;
+            const auto number = juce::String(channelNumber);
             const bool named = name.isNotEmpty() && !name.equalsIgnoreCase("CHANNEL " + number)
                 && !name.equalsIgnoreCase("CH " + number);
             return juce::String::fromUTF8("通道 ") + number + (named ? "  " + name : juce::String());
@@ -115,11 +120,13 @@ public:
             return savedVoicing() || (rows.empty() && (source == Source::none
                 || (source == Source::saved && firstEffectAvailable)));
         }
-        bool savedChain() const noexcept
+        bool savedSeries() const noexcept
         {
             return source == Source::saved && rows.size() == 1 && rows.front().orderedOutput
-                && rows.front().machines.size() > 1;
+                && !rows.front().machines.empty();
         }
+        bool savedChain() const noexcept { return savedSeries() && rows.front().machines.size() > 1; }
+        bool singleSavedInsert() const noexcept { return savedSeries() && rows.front().machines.size() == 1; }
         bool savedGroups = false;
         bool hasSavedFinder() const noexcept
         {
@@ -139,7 +146,7 @@ public:
     std::function<void()> onDraftSearch;
     std::function<void(juce::String)> onSavedEffect;
     std::function<void(juce::String, juce::Component&)> onSavedStrip;
-    juce::Component& searchAnchor() { return searchKey ? static_cast<juce::Component&>(*searchKey) : *this; }
+    juce::Component& searchAnchor() { return searchKey && searchKey->isVisible() ? static_cast<juce::Component&>(*searchKey) : *this; }
     std::function<void(uint64_t, Target)> onEffect;
     std::function<void(uint64_t, Target, bool)> onBypass;
     void setPowerContext(bool comparing, bool matched)
@@ -150,10 +157,19 @@ public:
         refreshPowerKeys();
     }
     std::function<void(uint64_t)> onAppend;
+    std::function<void()> onSavedAppend;
     void setAppendAvailable(bool available)
     {
         appendEnabled = available;
         if (appendKey) appendKey->setEnabled(available);
+    }
+    void setSimpleStart(bool value)
+    {
+        if (simpleStart == value) return;
+        simpleStart = value;
+        layoutEffects(true);
+        layoutTiming();
+        repaint();
     }
     void resized() override { layoutEffects(true); layoutTiming(); }
     const juce::String& getText() const noexcept { return inventory; }
@@ -168,6 +184,7 @@ public:
         return juce::String::fromUTF8(offersFirstEffect() ? "添加效果"
             : observed.source == Source::live && observed.resumeLiveEffect.isNotEmpty() ? "继续调音"
             : ((observed.source == Source::live && observed.editSingleLiveEffect)
+                || observed.singleSavedInsert()
                 || (observed.source == Source::saved && observed.singleSavedBuiltin.isNotEmpty())) ? "调节效果"
             : observed.source == Source::live && observed.chooseLiveEffect ? "选择效果"
             : observed.source == Source::draft ? "继续调音" : "打开效果架");
@@ -209,6 +226,7 @@ public:
         const bool refreshLamps = observed.rows != value.rows || observed.reference != value.reference;
         const bool refreshTiming = observed.effectEpoch != value.effectEpoch || observed.latency != value.latency
             || observed.devicePeriod != value.devicePeriod || observed.latencyDetail != value.latencyDetail;
+        const bool reflow = simpleStart && (refreshKeys || observed.status != value.status);
         if (observed.status != value.status)
         {
             // Keep the pilot beside its caption, including short live states.
@@ -216,9 +234,35 @@ public:
             statusCaption = fit(value.status, 11, 158);
             statusWidth = juce::jlimit(0, 158, int(std::ceil(width(statusCaption, 11))) + 3);
         }
+        if (refreshKeys)
+        {
+            rememberShelf();
+            if (value.source == Source::none)
+            {
+                savedAnchor.clear();
+                savedSelection.clear();
+                beforeAppend.clear();
+            }
+            else if (value.source == Source::saved && !beforeAppend.empty())
+            {
+                // Only follow an actual extension of this exact order. A
+                // cancelled picker or another preset cannot invent a tail.
+                if (value.savedChain())
+                {
+                    const auto& chain = value.rows.front().machines;
+                    if (chain.size() > beforeAppend.size()
+                        && std::equal(beforeAppend.begin(), beforeAppend.end(), chain.begin(),
+                            [](const auto& id, const auto& m) { return id.isNotEmpty() && m.savedInstance == id; }))
+                        savedSelection = chain.back().savedInstance;
+                }
+                beforeAppend.clear();
+            }
+        }
         observed = std::move(value);
-        if (refreshTiming) { timingKey.reset(); layoutTiming(); }
+        if (refreshTiming) timingKey.reset();
+        if (refreshTiming || reflow) layoutTiming();
         if (refreshKeys) layoutEffects();
+        else if (simpleStart && refreshTiming && observed.source == Source::live) { layoutEffects(true); refreshPowerKeys(); }
         else if (refreshLamps) refreshPowerKeys();
         setTitle(juce::String::fromUTF8("声音组合 · ") + actionCaption());
         auto full = observed.title + "\n" + observed.status;
@@ -256,7 +300,7 @@ public:
         for (const auto& row : observed.rows)
         {
             muted += int(row.muted); solo += int(row.solo);
-            full += "\n" + row.name;
+            full += "\n" + (row.routed ? row.stripLabel() : row.name);
             if (row.muted) full += juce::String::fromUTF8(" · 静音");
             if (row.solo) full += juce::String::fromUTF8(" · 独听");
             for (const auto& machine : row.machines)
@@ -267,7 +311,8 @@ public:
                 ++machineCount;
                 bypassed += int(machine.bypassed);
                 if (preview.size() < 4)
-                    preview.add(prefix + machine.name.replaceCharacters("\r\n\t", "   ").substring(0, 40)
+                    preview.add((row.routed && !row.orderedOutput ? row.stripLabel() + " / " : juce::String())
+                        + prefix + machine.name.replaceCharacters("\r\n\t", "   ").substring(0, 40)
                         + juce::String::fromUTF8(machine.bypassed ? " [已关闭]" : "")
                         + juce::String::fromUTF8(row.muted ? " [静音]" : "")
                         + juce::String::fromUTF8(row.solo ? " [独听]" : ""));
@@ -312,8 +357,41 @@ public:
     {
         const auto w = getWidth();
         if (w < 220 || getHeight() < 80) return;
+        if (simpleDraftRow())
+        {
+            const auto key = actionBounds();
+            const auto label = getLocalBounds().withRight(key.getX() - 14);
+            const auto middle = label.getCentreY();
+            hifi::screenText(g, fit(observed.title, 19, label.getWidth()), label.withY(middle - 26).withHeight(25), 19.f, hifi::ink);
+            hifi::screenText(g, observed.status, label.withY(middle + 2).withHeight(22), 14.f, hifi::copper);
+            paintActionKey(g, key, highlighted, down);
+            return;
+        }
+        if (simpleDirect())
+        {
+            const auto key = actionBounds();
+            paintActionKey(g, key, highlighted, down);
+            const auto end = timingKey ? timingKey->getX() - 12 : w;
+            const auto room = getLocalBounds().withRight(end).withLeft(key.getRight() + 20);
+            if (room.getWidth() >= 38)
+            {
+                const auto caption = juce::String::fromUTF8(room.getWidth() >= 148 ? "直通  ·  未添加效果" : "直通");
+                hifi::screenText(g, caption, room, 14.f, hifi::muted, juce::Justification::centredLeft);
+            }
+            return;
+        }
         if (observed.source == Source::none)
         {
+            if (simpleStart && w >= 330)
+            {
+                const auto key = actionBounds();
+                paintActionKey(g, key, highlighted, down);
+                const auto area = getLocalBounds().withLeft(key.getRight() + 24);
+                const auto words = juce::String::fromUTF8(area.getWidth() >= 266
+                    ? "均衡  ·  音色  ·  空间  ·  插件" : "音色  ·  空间");
+                hifi::screenText(g, words, area, 14.f, hifi::muted, juce::Justification::centredLeft);
+                return;
+            }
             if (w >= 330)
             {
                 if (!searchKey)
@@ -333,10 +411,11 @@ public:
         const int keyWidth = compact ? 106 : 130;
         constexpr int keyGap = 12;
         const int timingWidth = w - keyWidth - keyGap;
-        const bool stoppedFind = observed.draftSearch && searchKey;
+        const bool stoppedFind = observed.draftSearch && searchKey && searchKey->isVisible();
         const int readoutWidth = stoppedFind ? searchKey->getX() - 8
             : appendKey ? appendKey->getX() - 6 : (compact ? w : timingWidth);
-        hifi::screenText(g, fit(observed.title, 20, w - right - 26), {0, 0, w - right - 26, 26}, 20, hifi::ink);
+        const int titleWidth = timingKey && timingByTitle() ? timingKey->getX() - 14 : w - right - 26;
+        hifi::screenText(g, fit(observed.title, 20, titleWidth), {0, 0, titleWidth, 26}, 20, hifi::ink);
         hifi::screenText(g, statusCaption, {w - right, 4, right, 18}, 11, colour, juce::Justification::centredRight);
         const auto dot = juce::Rectangle<float>(float(w - right - 12), 10.f, 6.f, 6.f);
         // A display status symbol emits the same ink as its neighbouring text.
@@ -354,11 +433,29 @@ public:
                 observed.pendingEffect.isEmpty() ? hifi::muted : hifi::copper);
         else if (observed.directOutputPair)
             paintDirectPair(g, {0, 38, searchKey ? searchKey->getX() - 8 : readoutWidth, 22});
+        else if (observed.singleSavedInsert() && appendKey)
+        {
+            // The whole left key still edits the named effect. Adding a
+            // second one never takes over that click or the Enter key.
+            auto key = actionBounds().withLeft(0).withRight(readoutWidth);
+            drawKey(g, *this, key, {}, false, highlighted, down);
+            key = key.reduced(8, 2).translated(0, down ? 1 : 0);
+            const bool wide = key.getWidth() >= 176;
+            const auto action = key.removeFromRight(wide ? 64 : 40);
+            hifi::screenText(g, juce::String::fromUTF8(wide ? "调节  ›" : "调节"), action, 13.f, hifi::copper,
+                             juce::Justification::centredRight);
+            if (singleMachineBypassed)
+                hifi::screenText(g, juce::String::fromUTF8(wide ? "已关闭" : "关"), key.removeFromRight(wide ? 48 : 18),
+                                 13.f, hifi::muted, juce::Justification::centred);
+            hifi::screenText(g, fit(singleMachineName, 14, key.getWidth()), key, 14,
+                             singleMachineBypassed ? hifi::muted : colour);
+        }
         else if (observed.source != Source::none && observed.rows.empty())
         {
-            if (!stoppedFind) hifi::screenText(g, juce::String::fromUTF8("尚未添加效果"), {0, 38, readoutWidth, 22}, 14, colour);
+            if (!stoppedFind && !(simpleStart && observed.source == Source::live && observed.status == juce::String::fromUTF8("未添加效果")))
+                hifi::screenText(g, juce::String::fromUTF8("尚未添加效果"), {0, 38, readoutWidth, 22}, 14, colour);
         }
-        else if (observed.source != Source::none && effectKeys.empty() && stripKeys.empty())
+        else if (observed.source != Source::none && effectKeys.empty() && stripKeys.empty() && liveKeys.empty())
         {
             auto reading = juce::Rectangle<int>{0, 38, readoutWidth, 22};
             if (observed.resumeLiveEffect.isNotEmpty() && singleMachineName.isEmpty())
@@ -387,18 +484,33 @@ public:
         {
             // The machine name is already an editor key. Preserve the
             // parent focus cue for Enter/Space without a second caption.
-            if (hasKeyboardFocus(false) && !effectKeys.empty())
+            if (hasKeyboardFocus(false) && observed.savedChain())
             {
-                auto keys = effectKeys.front()->getBounds().getUnion(effectKeys.back()->getBounds());
-                for (const auto& power : powerKeys)
-                    if (power->target == observed.lastEffect) keys = power->nameBounds();
+                g.setColour(hifi::copper);
+                g.drawRoundedRectangle(actionBounds().withLeft(0).withRight(appendKey->getX() - 10).toFloat(), 3.f, 1.5f);
+            }
+            if (hasKeyboardFocus(false) && liveShelf)
+            {
+                g.setColour(hifi::copper);
+                g.drawRoundedRectangle(liveShelf->getBounds().toFloat(), 3.f, 1.5f);
+            }
+            else if (hasKeyboardFocus(false) && !liveKeys.empty())
+            {
+                auto keys = liveKeys.front().name->getBounds();
+                if (moreKey) keys = keys.getUnion(moreKey->getBounds());
+                for (const auto& pair : liveKeys)
+                {
+                    if (!pair.name) break;
+                    if (pair.power->target == observed.lastEffect) { keys = pair.name->getBounds(); break; }
+                    keys = keys.getUnion(pair.name->getBounds());
+                }
                 g.setColour(hifi::copper);
                 g.drawRoundedRectangle(keys.toFloat().expanded(.5f), 3.f, 1.5f);
             }
             return;
         }
         auto action = actionBounds();
-        if (searchKey && action.intersects(searchKey->getBounds())) action.setRight(searchKey->getX() - 2);
+        if (searchKey && searchKey->isVisible() && action.intersects(searchKey->getBounds())) action.setRight(searchKey->getX() - 2);
         paintActionKey(g, action, highlighted, down);
     }
 private:
@@ -407,9 +519,28 @@ private:
         return observed.pendingEffect.isEmpty() ? juce::String::fromUTF8("机器清单待确认")
             : juce::String::fromUTF8("正在接入  ") + observed.pendingEffect + juce::String::fromUTF8("…");
     }
+    bool simpleDirect() const noexcept
+    {
+        // Only the verified, actionable stereo pass-through shares the
+        // empty rack face. Keep warnings and uncertain routes on display.
+        return simpleStart && getWidth() >= 440 && observed.source == Source::live
+            && observed.directOutputPair && observed.starterEpoch && (observed.latency.isEmpty() || onTiming);
+    }
+    bool timingByTitle() const noexcept
+    {
+        return simpleStart && getWidth() >= 520 && observed.source == Source::live
+            && !observed.rows.empty() && (observed.latency.isEmpty() || onTiming);
+    }
+    bool simpleDraftRow() const noexcept
+    {
+        return simpleStart && observed.source == Source::draft && getWidth() >= 300;
+    }
     juce::Rectangle<int> actionBounds() const
     {
+        if (simpleDraftRow()) return getLocalBounds().withSizeKeepingCentre(136, 42).withRightX(getWidth());
         const bool compact = getWidth() < 330;
+        if (simpleStart && !compact && (observed.source == Source::none || simpleDirect()))
+            return {0, (getHeight() - 42) / 2, 186, 42};
         const int w = compact ? 106 : 130;
         const int y = observed.source == Source::none && !compact ? (getHeight() - 36) / 2 : compact ? 61 : 41;
         return {getWidth() - w, y, w, juce::jmin(36, getHeight() - y)};
@@ -433,12 +564,12 @@ private:
             setTitle(juce::String::fromUTF8("按通道、效果名或听感查找"));
             setTooltip(getTitle() + juce::String::fromUTF8("    Ctrl+F"));
         }
-        void showSavedCount(int count, int shown)
+        void showCount(int count, int shown, bool live = false)
         {
             const auto total = juce::String::fromUTF8("全部 ") + juce::String(count) + juce::String::fromUTF8(" 台");
             savedCaption = count > shown ? total : juce::String::fromUTF8("查找效果");
-            compactCount = count > shown ? "+" + juce::String(count - shown) : juce::String();
-            setTitle(juce::String::fromUTF8("查找已保存的效果 · ") + total);
+            compactCount = !live && count > shown ? "+" + juce::String(count - shown) : juce::String();
+            setTitle(juce::String::fromUTF8(live ? "查找运行中的效果 · " : "查找已保存的效果 · ") + total);
             setTooltip(getTitle() + juce::String::fromUTF8("    Ctrl+F"));
         }
         void paintButton(juce::Graphics& g, bool over, bool down) override
@@ -463,10 +594,10 @@ private:
             g.setColour(tint); g.drawEllipse(lens, 1.6f); g.drawLine(tail, 1.8f);
             if (forDraft && getWidth() >= 260)
             {
-                auto text = getLocalBounds().reduced(10, 0).withTrimmedLeft(19).translated(0, down ? 1 : 0);
-                hifi::screenText(g, juce::String::fromUTF8("查找听感"), text.removeFromLeft(82), 14.f,
+                auto legend = getLocalBounds().reduced(10, 0).withTrimmedLeft(19).translated(0, down ? 1 : 0);
+                hifi::screenText(g, juce::String::fromUTF8("查找听感"), legend.removeFromLeft(82), 14.f,
                                  isEnabled() ? hifi::ink : hifi::muted);
-                hifi::screenText(g, juce::String::fromUTF8("低音  ·  人声  ·  声场"), text, 13.f, hifi::muted);
+                hifi::screenText(g, juce::String::fromUTF8("低音  ·  人声  ·  声场"), legend, 13.f, hifi::muted);
             }
             else if (labelled)
                 hifi::screenText(g, savedCaption.isNotEmpty() ? savedCaption : juce::String::fromUTF8("查找听感"), cap.withTrimmedLeft(25.f).getSmallestIntegerContainer(),
@@ -476,6 +607,7 @@ private:
         const bool forDraft;
         juce::String savedCaption, compactCount;
     };
+    bool simpleStart = false;
     std::unique_ptr<SearchKey> searchKey;
     class TimingKey final : public ProgrammeButton
     {
@@ -519,22 +651,59 @@ private:
             };
             addAndMakeVisible(*timingKey);
         }
+        if (simpleDirect() || timingByTitle())
+        {
+            timingKey->label = fit(observed.latency, 13, 154);
+            const int w = juce::roundToInt(width(timingKey->label, 13)) + 26;
+            const bool alone = simpleDirect();
+            timingKey->setBounds(getWidth() - w - (alone ? 0 : statusWidth + 30),
+                                 alone ? (getHeight() - 32) / 2 : 0, w, alone ? 32 : 26);
+            return;
+        }
         const int available = getWidth() - (getWidth() < 330 ? 118 : 142);
         const int cue = available >= 224 ? 50 : 14;
         const auto pair = observed.latency + juce::String::fromUTF8("  /  ") + observed.devicePeriod;
-        auto text = observed.devicePeriod.isNotEmpty() && width(pair, 13) + cue + 10 <= available ? pair : observed.latency;
-        if (width(text, 13) + cue + 10 > available) text = text.fromFirstOccurrenceOf(" ", false, false);
-        timingKey->label = fit(text, 13, available - cue - 6);
+        auto reading = observed.devicePeriod.isNotEmpty() && width(pair, 13) + cue + 10 <= available ? pair : observed.latency;
+        if (width(reading, 13) + cue + 10 > available) reading = reading.fromFirstOccurrenceOf(" ", false, false);
+        timingKey->label = fit(reading, 13, available - cue - 6);
         timingKey->setBounds(0, 62, juce::jmin(available, juce::roundToInt(width(timingKey->label, 13)) + cue + 14),
             juce::jmin(24, getHeight() - 62));
     }
     // Each key belongs to one displayed slot, even if two plugins have the same name.
     // Replacing the components invalidates queued JUCE clicks from an older graph.
-    class EffectKey final : public ProgrammeButton
+    class ShelfButton : public ProgrammeButton
+    {
+    public:
+        using ProgrammeButton::ProgrammeButton;
+        void focusGained(FocusChangeType cause) override
+        {
+            ProgrammeButton::focusGained(cause);
+            if (cause != focusChangedByMouseClick)
+                if (auto* shelf = findParentComponentOfClass<EffectShelf>()) shelf->reveal(*this);
+        }
+        bool keyPressed(const juce::KeyPress& press) override
+        {
+            if (auto* shelf = findParentComponentOfClass<EffectShelf>())
+            {
+                if (shelf->navigate(*this, press)) return true;
+                if (!press.getModifiers().isAnyModifierKeyDown()
+                    && (press.isKeyCode(juce::KeyPress::spaceKey) || press.isKeyCode(juce::KeyPress::returnKey))
+                    && !shelf->includes(*this))
+                {
+                    // A wheel gesture can move the focused switch out of
+                    // sight. Show it first; never toggle an invisible insert.
+                    shelf->reveal(*this);
+                    return true;
+                }
+            }
+            return ProgrammeButton::keyPressed(press);
+        }
+    };
+    class EffectKey final : public ShelfButton
     {
     public:
         EffectKey(const juce::String& title, juce::String caption, bool bypass, bool recent, bool primary = false)
-            : ProgrammeButton(title), label(std::move(caption)), bypassed(bypass), last(recent), primaryAdd(primary)
+            : ShelfButton(title), label(std::move(caption)), bypassed(bypass), last(recent), primaryAdd(primary)
         {
             setTitle(title); setTooltip(title); setWantsKeyboardFocus(true);
             setMouseCursor(juce::MouseCursor::PointingHandCursor);
@@ -548,44 +717,68 @@ private:
             repaint();
         }
         void setSavedPosition(int slot) { savedPosition = juce::String(slot).paddedLeft('0', 2); }
+        void showChannel(juce::String caption, int pixels, bool muted, bool solo)
+        {
+            if (channel == caption && channelWidth == pixels && channelMuted == muted && channelSolo == solo) return;
+            channel = std::move(caption);
+            channelWidth = pixels;
+            channelMuted = muted;
+            channelSolo = solo;
+            repaint();
+        }
+        void showAdd(bool primary, int w)
+        {
+            const auto title = juce::String::fromUTF8(primary ? "添加效果" : "在输出端添加效果");
+            primaryAdd = primary;
+            showState(title, juce::String::fromUTF8(primary ? "+ 添加效果"
+                : w == 100 ? "+ 输出效果" : w == 66 ? "+ 效果" : "+"), false);
+            setButtonText(title);
+            setTooltip(juce::String::fromUTF8("在输出音量之前添加效果。标有「添加并试听」的效果点选后直接接入。"));
+        }
         bool isPrimaryAdd() const noexcept { return primaryAdd; }
         void paintButton(juce::Graphics& g, bool over, bool down) override
         {
-            if (primaryAdd) return drawKey(g, *this, getLocalBounds(), label, true, over, down);
+            if (primaryAdd) { drawKey(g, *this, getLocalBounds(), label, true, over, down); return; }
             if (savedPosition.isNotEmpty())
             {
-                drawKey(g, *this, getLocalBounds(), {}, false, over, down);
-                auto text = getLocalBounds().reduced(6, 4).translated(0, down ? 1 : 0);
-                const auto number = text.removeFromLeft(24);
+                const int drop = drawKey(g, *this, getLocalBounds(), {}, false, over, down);
+                auto captionArea = getLocalBounds().reduced(6, 4).translated(0, drop);
+                const auto number = captionArea.removeFromLeft(24);
                 const auto accent = isEnabled() && !bypassed ? hifi::copper : hifi::muted;
                 hifi::screenText(g, savedPosition, number, 13.f, accent, juce::Justification::centred);
                 g.setColour(accent.withAlpha(.38f));
-                g.fillRect(text.removeFromLeft(1).reduced(0, 4));
+                g.fillRect(captionArea.removeFromLeft(1).reduced(0, 4));
                 if (bypassed)
-                    hifi::screenText(g, juce::String::fromUTF8("关"), text.removeFromRight(18), 13.f,
+                    hifi::screenText(g, juce::String::fromUTF8("关"), captionArea.removeFromRight(18), 13.f,
                                      hifi::muted, juce::Justification::centred);
-                hifi::screenText(g, label, text.withTrimmedLeft(4), 13.f,
+                hifi::screenText(g, label, captionArea.withTrimmedLeft(4), 13.f,
                     isEnabled() && !bypassed ? hifi::ink : hifi::muted, juce::Justification::centred);
                 return;
             }
-            const bool focus = hasKeyboardFocus(false);
-            const auto edge = last || over || focus ? hifi::copper : hifi::muted;
-            const auto frame = getLocalBounds().toFloat().reduced(.75f);
-            g.setColour(edge.withAlpha(down ? .24f : over ? .15f : .06f));
-            g.fillRoundedRectangle(frame, 3.f);
-            g.setColour(edge.withAlpha(focus ? 1.f : last || over ? .72f : .38f));
-            g.drawRoundedRectangle(frame, 3.f, focus ? 1.5f : 1.f);
+            const int drop = drawKey(g, *this, getLocalBounds(), {}, last, over, down);
             if (last)
             {
                 g.setColour(hifi::copper);
-                g.fillRoundedRectangle(4.f, 6.f, 2.f, float(getHeight() - 12), 1.f);
+                g.fillRoundedRectangle(5.f, 6.f + float(drop), 2.f, float(getHeight() - 14), 1.f);
             }
-            hifi::screenText(g, label, getLocalBounds().withTrimmedLeft(last ? 7 : 4).withTrimmedRight(4)
-                                 .translated(0, down ? 1 : 0), 13.f,
+            auto words = getLocalBounds().withTrimmedLeft(last ? 8 : 4).withTrimmedRight(4).translated(0, drop);
+            if (channelWidth)
+            {
+                const auto group = words.removeFromLeft(channelWidth);
+                const auto colour = channelMuted ? juce::Colour(0xfff39d83)
+                    : channelSolo ? juce::Colour(0xff98e2b9) : hifi::copper;
+                hifi::screenText(g, channel, group.withTrimmedRight(6), 13.f, colour,
+                    juce::Justification::centred);
+                g.setColour(colour.withAlpha(.4f));
+                g.fillRect(group.getRight() - 3, 6, 1, getHeight() - 12);
+            }
+            hifi::screenText(g, label, words, 13.f,
                 !isEnabled() || bypassed ? hifi::muted : hifi::ink, juce::Justification::centred);
         }
     private:
-        juce::String label, savedPosition;
+        juce::String label, savedPosition, channel;
+        int channelWidth = 0;
+        bool channelMuted = false, channelSolo = false;
         bool bypassed, last, primaryAdd;
     };
     // Acknowledgements change the lamp and caption in place. Do not destroy
@@ -595,34 +788,59 @@ private:
         return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const Row& x, const Row& y)
         {
             return x.name == y.name && x.master == y.master && x.orderedOutput == y.orderedOutput
+                && x.channelNumber == y.channelNumber && x.routed == y.routed
                 && std::equal(x.machines.begin(), x.machines.end(), y.machines.begin(), y.machines.end(),
                     [](const Machine& l, const Machine& r) { return l.target == r.target && l.name == r.name; });
         });
     }
-    class PowerKey final : public ProgrammeButton
+    class PowerKey final : public ShelfButton
     {
     public:
         static constexpr int iconWidth = 28, shortWidth = 52, fullWidth = 100;
-        PowerKey(ProgrammeReadout& display, Target position, EffectKey& key, juce::String description, juce::String caption, bool showEdit)
-            : ProgrammeButton(description), target(position), readout(display), nameKey(key), detail(std::move(description)), label(std::move(caption)), editHint(showEdit)
+        PowerKey(ProgrammeReadout& display, Target position, EffectKey& key, juce::String description, juce::String caption,
+                 juce::String strip, juce::String shortStrip)
+            : ShelfButton(description), target(position), readout(display), nameKey(key), detail(std::move(description)),
+              label(std::move(caption)), channel(std::move(strip)), abbreviation(std::move(shortStrip))
         {
             setComponentID("programme-power-" + juce::String(target.lane) + "-" + juce::String(target.slot));
             setWantsKeyboardFocus(true);
             setMouseCursor(juce::MouseCursor::PointingHandCursor);
         }
-        void showState(bool bypass, bool comparing, bool matched)
+        void showState(bool bypass, bool comparing, bool matched, const Row& row)
         {
-            const auto suffix = bypass ? juce::String::fromUTF8(" 已关闭") : juce::String();
+            const bool muted = row.routed && row.channelNumber > 0 && row.muted;
+            const bool solo = row.routed && row.channelNumber > 0 && row.solo;
+            const auto state = juce::String::fromUTF8(muted ? "静音" : solo ? "独听" : "");
+            const auto context = state.isEmpty() ? juce::String() : juce::String::fromUTF8("  ·  通道") + state;
+            const auto off = bypass ? juce::String::fromUTF8(" 已关闭") : juce::String();
             const auto available = nameKey.getWidth() - 11;
+            // The illuminated switch always reflects the processor. Make
+            // room for the separate channel state before hiding its name.
+            const auto suffix = state.isNotEmpty() && available < 120 ? juce::String{} : off;
+            const bool editHint = readout.appendKey && readout.appendKey->isPrimaryAdd() && readout.observed.editSingleLiveEffect;
             const auto hint = editHint && available >= 140 ? juce::String::fromUTF8("    调节 ›") : juce::String();
-            const auto text = readout.fit(label, 13, available - int(width(suffix + hint, 13))) + suffix + hint;
-            nameKey.showState(juce::String::fromUTF8("调节 ") + detail + suffix, text, bypass);
+            int space = available - int(readout.width(suffix + hint, 13));
+            if (abbreviation.isNotEmpty())
+            {
+                // A channel name is useful only while there is still room
+                // to recognise the effect. Narrow keys use the rack number.
+                const auto note = state.isEmpty() ? juce::String{} : " " + state;
+                const auto budget = state.isEmpty() ? space * .46f : juce::jmin(space - 36.f, space * .63f);
+                auto badge = channel.isNotEmpty() && readout.width(channel + note, 13) + 10 <= budget
+                    ? channel + note : abbreviation + note;
+                if (!state.isEmpty() && readout.width(badge, 13) + 42 > space) badge = state;
+                const auto needed = int(std::ceil(readout.width(badge, 13))) + 10;
+                const auto reserved = needed + (state.isEmpty() ? 32 : 22) <= space ? needed : 0;
+                nameKey.showChannel(badge, reserved, muted, solo);
+                space -= reserved;
+            }
+            const auto caption = readout.fit(label, 13, space) + suffix + hint;
+            nameKey.showState(juce::String::fromUTF8("调节 ") + detail + off + context, caption, bypass);
             setEnabled(!comparing);
             setToggleState(!bypass, juce::dontSendNotification);
-            if (getWidth() != iconWidth)
-                setButtonText(juce::String::fromUTF8(getWidth() == fullWidth
-                    ? (bypass ? "开启此效果" : "关闭此效果") : (bypass ? "开启" : "关闭")));
-            const auto action = juce::String::fromUTF8(bypass ? "开启 " : "关闭 ") + detail;
+            setButtonText(getWidth() == iconWidth ? detail : juce::String::fromUTF8(getWidth() == fullWidth
+                ? (bypass ? "开启此效果" : "关闭此效果") : (bypass ? "开启" : "关闭")));
+            const auto action = juce::String::fromUTF8(bypass ? "开启 " : "关闭 ") + detail + context;
             setTitle(action);
             setTooltip(comparing ? juce::String::fromUTF8("切回处理声后可单独开关效果。")
                 : matched ? action + juce::String::fromUTF8("。切换会解除整链响度匹配。") : action);
@@ -639,7 +857,8 @@ private:
                 if (getWidth() == fullWidth)
                     hifi::screenText(g, juce::String::fromUTF8("此效果"), box.removeFromLeft(40), 12.f,
                         hifi::ink.withMultipliedAlpha(alpha), juce::Justification::centred);
-                hifi::effectSwitchFace(g, box, lit, false, alpha);
+                const auto contact = hifi::controlPose(*this, false, false, lit ? 1.f : 0.f);
+                hifi::effectSwitchFace(g, box, lit, false, alpha, contact.position);
                 if (hasKeyboardFocus(false) || (over && isEnabled()))
                 {
                     g.setColour(hifi::copper.withAlpha(hasKeyboardFocus(false) ? 1.f : .72f));
@@ -647,14 +866,17 @@ private:
                 }
                 return;
             }
-            const auto bounds = getLocalBounds().toFloat().reduced(1.f).translated(0.f, down ? 1.f : 0.f);
+            const auto contact = hifi::controlPose(*this, over, down, lit ? 1.f : 0.f);
+            const auto face = getLocalBounds().toFloat();
+            const auto bounds = face.reduced(2.f).withTrimmedBottom(2.f).translated(0.f, 1.5f * contact.press);
             const auto centre = bounds.getCentre();
             const auto ink = (lit ? juce::Colour(0xff93dfb2) : hifi::muted).withMultipliedAlpha(isEnabled() ? 1.f : .53f);
             const bool focus = hasKeyboardFocus(false);
-            g.setColour(ink.withMultipliedAlpha(isEnabled() && (over || down) ? .22f : .07f));
-            g.fillRoundedRectangle(bounds, 4.f);
-            g.setColour(focus ? hifi::copper : ink.withMultipliedAlpha(isEnabled() && over ? .84f : .40f));
-            g.drawRoundedRectangle(bounds, 4.f, focus ? 1.5f : 1.f);
+            hifi::lacquerGlass(g, face, 4.f);
+            g.setColour(ink.withMultipliedAlpha(.055f + .04f * contact.position + .09f * contact.light + .08f * contact.press));
+            g.fillRoundedRectangle(bounds, 3.f);
+            g.setColour(focus ? hifi::copper : ink.withMultipliedAlpha(.40f + .42f * contact.light));
+            g.drawRoundedRectangle(bounds, 3.f, focus ? 1.5f : 1.f);
             juce::Path icon;
             icon.addCentredArc(centre.x, centre.y + 1.f, 6.f, 6.f, 0.f, .66f,
                 juce::MathConstants<float>::twoPi - .66f, true);
@@ -668,21 +890,29 @@ private:
             g.setColour(ink);
             g.strokePath(icon, juce::PathStrokeType(1.7f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         }
-        juce::Rectangle<int> nameBounds() const { return nameKey.getBounds(); }
         const Target target;
     private:
         ProgrammeReadout& readout;
         EffectKey& nameKey;
-        const juce::String detail, label;
-        const bool editHint;
+        const juce::String detail, label, channel, abbreviation;
+    };
+    // A switch refers to its neighbouring name. Keep the two controls together
+    // when a recent effect moves between the first row and the overflow.
+    struct LivePair
+    {
+        std::unique_ptr<EffectKey> name;
+        std::unique_ptr<PowerKey> power;
     };
     void refreshPowerKeys()
     {
-        for (auto& power : powerKeys)
+        for (auto& pair : liveKeys)
+        {
+            if (!pair.power) break;
             for (const auto& row : observed.rows)
                 for (const auto& machine : row.machines)
-                    if (machine.target == power->target)
-                        power->showState(machine.bypassed, comparison || observed.reference, levelMatched);
+                    if (machine.target == pair.power->target)
+                        pair.power->showState(machine.bypassed, comparison || observed.reference, levelMatched, row);
+        }
     }
     template <class Keys>
     void trimSavedKeys(Keys& keys, int shown)
@@ -694,20 +924,64 @@ private:
             keys.pop_back();
         }
     }
+    void rememberShelf()
+    {
+        if (!savedShelf || !observed.savedChain()) return;
+        const auto& chain = observed.rows.front().machines;
+        if (chain.size() != effectKeys.size()) return;
+        const auto start = size_t(savedShelf->firstSlot());
+        if (start < chain.size()) savedAnchor = chain[start].savedInstance;
+        for (size_t i = 0; i < chain.size(); ++i)
+            if (chain[i].savedInstance == savedSelection && savedShelf->includes(*effectKeys[i])) return;
+        savedSelection.clear();
+    }
     void layoutSavedChain(juce::Rectangle<int> room)
     {
-        // Show each reachable insert once, in cable order. Reserve the finder
-        // first so even a narrow window has access to the entire chain.
+        // A direct edit for every visible effect is enough on the listening
+        // face. Keep the finder for hidden slots and individual voicing faders.
         const auto& machines = observed.rows.front().machines;
-        const int findWidth = room.getWidth() >= 326 ? 110 : 36;
-        searchKey->setBounds(room.removeFromRight(findWidth));
-        room.removeFromRight(8);
         const int count = int(machines.size());
-        const int shown = onSavedEffect ? juce::jmin(count, 4, (room.getWidth() + 8) / 114) : 0;
-        searchKey->showSavedCount(count, shown);
+        const bool direct = simpleStart && appendKey && onSavedEffect
+            && std::all_of(machines.begin(), machines.end(), [](const auto& m) { return m.savedInstance.isNotEmpty(); });
+        const bool allExposed = direct && room.getWidth() + 8 >= 114 * count
+            && std::none_of(machines.begin(), machines.end(), [](const auto& m) {
+                return m.savedBuiltin == "intuitive-voicing";
+            });
+        if (allExposed && searchKey->hasKeyboardFocus(false) && isShowing() && isEnabled())
+            grabKeyboardFocus();
+        searchKey->setVisible(!allExposed);
+        if (allExposed) searchKey->setBounds({});
+        else
+        {
+            // The full legend must still leave two key widths and both
+            // arrows. Growing the window must never cost a visible slot.
+            const int findWidth = direct ? EffectShelf::lookupWidth(room.getWidth()) : (room.getWidth() >= 326 ? 110 : 36);
+            searchKey->setBounds(room.removeFromRight(findWidth));
+            room.removeFromRight(8);
+        }
+        const int slots = (room.getWidth() + 8) / 114;
+        const bool slide = direct && slots < count;
+        const int shown = !onSavedEffect ? 0 : direct ? count : juce::jmin(count, 4, slots);
+        // Keep a magnifier, not a misleading "+N" counter, when the
+        // user can already move to either end without opening the list.
+        searchKey->showCount(count, slide && searchKey->getWidth() >= 94 ? slots : shown);
+        const bool returning = slide && !savedShelf;
+        if (!slide) rememberShelf();
         trimSavedKeys(effectKeys, shown);
-        if (shown <= 0) return;
-        const int pitch = (room.getWidth() + 8) / shown;
+        if (shown <= 0) { savedShelf.reset(); return; }
+        if (slide)
+        {
+            if (!savedShelf)
+            {
+                savedShelf = std::make_unique<EffectShelf>();
+                addAndMakeVisible(*savedShelf);
+            }
+            savedShelf->arrange(room, count);
+        }
+        const int pitch = slide ? savedShelf->keyWidth() + 8 : (room.getWidth() + 8) / shown;
+        juce::Component::SafePointer<juce::Component> focused;
+        for (auto& key : effectKeys)
+            if (key->hasKeyboardFocus(false)) focused = key.get();
         for (int i = 0; i < shown; ++i)
         {
             const auto& m = machines[size_t(i)];
@@ -723,14 +997,31 @@ private:
                 key.onClick = [this, id = m.savedInstance]
                 {
                     if (isShowing() && isEnabled() && observed.savedChain() && observed.draftSearch && onSavedEffect)
+                    {
+                        savedSelection = id;
                         onSavedEffect(id);
+                    }
                 };
-                addAndMakeVisible(key);
             }
-            else effectKeys[size_t(i)]->showState(title, caption, m.bypassed);
-            effectKeys[size_t(i)]->setBounds(room.removeFromLeft(pitch - 8));
-            room.removeFromLeft(8);
+            auto& key = *effectKeys[size_t(i)];
+            key.showState(title, caption, m.bypassed);
+            if (slide) savedShelf->place(key, i);
+            else
+            {
+                if (key.getParentComponent() != this) addAndMakeVisible(key);
+                key.setBounds(room.removeFromLeft(pitch - 8));
+                room.removeFromLeft(8);
+            }
         }
+        if (!slide) savedShelf.reset();
+        else if (returning && !focused)
+        {
+            for (size_t i = 0; i < machines.size(); ++i)
+                if (machines[i].savedInstance == savedAnchor) savedShelf->startAt(*effectKeys[i]);
+            for (size_t i = 0; i < machines.size(); ++i)
+                if (machines[i].savedInstance == savedSelection) savedShelf->reveal(*effectKeys[i]);
+        }
+        if (focused && focused->isShowing() && !focused->hasKeyboardFocus(false)) focused->grabKeyboardFocus();
     }
     class SavedStripKey final : public ProgrammeButton
     {
@@ -792,7 +1083,7 @@ private:
                 count += int(observed.rows[i].machines.size());
                 if (i < size_t(shown)) visible = count;
             }
-            searchKey->showSavedCount(count, visible);
+            searchKey->showCount(count, visible);
         }
         else searchKey->showSavedGroups();
         if (shown <= 0) return;
@@ -817,40 +1108,76 @@ private:
             room.removeFromLeft(8);
         }
     }
+    void layoutSavedAppend()
+    {
+        if (!observed.savedSeries() || !observed.appendAtOutput || !onSavedAppend
+            || getWidth() < 330 || getHeight() < 80) return;
+        if (!appendKey)
+        {
+            appendKey = std::make_unique<EffectKey>(juce::String::fromUTF8("添加效果"), juce::String{}, false, false);
+            appendKey->setComponentID("programme-append-saved");
+            appendKey->setEnabled(appendEnabled);
+            appendKey->onClick = [this]
+            {
+                if (appendKey && appendKey->isShowing() && appendKey->isEnabled()
+                    && observed.savedSeries() && observed.appendAtOutput && onSavedAppend)
+                {
+                    beforeAppend.clear();
+                    for (const auto& m : observed.rows.front().machines) beforeAppend.push_back(m.savedInstance);
+                    onSavedAppend();
+                }
+            };
+            appendKey->showAdd(true, 130);
+            appendKey->setTooltip(juce::String::fromUTF8("在最后一台效果之后添加。保存前保留原机架。"));
+            addAndMakeVisible(*appendKey);
+        }
+        appendKey->setBounds(actionBounds());
+    }
     void layoutEffects(bool resizing = false)
     {
         // Keep focus and a pending press on the same saved machine while
         // resizing. Inventory changes still take the full rebuild below.
-        if (resizing && observed.draftSearch && observed.hasSavedFinder() && onDraftSearch && searchKey
-            && getWidth() >= 330 && getHeight() >= 80)
+        if (resizing && getWidth() >= 330 && getHeight() >= 80
+            && (observed.savedSeries() || observed.hasSavedFinder())
+            && (!observed.draftSearch || (onDraftSearch && searchKey)))
         {
+            layoutSavedAppend();
+            if (!searchKey) return;
             const auto add = actionBounds();
             const auto room = add.withLeft(0).withRight(add.getX() - 12);
             if (observed.savedChain()) layoutSavedChain(room);
-            else layoutSavedStrips(room);
+            else if (observed.savedGroups) layoutSavedStrips(room);
+            else layoutSavedVoicingSearch(room);
             return;
         }
-        powerKeys.clear();
+        if (resizing && observed.source == Source::live && getWidth() >= 220 && getHeight() >= 80)
+        {
+            layoutLiveEffects();
+            return;
+        }
+        if (resizing) rememberShelf();
+        liveKeys.clear();
+        liveShelf.reset();
+        moreKey.reset();
         effectKeys.clear();
+        savedShelf.reset();
         stripKeys.clear();
         appendKey.reset();
         searchKey.reset();
+        if (simpleStart && observed.source == Source::none) return;
+        layoutSavedAppend();
         if (observed.draftSearch && onDraftSearch && getWidth() >= 330 && getHeight() >= 80)
         {
             searchKey = std::make_unique<SearchKey>(!observed.hasSavedFinder());
+            addAndMakeVisible(*searchKey);
             const auto add = actionBounds();
             auto room = add.withLeft(0).withRight(add.getX() - 12);
             if (observed.savedChain()) layoutSavedChain(room);
             else if (observed.savedGroups) layoutSavedStrips(room);
             else
             {
-                if (observed.savedVoicing())
-                {
-                    // Keep the machine name and any bypass indicator in view.
-                    const int spare = room.getWidth() - 148;
-                    room.setLeft(room.getRight() - (spare >= 94 ? juce::jmin(128, spare) : 36));
-                }
                 searchKey->setBounds(room);
+                if (observed.savedVoicing()) layoutSavedVoicingSearch(room);
                 searchKey->setTitle(juce::String::fromUTF8(observed.savedVoicing()
                     ? "在直觉调音中查找推子" : "查找听感并添加到草稿"));
                 searchKey->setTooltip(juce::String::fromUTF8("按听感找推子，不启动播放或切换设备。  Ctrl+F"));
@@ -860,18 +1187,32 @@ private:
                 if (searchKey && searchKey->isShowing() && searchKey->isEnabled() && observed.draftSearch && onDraftSearch)
                     onDraftSearch();
             };
-            addAndMakeVisible(*searchKey);
             return;
         }
         if (observed.source != Source::live || getWidth() < 220 || getHeight() < 80) return;
+        layoutLiveEffects();
+    }
+    void layoutSavedVoicingSearch(juce::Rectangle<int> room)
+    {
+        const int spare = room.getWidth() - 148;
+        room.setLeft(room.getRight() - (spare >= 94 ? juce::jmin(128, spare) : 36));
+        searchKey->setBounds(room);
+    }
+    void removeSearchKey()
+    {
+        if (searchKey && searchKey->hasKeyboardFocus(false) && isShowing() && isEnabled()) grabKeyboardFocus();
+        searchKey.reset();
+    }
+    void layoutLiveEffects()
+    {
         if (observed.starterEpoch)
         {
             // Keep the search contact in the same place as on a populated
             // rack. The main Add key still opens every starter and the library.
-            if (onSearch && getWidth() >= 410)
+            if (simpleDirect() || !onSearch || getWidth() < 410) { removeSearchKey(); return; }
+            if (!searchKey)
             {
                 searchKey = std::make_unique<SearchKey>();
-                searchKey->setBounds(actionBounds().getX() - 118, 35, 110, 26);
                 searchKey->setTitle(juce::String::fromUTF8("按听感找推子"));
                 searchKey->setTooltip(juce::String::fromUTF8("从人声、低音或声场开始。确认添加前保持直通。  Ctrl+F"));
                 searchKey->onClick = [this, epoch = observed.starterEpoch]
@@ -881,6 +1222,7 @@ private:
                 };
                 addAndMakeVisible(*searchKey);
             }
+            searchKey->setBounds(actionBounds().getX() - 118, 35, 110, 26);
             return;
         }
         if (!observed.effectEpoch) return;
@@ -900,41 +1242,52 @@ private:
             const int spare = space - count * (keyWidth + gap);
             const int w = count >= 2 && count <= 4 && spare >= 36 && spare < 100
                 ? (spare >= 66 ? 66 : 36) : space >= 300 ? 100 : space >= 240 ? 66 : 36;
-            appendKey = std::make_unique<EffectKey>(juce::String::fromUTF8(primaryAdd ? "添加效果" : "在输出端添加效果"),
-                juce::String::fromUTF8(primaryAdd ? "+ 添加效果" : w == 100 ? "+ 输出效果" : w == 66 ? "+ 效果" : "+"),
-                false, false, primaryAdd);
-            appendKey->setComponentID("programme-append-output");
-            appendKey->setTooltip(juce::String::fromUTF8("在输出音量之前添加效果。标有「添加并试听」的效果点选后直接接入。"));
-            appendKey->setBounds(primaryAdd ? actionBounds() : juce::Rectangle<int>{space - w, 35, w, 26});
-            appendKey->setEnabled(appendEnabled);
-            appendKey->onClick = [this, epoch = observed.effectEpoch]
+            if (!appendKey)
             {
-                if (isShowing() && appendKey && appendKey->isEnabled() && epoch == observed.effectEpoch && onAppend)
-                    onAppend(epoch);
-            };
-            addAndMakeVisible(*appendKey);
+                appendKey = std::make_unique<EffectKey>(juce::String::fromUTF8("添加效果"), juce::String{}, false, false);
+                appendKey->setComponentID("programme-append-output");
+                appendKey->setEnabled(appendEnabled);
+                appendKey->onClick = [this, epoch = observed.effectEpoch]
+                {
+                    if (isShowing() && appendKey && appendKey->isEnabled() && epoch == observed.effectEpoch && onAppend)
+                        onAppend(epoch);
+                };
+                addAndMakeVisible(*appendKey);
+            }
+            appendKey->showAdd(primaryAdd, w);
+            appendKey->setBounds(primaryAdd ? actionBounds() : juce::Rectangle<int>{space - w, 35, w, 26});
             if (!primaryAdd) space -= w + gap;
         }
         if (!observed.chooseLiveEffect && !observed.editSingleLiveEffect) return;
         if (!count) return;
-        const auto addFindKey = [&](juce::Rectangle<int> bounds)
-        {
-            searchKey = std::make_unique<SearchKey>();
-            searchKey->setBounds(bounds);
-            searchKey->onClick = [this, epoch = observed.effectEpoch]
-            {
-                if (searchKey && searchKey->isShowing() && searchKey->isEnabled() && epoch == observed.effectEpoch && onSearch)
-                    onSearch(epoch);
-            };
-            addAndMakeVisible(*searchKey);
-        };
+        const bool singleRow = primaryAdd && timingByTitle();
+        const int keyY = singleRow ? actionBounds().getY() : 35;
+        const int keyHeight = singleRow ? actionBounds().getHeight() : 26;
+        juce::Rectangle<int> findBounds;
         if (onSearch && !primaryAdd && actionBounds().getHeight() >= 24)
-            addFindKey(actionBounds().removeFromRight(getWidth() < 330 ? 28 : 36));
+            findBounds = actionBounds().removeFromRight(getWidth() < 330 ? 28 : 36);
         const int moreWidth = space < 190 ? 44 : 60;
-        const bool overflow = count > 4 || space + gap < count * (keyWidth + gap);
+        const bool complete = simpleStart && primaryAdd && serial && onSearch
+            && size_t(count) == observed.rows.front().machines.size();
+        const bool crowded = space + gap < count * (keyWidth + gap);
+        const bool slide = complete && crowded;
+        const bool overflow = !complete && (count > 4 || crowded);
+        const bool arriving = slide && !liveShelf;
+        if (slide)
+        {
+            const int findWidth = EffectShelf::lookupWidth(space);
+            findBounds = {space - findWidth, keyY, findWidth, keyHeight};
+            if (!liveShelf)
+            {
+                liveShelf = std::make_unique<EffectShelf>();
+                addAndMakeVisible(*liveShelf);
+            }
+            liveShelf->arrange({0, keyY, findBounds.getX() - 8, keyHeight}, count);
+        }
         const int available = space - (overflow ? moreWidth + gap : 0);
         const int shown = overflow ? juce::jlimit(1, 3, (available + gap) / (keyWidth + gap)) : count;
-        const int widthPerKey = juce::jmin(maxKeyWidth, (available + gap) / shown - gap);
+        const int widthPerKey = slide ? liveShelf->keyWidth()
+                                     : juce::jmin(maxKeyWidth, (available + gap) / shown - gap);
         // Only spend space beyond the original full-size name keys. The pair
         // shares one caption size and a wider gap, independent of lamp state.
         constexpr int pairGap = 10;
@@ -943,37 +1296,41 @@ private:
         const int powerWidth = room >= PowerKey::fullWidth ? PowerKey::fullWidth
             : room >= PowerKey::shortWidth ? PowerKey::shortWidth : PowerKey::iconWidth;
         int x = 0;
-        auto append = [&](Target position, const juce::String& title, const juce::String& caption, int w, bool bypass = false)
+        const auto makeName = [&](Target position, const juce::String& title)
         {
-            auto& key = *effectKeys.emplace_back(std::make_unique<EffectKey>(title, caption, bypass,
-                position.lane >= 0 && position == observed.lastEffect));
-            key.setComponentID(position.lane < 0 ? "programme-effects-more"
+            auto key = std::make_unique<EffectKey>(title, juce::String{}, false,
+                position.lane >= 0 && position == observed.lastEffect);
+            key->setComponentID(position.lane < 0 ? "programme-effects-more"
                 : "programme-effect-" + juce::String(position.lane) + "-" + juce::String(position.slot));
-            key.setBounds(x, 35, w, 26);
-            key.onClick = [this, position, epoch = observed.effectEpoch]
+            key->onClick = [this, position, epoch = observed.effectEpoch]
             {
                 if (isEnabled() && isShowing() && onEffect && epoch == observed.effectEpoch)
                     onEffect(epoch, position);
             };
-            addAndMakeVisible(key);
-            x += w + (powerWidth > PowerKey::iconWidth ? pairGap : gap);
+            if (!slide) addAndMakeVisible(*key);
+            return key;
         };
         struct Entry { const Row* row; const Machine* machine; int number; };
         std::vector<Entry> choices;
         choices.reserve(size_t(count));
         for (const auto& row : observed.rows)
+        {
+            int position = 0;
             for (const auto& machine : row.machines)
+            {
+                ++position;
                 if (machine.target.lane >= 0)
-                    choices.push_back({&row, &machine, row.orderedOutput ? int(choices.size()) + 1 : machine.target.slot + 1});
+                    choices.push_back({&row, &machine, row.routed || row.orderedOutput ? position : machine.target.slot + 1});
+            }
+        }
         const auto recent = std::find_if(choices.begin(), choices.end(), [&](const auto& e)
             { return e.machine->target == observed.lastEffect; });
         // Use leftover pixels for longer names first. Keep the slot geometry
         // independent of bypass, meters and keyboard focus.
-        std::array<int, 4> widths{};
-        widths.fill(widthPerKey);
-        if (!overflow && shown > 1 && widthPerKey < maxKeyWidth)
+        std::vector<int> widths(size_t(shown), widthPerKey);
+        if (!slide && !overflow && shown > 1 && widthPerKey < maxKeyWidth)
         {
-            std::array<int, 4> preferred{};
+            std::vector<int> preferred(size_t(shown), 0);
             int spare = available + gap;
             for (int i = 0; i < shown; ++i)
             {
@@ -986,49 +1343,122 @@ private:
                 for (int i = 0; i < shown; ++i)
                     widths[size_t(i)] = juce::jmin(maxKeyWidth, preferred[size_t(i)] + spare / shown);
         }
+        juce::Component::SafePointer<juce::Component> focused;
+        for (auto& pair : liveKeys)
+        {
+            if (pair.name->hasKeyboardFocus(false)) focused = pair.name.get();
+            if (pair.power->hasKeyboardFocus(false)) focused = pair.power.get();
+        }
+        auto previous = std::move(liveKeys);
+        liveKeys.resize(size_t(shown));
         for (int i = 0; i < shown; ++i)
         {
             // Keep the resumed plugin visible when it would fall behind More.
             const auto& entry = i + 1 == shown && recent != choices.end() && recent >= choices.begin() + shown
                 ? *recent : choices[size_t(i)];
             const auto& m = *entry.machine;
-            const auto clean = m.name.replaceCharacters("\r\n\t", "   ").trim();
-            const auto name = clean.isEmpty() ? juce::String::fromUTF8("效果") : clean;
-            const auto channel = entry.row->master ? juce::String::fromUTF8("主输出") : entry.row->name;
-            const auto number = juce::String(entry.number).paddedLeft('0', 2);
-            const bool repeated = std::any_of(choices.begin(), choices.end(), [&](const auto& other)
-                { return other.machine != &m && other.machine->name == m.name; });
-            const auto prefix = entry.row->orderedOutput ? number + " "
-                : repeated ? (entry.row->master ? juce::String("M") : juce::String(m.target.lane + 1))
-                + "." + number + " " : juce::String();
-            const auto detail = name + "  ·  " + channel + " / " + number;
-            append(m.target, detail, {}, widths[size_t(i)] - PowerKey::iconWidth, m.bypassed);
-            auto& power = *powerKeys.emplace_back(std::make_unique<PowerKey>(*this, m.target, *effectKeys.back(), detail, prefix + name, primaryAdd && count == 1));
-            power.setBounds(effectKeys.back()->getRight(), 35, powerWidth, 26);
-            x += powerWidth;
-            power.showState(m.bypassed, comparison || observed.reference, levelMatched);
-            power.onClick = [this, &power, epoch = observed.effectEpoch]
+            auto& pair = liveKeys[size_t(i)];
+            // Match the processor, never its current position on screen. A
+            // queued click must not be redirected when the last key moves.
+            const auto found = std::find_if(previous.begin(), previous.end(), [&](const auto& item)
+                { return item.power && item.power->target == m.target; });
+            if (found != previous.end()) pair = std::move(*found);
+            else
             {
-                if (isShowing() && power.isEnabled() && epoch == observed.effectEpoch && onBypass)
-                    onBypass(epoch, power.target, power.getToggleState());
-            };
-            addAndMakeVisible(power);
+                const auto clean = m.name.replaceCharacters("\r\n\t", "   ").trim();
+                const auto name = clean.isEmpty() ? juce::String::fromUTF8("效果") : clean;
+                const auto& row = *entry.row;
+                const auto channel = row.stripLabel();
+                const auto number = juce::String(entry.number).paddedLeft('0', 2);
+                const bool repeated = std::any_of(choices.begin(), choices.end(), [&](const auto& other)
+                    { return other.machine != &m && other.machine->name == m.name && (!row.routed || other.row == &row); });
+                const auto prefix = row.orderedOutput || (row.routed && repeated) ? number + " "
+                    : repeated ? (row.master ? juce::String("M") : juce::String(m.target.lane + 1)) + "." + number + " " : juce::String();
+                juce::String badge, compact;
+                if (row.routed && !row.orderedOutput && (observed.rows.size() > 1 || !row.master))
+                {
+                    compact = row.master ? juce::String::fromUTF8("主") : row.channelNumber > 0
+                        ? juce::String(row.channelNumber).paddedLeft('0', 2) : channel;
+                    const bool duplicate = std::any_of(observed.rows.begin(), observed.rows.end(), [&](const auto& other)
+                        { return &other != &row && other.name.equalsIgnoreCase(row.name); });
+                    if (row.master) badge = channel;
+                    else if (!duplicate && row.channelNumber > 0 && channel.endsWith("  " + row.name)) badge = row.name;
+                }
+                const auto detail = name + "  ·  " + channel + " / " + number;
+                pair.name = makeName(m.target, detail);
+                pair.power = std::make_unique<PowerKey>(*this, m.target, *pair.name, detail, prefix + name, badge, compact);
+                auto& power = *pair.power;
+                power.onClick = [this, &power, epoch = observed.effectEpoch]
+                {
+                    if (isShowing() && power.isEnabled() && epoch == observed.effectEpoch && onBypass)
+                        onBypass(epoch, power.target, power.getToggleState());
+                };
+            }
+            if (slide)
+                liveShelf->place(*pair.name, i, pair.power.get(), PowerKey::iconWidth);
+            else
+            {
+                if (pair.name->getParentComponent() != this) addAndMakeVisible(*pair.name);
+                if (pair.power->getParentComponent() != this) addAndMakeVisible(*pair.power);
+                pair.name->setBounds(x, keyY, widths[size_t(i)] - PowerKey::iconWidth, keyHeight);
+                pair.power->setBounds(pair.name->getRight(), keyY, powerWidth, keyHeight);
+                x = pair.power->getRight() + (powerWidth > PowerKey::iconWidth ? pairGap : gap);
+            }
+            pair.power->showState(m.bypassed, comparison || observed.reference, levelMatched, *entry.row);
         }
+        if (!slide) liveShelf.reset();
+        else if (arriving && !focused && recent != choices.end())
+            liveShelf->reveal(*liveKeys[size_t(recent - choices.begin())].name);
+        if (focused && focused->isShowing() && focused->isEnabled() && !focused->hasKeyboardFocus(false))
+            focused->grabKeyboardFocus();
         if (overflow)
-            append({}, juce::String::fromUTF8("全部效果"),
-                "+" + juce::String(count - shown) + juce::String::fromUTF8(" ▾"), moreWidth);
+        {
+            const auto title = juce::String::fromUTF8("全部效果");
+            if (!moreKey) moreKey = makeName({}, title);
+            moreKey->showState(title, "+" + juce::String(count - shown) + juce::String::fromUTF8(" ▾"), false);
+            moreKey->setBounds(x, keyY, moreWidth, keyHeight);
+            x += moreWidth + gap;
+        }
+        else if (moreKey)
+        {
+            if (moreKey->hasKeyboardFocus(false) && isShowing() && isEnabled())
+                liveKeys[size_t(shown - 1)].name->grabKeyboardFocus();
+            moreKey.reset();
+        }
+        if (moreKey && isShowing() && isEnabled())
+            for (const auto& old : previous)
+                if (old.name && (old.name->hasKeyboardFocus(false) || old.power->hasKeyboardFocus(false)))
+                    moreKey->grabKeyboardFocus();
         // A direct Add key occupies the usual search position. Use only
         // genuinely spare width after laying out the effects and power keys.
         // Ctrl+F remains available when the display has no room for a label.
-        if (primaryAdd && onSearch && observed.hasListeningControls && space - x >= 94)
+        if (!slide && primaryAdd && onSearch && observed.hasListeningControls && space - x >= 94)
         {
             const int w = juce::jmin(112, space - x);
-            addFindKey({space - w, 35, w, 26});
+            findBounds = {space - w, keyY, w, keyHeight};
         }
+        if (findBounds.isEmpty()) { removeSearchKey(); return; }
+        if (!searchKey)
+        {
+            searchKey = std::make_unique<SearchKey>();
+            searchKey->onClick = [this, epoch = observed.effectEpoch]
+            {
+                if (searchKey && searchKey->isShowing() && searchKey->isEnabled() && epoch == observed.effectEpoch && onSearch)
+                    onSearch(epoch);
+            };
+            addAndMakeVisible(*searchKey);
+        }
+        if (complete) searchKey->showCount(count, slide ? 0 : count, true);
+        searchKey->setBounds(findBounds);
     }
+    juce::String savedAnchor, savedSelection;
+    std::vector<juce::String> beforeAppend;
+    std::unique_ptr<EffectShelf> savedShelf;
     std::vector<std::unique_ptr<EffectKey>> effectKeys;
     std::vector<std::unique_ptr<SavedStripKey>> stripKeys;
-    std::vector<std::unique_ptr<PowerKey>> powerKeys;
+    std::unique_ptr<EffectShelf> liveShelf;
+    std::vector<LivePair> liveKeys;
+    std::unique_ptr<EffectKey> moreKey;
     bool comparison = false, levelMatched = false;
     std::unique_ptr<EffectKey> appendKey;
     bool appendEnabled = false;
@@ -1071,25 +1501,42 @@ private:
         const bool secondary = observed.source == Source::none && observed.status.isNotEmpty();
         drawKey(g, *this, area, label, first && !secondary, highlight, down);
     }
-    static void drawKey(juce::Graphics& g, const juce::Button& button, juce::Rectangle<int> area,
+    static int drawKey(juce::Graphics& g, juce::Button& button, juce::Rectangle<int> area,
                         const juce::String& label, bool first, bool highlight, bool down)
     {
         const bool active = button.isEnabled();
         const bool focus = active && button.hasKeyboardFocus(false);
-        const bool pressed = active && down;
-        const bool lit = active && highlight;
+        const auto touch = hifi::controlPose(button, highlight, down, -1.f, area);
         const auto surround = area.toFloat();
-        const auto cap = surround.reduced(2.f).withTrimmedBottom(2.f).translated(0, pressed ? 1.5f : 0.f);
-        const auto rim = active && (first || lit || focus) ? hifi::copper : hifi::muted;
+        const auto cap = surround.reduced(2.f).withTrimmedBottom(2.f).translated(0, 1.5f * touch.press);
+        const auto rim = hifi::muted.interpolatedWith(hifi::copper, active && (first || focus) ? 1.f : touch.light);
         hifi::lacquerGlass(g, surround, 4.f);
-        g.setColour(rim.withAlpha(active ? (pressed ? .24f : lit ? .20f : first ? .14f : .09f) : .03f));
+        const float glow = (first ? .14f : .09f) + .10f * touch.light + .065f * touch.press;
+        g.setColour(rim.withAlpha(active ? glow : .03f));
         g.fillRoundedRectangle(cap, 3.f);
-        g.setColour(rim.withAlpha(focus ? 1.f : lit ? .85f : active ? .50f : .28f));
+        g.setColour(rim.withAlpha(focus ? 1.f : active ? .50f + .35f * touch.light : .28f));
         g.drawRoundedRectangle(cap, 3.f, focus ? 1.5f : 1.f);
-        hifi::screenText(g, label, area.reduced(area.getWidth() < 100 ? 4 : 8, 2).translated(0, pressed ? 1 : 0),
-            area.getHeight() >= 46 ? 18.f : 14.f, active ? hifi::ink : hifi::muted, juce::Justification::centred);
+        const int drop = juce::roundToInt(touch.press);
+        if (label.isNotEmpty())
+            hifi::screenText(g, label, area.reduced(area.getWidth() < 100 ? 4 : 8, 2).translated(0, drop),
+                area.getHeight() >= 46 ? 18.f : 14.f, active ? hifi::ink : hifi::muted, juce::Justification::centred);
+        return drop;
     }
-    static float width(const juce::String& text, float size)
+    // Raw widths used by the lamp, timing and column layout repeat on
+    // every resize. Keep them separate from the changing ellipsis cuts.
+    struct Measurement { juce::String text; float size = 0, pixels = 0; };
+    std::array<Measurement, 16> measurements{};
+    size_t nextMeasurement = 0;
+    float width(const juce::String& line, float size)
+    {
+        if (line.isEmpty()) return 0;
+        for (const auto& entry : measurements)
+            if (entry.size == size && entry.text == line) return entry.pixels;
+        auto& slot = measurements[nextMeasurement++ % measurements.size()];
+        slot = {line, size, measure(line, size)};
+        return slot.pixels;
+    }
+    static float measure(const juce::String& text, float size)
     {
         const bool cjk = std::any_of(text.begin(), text.end(), [](juce::juce_wchar c) { return c >= 0x2e80; });
         const auto font = juce::Font(juce::FontOptions(cjk ? juce::Font::getDefaultSansSerifFontName()
@@ -1114,6 +1561,7 @@ private:
     {
         ProgrammeButton::lookAndFeelChanged();
         for (auto& caption : captions) caption = {};
+        for (auto& entry : measurements) entry = {};
     }
 
     juce::String fit(const juce::String& sourceText, float size, int available)
@@ -1127,7 +1575,7 @@ private:
             caption.source = sourceText;
             caption.full = sourceText.replaceCharacters("\r\n\t", "   ").trim().substring(0, 256);
             caption.size = size;
-            caption.fullWidth = width(caption.full, size);
+            caption.fullWidth = measure(caption.full, size);
             caption.lastWidth = 0;
             caption.cuts.clear();
         }
@@ -1141,7 +1589,7 @@ private:
         {
             const int mid = lo + (hi - lo) / 2;
             auto& measured = caption.cuts[size_t(mid)];
-            if (measured < 0) measured = width(caption.full.substring(0, mid) + dots, size);
+            if (measured < 0) measured = measure(caption.full.substring(0, mid) + dots, size);
             if (measured <= available) lo = mid + 1;
             else hi = mid;
         }

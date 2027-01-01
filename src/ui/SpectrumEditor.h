@@ -1,6 +1,6 @@
 #pragma once
 #include "audio/SpectrumProcessor.h"
-#include "HifiLookAndFeel.h"
+#include "EditorFaceCache.h"
 #include <juce_dsp/juce_dsp.h>
 #include <array>
 #include <optional>
@@ -73,7 +73,13 @@ private:
     double rate = 0, updatedAt = 0;
     float probePosition = -1;
     std::uint64_t generation = 0, measurementRevision = 0;
-    juce::Image fascia;
+    struct PanelKey {
+        double rate;
+        float floor;
+        std::uint64_t revision;
+        bool operator==(const PanelKey&) const = default;
+    };
+    EditorFaceCache<PanelKey> panel;
     DisplayStatus lastDisplayStatus = DisplayStatus::stopped;
     double lastDisplayRate = -1;
     std::uint64_t lastDisplayReference = 0, plottedReference = 0;
@@ -83,7 +89,7 @@ private:
     int plotColumnCount = 0;
     std::array<int, SpectrumAnalysis::bins> binColumns{};
     std::array<juce::Path, 2> currentTraces, currentStems, referenceTraces;
-    juce::Image plotUnderlay;
+    std::array<int, SpectrumAnalysis::bins> columnX{};
     bool traceDirty = true;
 };
 }

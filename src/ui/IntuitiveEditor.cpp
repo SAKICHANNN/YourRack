@@ -132,12 +132,13 @@ void drawScrew(juce::Graphics &g, juce::Point<float> c, float angle)
 void drawPlate(juce::Graphics &g, juce::Rectangle<int> r, int strips)
 {
     const auto f = r.toFloat();
-    g.setGradientFill(juce::ColourGradient(juce::Colour(0xffe6d8b4), f.getX(), f.getY(),
-                                           juce::Colour(0xffc9b68a), f.getX(), f.getBottom(), false));
+    const auto top = hifi::modern() ? juce::Colour(0xffe0e5e8) : juce::Colour(0xffe6dac0);
+    const auto lower = hifi::modern() ? juce::Colour(0xffaab5be) : juce::Colour(0xffb9a887);
+    g.setGradientFill(juce::ColourGradient(top, f.getX(), f.getY(), lower, f.getX(), f.getBottom(), false));
     g.fillRoundedRectangle(f, 7.f);
-    g.setColour(juce::Colours::white.withAlpha(.035f));
-    for (int y = r.getY() + 2; y < r.getBottom() - 2; y += 3)
-        g.drawHorizontalLine(y, f.getX() + 3.f, f.getRight() - 3.f);
+    const auto field = f.reduced(3.f);
+    hifi::detail::textureFill(g, hifi::modern() ? hifi::detail::beadTile() : hifi::detail::brushTile(), field, .30f);
+    hifi::detail::machineFaceLight(g, field, hifi::modern() ? 2 : 1);
     g.setColour(juce::Colour(0xff7a6845).withAlpha(.85f));
     g.drawRoundedRectangle(f.reduced(.6f), 7.f, 1.3f);
     g.setColour(juce::Colours::white.withAlpha(.4f));
@@ -183,18 +184,22 @@ void IntuitiveEditor::FaderTheme::drawButtonBackground(juce::Graphics& g, juce::
     g.setColour(juce::Colour(0xff161716));
     cut(r, 5.f);
     auto cap = r.reduced(.6f, 1.3f);
-    const float recess = down ? 2.f : chosen ? 1.4f : 0.f;
+    const auto touch = motion.read(button, over, down);
+    const float recess = chosen ? 1.4f + .6f * touch.press : 2.f * touch.press;
     cap = cap.withTrimmedBottom(2.f).translated(0, recess);
     const auto top = chosen ? juce::Colour(0xffefcf95) : juce::Colour(0xff44494b);
     const auto bottom = chosen ? juce::Colour(0xffd5ae6f) : juce::Colour(0xff272b2e);
-    const auto finish = [&](juce::Colour metal) { return down ? metal.darker(.16f) : over ? metal.brighter(.12f) : metal; };
+    const auto finish = [&](juce::Colour metal)
+    {
+        return metal.brighter(.12f * touch.light * (1.f - touch.press)).darker(.16f * touch.press);
+    };
     g.setGradientFill(juce::ColourGradient(finish(top), 0, cap.getY(),
                                           finish(bottom), 0, cap.getBottom(), false));
     cut(cap, 4.f);
-    g.setColour(juce::Colours::white.withAlpha(down ? .09f : .22f));
+    g.setColour(juce::Colours::white.withAlpha(.22f - .13f * touch.press));
     g.drawHorizontalLine(int(cap.getY()) + 1, cap.getX() + (left ? 4.f : 1.f),
                                               cap.getRight() - (right ? 4.f : 1.f));
-    if (chosen)
+    if (chosen && !button.getComponentID().startsWith("voicingBank"))
     {
         const auto lamp = juce::Rectangle<float>(cap.getCentreX() - 7, cap.getBottom() - 3, 14, 1.7f);
         g.setColour(juce::Colour(0xff734220));
@@ -218,12 +223,13 @@ void IntuitiveEditor::FaderTheme::drawButtonText(juce::Graphics& g, juce::TextBu
         return hifi::LookAndFeel::drawButtonText(g, button, over, down);
 
     const bool lit = connected && button.getToggleState();
-    const auto area = button.getLocalBounds().reduced(4, 2).translated(0, down && !lit ? 1 : -1);
+    const int offset = lit ? 0 : juce::roundToInt(2.f * motion.read(button, over, down).press);
+    const auto area = button.getLocalBounds().reduced(4, 2).translated(0, offset - 1);
     auto text = button.getButtonText();
     if (id == "voicingDifferences")
         text = button.isEnabled() ? text.fromFirstOccurrenceOf("A/B ", false, false) : u("两组相同");
     g.setFont(juce::Font(juce::FontOptions(connected ? 15.f : 14.f)));
-    if (!button.isEnabled() && hifi::modern())
+    if (!button.isEnabled() && (hifi::modern() || action))
         return hifi::glowFittedText(g, text, area, hifi::muted, juce::Justification::centred, 1, .82f);
     if (lit || !button.isEnabled())
     {
@@ -268,7 +274,7 @@ void IntuitiveEditor::FaderTheme::drawLinearSlider(juce::Graphics& g, int x, int
     {
         // Public Slider geometry, identical to the thumb's actual range/skew.
         const float yy = slider.getPositionOfValue(double(percent) / 100.0);
-        const auto colour = juce::Colour(0xff5e5037).withAlpha(slider.isEnabled() ? .95f : .45f);
+        const auto colour = juce::Colour(0xff403b32).withAlpha(slider.isEnabled() ? (std::abs(percent) == 50 ? .60f : .92f) : .45f);
         g.setColour(colour);
         g.setFont(juce::Font(juce::FontOptions(percent == 0 ? 9.f : 8.2f,
             percent == 0 ? juce::Font::bold : juce::Font::plain)));
@@ -294,7 +300,7 @@ public:
         const auto hint = directions.hint();
         slider.setDescription(hint);
         slider.setTooltip(zh + " / " + en + "\n" + hint + "\n" + u("别名 / Aliases: ") + u(d.aliases) + "\n" + u(d.operation) + "\n" + noteFor(id) + "\n"
-                          + u("右侧 A 或 B 标记是另一套调音的位置。双击推子回到 0；拖动实时作用，范围 -100…+100%，可输入数值，无效输入保留当前值。"));
+                          + u("上下拖动实时调整，双击归零。点下方数字输入 −100% 到 +100%。A/B 对照时，蓝色标记指向另一组的位置。"));
         slider.setSliderStyle(juce::Slider::LinearVertical);
         slider.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 82, 26);
         slider.setTextBoxIsEditable(true);
@@ -385,7 +391,14 @@ public:
     {
         if (slider.hasKeyboardFocus(true)) touch();
     }
+    int tenths() const { return juce::roundToInt(slider.getValue() * 1000.); }
+    void moveTo(int position)
+    {
+        juce::Slider::ScopedDragNotification gesture(slider);
+        slider.setValue(position * .001, juce::sendNotificationSync);
+    }
     void focusSlider() { slider.grabKeyboardFocus(); }
+    bool inUse() const { return slider.isMouseButtonDown() || isControlTextBeingEdited(slider); }
     bool hasRailLabels() const { return FaderTheme::roomForDirections(slider); }
     juce::String valueText() const { return percentText(slider.getValue()); }
     const juce::String &idText() const { return id; }
@@ -519,8 +532,8 @@ private:
     }
     int currentSign() const
     {
-        const int tenths = juce::roundToInt(slider.getValue() * 1000.);
-        return (tenths > 0) - (tenths < 0);
+        const int value = tenths();
+        return (value > 0) - (value < 0);
     }
     juce::Rectangle<int> legendBounds() const
     {
@@ -571,7 +584,7 @@ IntuitiveEditor::IntuitiveEditor(IntuitiveProcessor &owner) : AudioProcessorEdit
         {
             if (!over && previewControl != i) return;
             previewControl = over ? i : controlCount;
-            if (selected != i && !knobs[i]->hasRailLabels()) repaint(footerBounds());
+            if (selected != i && (!comparing || !knobs[i]->hasRailLabels())) repaint(footerBounds());
         };
         knobs[i]->onValueEdited = [this]
         {
@@ -592,6 +605,7 @@ IntuitiveEditor::IntuitiveEditor(IntuitiveProcessor &owner) : AudioProcessorEdit
         button.setButtonText(bankName(b));
         button.setTitle(u("参数页 ") + juce::String(b + 1) + u(" · ") + bankName(b));
         button.setTooltip(u("第 ") + juce::String(b + 1) + u(" 组 · ") + bankName(b) + u(" · 8 个推子"));
+        button.setWantsKeyboardFocus(true);
         button.setRadioGroupId(7311);
         button.setClickingTogglesState(true);
         button.onClick = [this, b] { showBank(b); };
@@ -653,6 +667,12 @@ IntuitiveEditor::IntuitiveEditor(IntuitiveProcessor &owner) : AudioProcessorEdit
     neutral.onClick = [this] { resetAllToNeutral(); };
     addAndMakeVisible(neutral);
 
+    comparisonTools.setComponentID("voicingComparisonTools");
+    comparisonTools.setButtonText(u("A/B 对照"));
+    comparisonTools.setWantsKeyboardFocus(true);
+    comparisonTools.setTooltip(u("展开两套调音，比较差异或复制到另一组。展开和收起都保留当前声音。"));
+    comparisonTools.onClick = [this] { showComparison(!comparing); };
+    addAndMakeVisible(comparisonTools);
     compareA.setComponentID("voicingCompareA"); compareB.setComponentID("voicingCompareB");
     differences.setComponentID("voicingDifferences");
     differences.setTooltip(u("并排查看 A 和 B 数值不同的推子，包括当前为 0 的推子。切换或调到相同值时保持位置，返回后重新统计。"));
@@ -661,7 +681,7 @@ IntuitiveEditor::IntuitiveEditor(IntuitiveProcessor &owner) : AudioProcessorEdit
         if (differences.getToggleState()) clearSearch();
         else updateResults(Review::differences);
     };
-    addAndMakeVisible(differences);
+    addChildComponent(differences);
     copyComparison.setComponentID("voicingCompareCopy");
     compareA.setTitle(u("调音 A")); compareB.setTitle(u("调音 B"));
     for (auto* button : {&compareA, &compareB})
@@ -699,6 +719,8 @@ IntuitiveEditor::IntuitiveEditor(IntuitiveProcessor &owner) : AudioProcessorEdit
         }
         refreshComparison(); refreshNeutralAction();
     };
+    compareA.setVisible(false);
+    compareB.setVisible(false);
     refreshComparison();
 
     searchEditor.setComponentID("voicingSearch");
@@ -740,6 +762,18 @@ IntuitiveEditor::IntuitiveEditor(IntuitiveProcessor &owner) : AudioProcessorEdit
     };
     searchEditor.onEscapeKey = [this] { backFromSearch(); };
     addAndMakeVisible(searchEditor);
+    const auto contact = [this](ReversibleButton& key, const char* id, int sign, const char* hint)
+    {
+        key.setComponentID(id);
+        key.setTooltip(u(hint));
+        key.setWantsKeyboardFocus(true);
+        key.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        key.onClick = [this, sign] { stepBy(sign); };
+        addChildComponent(key);
+    };
+    contact(less, "voicingStepDown", -1, "向下微调当前推子。可还原到按键前的位置。");
+    contact(more, "voicingStepUp", 1, "向上微调当前推子。可还原到按键前的位置。");
+    contact(restoreStep, "voicingStepRestore", 0, "还原这次连续微调前的位置，保留其他推子的设置。");
     clearQuery.setComponentID("voicingClearSearch");
     clearQuery.onClick = [this] { if (clearQuery.isVisible()) backFromSearch(); };
     addChildComponent(clearQuery);
@@ -802,7 +836,8 @@ void IntuitiveEditor::refreshBank()
         for (std::size_t i = 0; i < controlCount; ++i)
             if (bankOf[i] == currentBank && knobs[i]) { selectControl(i); break; }
     resized();
-    repaint();
+    repaint(faderBounds().expanded(0, 8));
+    repaint(footerBounds());
 }
 
 void IntuitiveEditor::selectControl(std::size_t index)
@@ -1004,6 +1039,7 @@ void IntuitiveEditor::updateResults(Review mode, juce::String fromTopic, bool vi
         searchEditor.setText({}, false);
     }
     const auto text = searchEditor.getText();
+    if (stepQuery != text) { stepQuery = text; stepRecall.reset(); }
     const auto query = text.trim();
     browsing = viaTopics;
     updateQuestions(text, fromTopic);
@@ -1020,37 +1056,22 @@ void IntuitiveEditor::updateResults(Review mode, juce::String fromTopic, bool vi
     results.clear(juce::dontSendNotification);
     for (const auto i : matches)
         results.addItem(u(d[i].zh) + " / " + u(d[i].en) + u("   ·   ") + bankName(bankOf[i]), int(i) + 1);
-    const auto reviewTitle = compare ? u("差异快照") : matches.size() == 1 ? u("A/B 对照") : u("并排推子");
-    results.setTitle(reviewing ? reviewTitle : u(changedOnly ? "已调推子" : "搜索结果"));
+    if (!reviewing) results.setTitle(u(changedOnly ? "已调推子" : "搜索结果"));
     results.setTooltip(u(reviewing ? "选择这组推子中的一支，跳到它的位置。"
         : changedOnly ? "查看当前 A/B 调音中所有非零推子，选择后跳到该推子。"
         : "选择一个搜索结果，跳到对应推子。"));
-    const auto count = juce::String(int(matches.size()));
-    if (reviewing)
-        results.setTextWhenNothingSelected(matches.size() == 1 ? reviewTitle : reviewTitle + u(" · ") + count);
-    else if (changedOnly)
-        results.setTextWhenNothingSelected(u("已调推子 · ") + count);
-    else if (suggestion)
-        results.setTextWhenNothingSelected(u("试着") + suggestion->action() + u("「") + u(d[matches.front()].zh) + u("」"));
-    else
-        results.setTextWhenNothingSelected(matches.empty() ? u("无匹配 / NO MATCH") : count + u(" 个匹配 / MATCHES"));
+    if (!reviewing)
+    {
+        const auto count = juce::String(int(matches.size()));
+        if (changedOnly) results.setTextWhenNothingSelected(u("已调推子 · ") + count);
+        else if (suggestion)
+            results.setTextWhenNothingSelected(u("试着") + suggestion->action() + u("「") + u(d[matches.front()].zh) + u("」"));
+        else
+            results.setTextWhenNothingSelected(matches.empty() ? u("无匹配 / NO MATCH") : count + u(" 个匹配 / MATCHES"));
+    }
     results.setEnabled(!matches.empty());
     results.setSelectedId(0, juce::dontSendNotification);
-    const bool showClear = query.isNotEmpty();
-    const bool showBrowse = !showClear && !reviewing;
-    const bool showResults = !browsing || showClear;
-    const bool showReview = showResults && !showClear && !matches.empty();
-    const bool changedLayout = showClear != clearQuery.isVisible() || showReview != review.isVisible()
-        || showBrowse != browse.isVisible() || showResults != results.isVisible();
-    browse.setVisible(showBrowse);
-    results.setVisible(showResults);
-    clearQuery.setVisible(showClear);
-    review.setVisible(showReview);
-    review.setButtonText(u(reviewing ? "返回" : matches.size() == 1 ? "对照" : "并排"));
-    review.setTitle(u(reviewing ? "返回原推子页" : matches.size() == 1 ? "对照已调推子的 A/B 数值" : "并排调节已调推子"));
-    review.setTooltip(u(reviewing ? "回到原页，保留所有调整。"
-        : matches.size() == 1 ? "同时查看这支推子的 A、B 两个数值。"
-        : "把当前调过的推子排在一起。切换 A/B 或归零时，推子位置保持不变。"));
+    const bool changedLayout = refreshNavigation();
     // The menu tracks nonzero values. The review holds only their identities
     // until exit, so crossing zero cannot move a slider under the pointer.
     const bool next = !changedOnly && query != u("已调") && !query.equalsIgnoreCase("changed");
@@ -1071,6 +1092,62 @@ void IntuitiveEditor::updateResults(Review mode, juce::String fromTopic, bool vi
         refreshBank();
     }
     else if (changedLayout) resized();
+}
+
+bool IntuitiveEditor::refreshNavigation()
+{
+    const bool showClear = searchEditor.getText().trim().isNotEmpty();
+    const bool showBrowse = !showClear && !reviewing;
+    const auto count = results.getNumItems();
+    // For one answer the entire strip is already in front of the listener.
+    const bool showResults = comparing ? (!browsing || showClear)
+                                       : (showClear || reviewing) && count > 1;
+    const bool showReview = !showClear && !browsing && count > 0;
+    if (reviewing)
+    {
+        const auto title = differences.getToggleState() ? u("差异快照") : !comparing ? u("已调推子")
+            : u(count == 1 ? "A/B 对照" : "并排推子");
+        results.setTitle(title);
+        results.setTextWhenNothingSelected(count == 1 ? title : title + u(" · ") + juce::String(count));
+    }
+    const bool changed = showClear != clearQuery.isVisible() || showReview != review.isVisible()
+        || showBrowse != browse.isVisible() || showResults != results.isVisible();
+    browse.setVisible(showBrowse);
+    results.setVisible(showResults);
+    clearQuery.setVisible(showClear);
+    review.setVisible(showReview);
+    review.setButtonText(reviewing ? u("返回") : !comparing ? u("已调 · ") + juce::String(count)
+        : u(count == 1 ? "对照" : "并排"));
+    review.setTitle(reviewing ? u("返回原推子页") : !comparing ? u("查看已调推子") :
+        u(count == 1 ? "对照已调推子的 A/B 数值" : "并排调节已调推子"));
+    review.setTooltip(u(reviewing ? "回到原页，保留所有调整。"
+        : comparing && count == 1 ? "同时查看这支推子的 A、B 两个数值。"
+        : "只显示调过的推子。推回零点时，推子位置保持不变。"));
+    refreshNeutralAction();
+    return changed;
+}
+
+void IntuitiveEditor::showComparison(bool show)
+{
+    if (comparing == show || results.isPopupActive()
+        || std::any_of(knobs.begin(), knobs.end(), [](const auto& knob) { return knob && knob->inUse(); })) return;
+    const bool focusWasHere = hasKeyboardFocus(true);
+    comparing = show;
+    comparisonTools.setToggleState(comparing, juce::dontSendNotification);
+    comparisonTools.setButtonText(u(comparing ? "收起对照" : "A/B 对照"));
+    for (auto* button : {&compareA, &compareB, &differences}) button->setVisible(comparing);
+    // A differences snapshot only belongs to the comparison. Ordinary
+    // searches and adjusted strips keep their exact projection, even at zero.
+    if (!comparing && differences.getToggleState()) clearSearch();
+    refreshBankCaptions();
+    targetBank = -1; // also refresh hidden reference markers on pages not in view
+    refreshComparison();
+    refreshNavigation();
+    resized();
+    repaint(headerBounds().expanded(3));
+    repaint(faderBounds());
+    repaint(footerBounds());
+    if (focusWasHere && isShowing() && !hasKeyboardFocus(true)) comparisonTools.grabKeyboardFocus();
 }
 
 void IntuitiveEditor::clearSearch()
@@ -1096,11 +1173,25 @@ bool IntuitiveEditor::keyPressed(const juce::KeyPress& key)
             return false;
         };
         if (moveFocus(topicButtons) || moveFocus(questionButtons)) return true;
+        for (int i = 0; i < bankCount; ++i)
+            if (bankButtons[std::size_t(i)].hasKeyboardFocus(false))
+            {
+                const int step = key == juce::KeyPress::leftKey ? bankCount - 1 : 1;
+                const int next = (i + step) % bankCount;
+                showBank(next);
+                bankButtons[std::size_t(next)].grabKeyboardFocus();
+                return true;
+            }
     }
     // A nested numeric editor consumes its own Escape before bubbling here.
     if (key == juce::KeyPress::escapeKey && (browsing || reviewing || searchEditor.getText().isNotEmpty()))
     {
         backFromSearch();
+        return true;
+    }
+    if (key == juce::KeyPress::escapeKey && comparing)
+    {
+        showComparison(false);
         return true;
     }
     return AudioProcessorEditor::keyPressed(key);
@@ -1119,7 +1210,7 @@ void IntuitiveEditor::arrangeResults(std::size_t focus)
     selectControl(focus);
     resized();
     refreshTargets();
-    repaint(faderBounds());
+    repaint(faderBounds().expanded(0, 8));
 }
 
 void IntuitiveEditor::refreshComparison()
@@ -1132,14 +1223,16 @@ void IntuitiveEditor::refreshComparison()
     compareB.setToggleState(selectedVoicing == 1, juce::dontSendNotification);
     const bool fault = effect.processingFailed();
     const bool prepared = effect.isPrepared();
-    const auto status = fault ? u("处理故障") :
-        (prepared ? u("正在调 ") : u("未开始处理 · 调 ")) + (selectedVoicing == 1 ? "B" : "A");
+    const auto status = fault ? u("处理故障") : comparing
+        ? (prepared ? u("正在调 ") : u("未开始处理 · 调 ")) + (selectedVoicing == 1 ? "B" : "A")
+        : u(prepared ? "正在调音" : "未开始处理") + (selectedVoicing == 1 ? u(" · B 组") : juce::String());
     if (stateLabel.getText() != status)
     {
         stateLabel.setText(status, juce::dontSendNotification);
         stateLabel.setColour(juce::Label::textColourId, fault ? hifi::copper : directionLight(1));
         stateLabel.setTooltip(fault ? u("处理器报告故障，实际运行与恢复状态见主界面。")
-            : u("金色按键是正在调节的一组。推子旁的蓝色字母标出另一组的位置。"));
+            : comparing ? u("金色按键是正在调节的一组。推子旁的蓝色字母标出另一组的位置。")
+                        : u("拖动推子调音，双击归零。点击数字可以直接输入。"));
     }
     if (copyUndo && !effect.canUndoVoicingCopy(*copyUndo)) copyUndo.reset();
     const auto caption = u(copyUndo ? "撤销复制" : selectedVoicing == 0 ? "A 复制到 B" : "B 复制到 A");
@@ -1155,12 +1248,11 @@ void IntuitiveEditor::refreshNeutralAction()
     if (neutralRecallAvailable && (changed
         || effect.voicingComparisonSelection() != neutralRecallBank)) neutralRecallAvailable = false;
     const auto caption = u(neutralRecallAvailable ? "撤销归零" : "全部归零");
-    // Keep the two memories accessible at all times. Until there is
-    // something to reset, copy or undo, keep the utility keys out of the
-    // tab order and off the faceplate. Never move a key under a gesture.
     const bool showTools = changed || differenceCount > 0 || neutralRecallAvailable || copyUndo.has_value();
-    neutral.setVisible(showTools);
-    copyComparison.setVisible(showTools);
+    const bool wasVisible = neutral.isVisible();
+    neutral.setVisible(comparing ? showTools : (reviewing && changed) || neutralRecallAvailable);
+    if (!comparing && neutral.isVisible() != wasVisible) resized();
+    copyComparison.setVisible(comparing && showTools);
     if (!neutral.setAction(caption, changed || neutralRecallAvailable)) return;
     neutral.setTooltip(u(neutralRecallAvailable
         ? "恢复本面板刚才归零前的全部48个推子；继续调音、切换或复制A/B后取消此恢复。"
@@ -1174,18 +1266,23 @@ void IntuitiveEditor::refreshAdjustedBanks()
     for (std::size_t i = 0; i < controlCount; ++i) active[i] = values[i] != 0.0f;
     if (active == adjustedFaders) return;
     adjustedFaders = active;
+    refreshBankCaptions();
+    const auto query = searchEditor.getText().trim().toLowerCase();
+    if (!reviewing && !browsing && (query.isEmpty() || query == u("已调") || query == "changed")) updateResults();
+}
+
+void IntuitiveEditor::refreshBankCaptions()
+{
     std::array<int, bankCount> counts{};
     for (std::size_t i = 0; i < controlCount; ++i)
-        if (active[i] && knobs[i]) ++counts[std::size_t(bankOf[i])];
+        if (adjustedFaders[i] && knobs[i]) ++counts[std::size_t(bankOf[i])];
     for (int bank = 0; bank < bankCount; ++bank)
     {
         const auto count = counts[std::size_t(bank)];
         auto& button = bankButtons[std::size_t(bank)];
-        button.setButtonText(bankName(bank) + (count ? u(" · ") + juce::String(count) : juce::String()));
+        button.setButtonText(bankName(bank) + (comparing && count ? u(" · ") + juce::String(count) : juce::String()));
         button.setTitle(bankName(bank) + u(" · ") + juce::String(count) + u(" 个已调推子"));
     }
-    const auto query = searchEditor.getText().trim().toLowerCase();
-    if (!reviewing && !browsing && (query.isEmpty() || query == u("已调") || query == "changed")) updateResults();
 }
 
 void IntuitiveEditor::resetAllToNeutral()
@@ -1228,17 +1325,31 @@ void IntuitiveEditor::timerCallback()
 void IntuitiveEditor::resized()
 {
     auto controls = headerBounds().withHeight(30);
-    // Keep the query, the listening key and A/B still while typing. The
-    // same physical key returns one step or clears a literal search.
+    auto bankRow = headerBounds().withY(46).withHeight(30);
     const int breathingRoom = juce::jlimit(0, 20, (controls.getWidth() - 776) / 8);
     const int utility = 78 + breathingRoom;
     const int memory = 38 + breathingRoom / 3;
-    compareB.setBounds(controls.removeFromRight(memory));
-    compareA.setBounds(controls.removeFromRight(memory)); controls.removeFromRight(10);
-    differences.setBounds(controls.removeFromRight(utility)); controls.removeFromRight(6);
-    copyComparison.setBounds(controls.removeFromRight(utility)); controls.removeFromRight(10);
-    neutral.setBounds(controls.removeFromRight(utility)); controls.removeFromRight(6);
-    const auto action = controls.removeFromRight(86 + breathingRoom / 2);
+    // The switch, faders and meter never move between the two views.
+    // Leave the listening field still while editing or changing result counts.
+    comparisonTools.setBounds(controls.removeFromRight(88 + breathingRoom));
+    controls.removeFromRight(6);
+    if (comparing)
+    {
+        compareB.setBounds(controls.removeFromRight(memory));
+        compareA.setBounds(controls.removeFromRight(memory)); controls.removeFromRight(10);
+        copyComparison.setBounds(controls.removeFromRight(utility)); controls.removeFromRight(10);
+        neutral.setBounds(controls.removeFromRight(utility)); controls.removeFromRight(6);
+        differences.setBounds(bankRow.removeFromRight(88 + breathingRoom)); bankRow.removeFromRight(6);
+    }
+    else
+    {
+        review.setBounds(controls.removeFromRight(88 + breathingRoom)); controls.removeFromRight(6);
+        if (neutral.isVisible())
+        {
+            neutral.setBounds(bankRow.removeFromRight(88 + breathingRoom)); bankRow.removeFromRight(6);
+        }
+    }
+    const auto action = controls.removeFromRight((comparing ? 86 : 108) + breathingRoom / 2);
     browse.setBounds(action);
     clearQuery.setBounds(action);
     controls.removeFromRight(6);
@@ -1246,11 +1357,10 @@ void IntuitiveEditor::resized()
     titleBounds = controls.removeFromLeft(title);
     stateLabel.setBounds(titleBounds.withTrimmedTop(18).withHeight(14).reduced(6, 0));
     searchEditor.setBounds(controls.withTrimmedLeft(10));
-    auto bankRow = headerBounds().withY(46).withHeight(30);
     if (results.isVisible())
     {
         auto navigator = bankRow.removeFromRight(juce::jmin(220, bankRow.getWidth() * 3 / 10));
-        if (review.isVisible()) { review.setBounds(navigator.removeFromRight(56)); navigator.removeFromRight(5); }
+        if (comparing && review.isVisible()) { review.setBounds(navigator.removeFromRight(56)); navigator.removeFromRight(5); }
         results.setBounds(navigator);
         bankRow.removeFromRight(8);
     }
@@ -1285,7 +1395,8 @@ void IntuitiveEditor::resized()
     }
     else
         for (std::size_t i = 0; i < controlCount; ++i)
-            if (slotOf[i] < 8) place(i, slotOf[i]);
+            if (bankOf[i] == currentBank && slotOf[i] < 8) place(i, slotOf[i]);
+    layoutSteps();
 }
 
 juce::Rectangle<int> IntuitiveEditor::targetRow(int n) const
@@ -1294,6 +1405,107 @@ juce::Rectangle<int> IntuitiveEditor::targetRow(int n) const
     const int top = area.getY() + n * area.getHeight() / stripCount;
     const int bottom = area.getY() + (n + 1) * area.getHeight() / stripCount;
     return {area.getX(), top, area.getWidth(), bottom - top};
+}
+
+juce::Rectangle<int> IntuitiveEditor::stepArea() const
+{
+    return targetArea.withSizeKeepingCentre(juce::jmin(670, targetArea.getWidth() - 56),
+                                            juce::jmin(200, targetArea.getHeight() - 52));
+}
+
+void IntuitiveEditor::layoutSteps()
+{
+    const auto next = filtered && !comparing && !reviewing && matchesOnRack.size() == 1
+        && targetArea.getWidth() >= 432 && targetArea.getHeight() >= 188
+        ? matchesOnRack.front() : controlCount;
+    if (next != stepIndex) stepRecall.reset();
+    stepIndex = next;
+    const bool show = stepIndex < controlCount;
+    less.setVisible(show);
+    more.setVisible(show);
+    if (!show) { restoreStep.setVisible(false); return; }
+
+    auto panel = stepArea();
+    auto pads = panel.removeFromBottom(juce::jlimit(44, 60, panel.getHeight() / 3));
+    less.setBounds(pads.removeFromLeft(pads.getWidth() / 2).withTrimmedRight(5));
+    more.setBounds(pads.withTrimmedLeft(5));
+    auto recall = panel.removeFromRight(150);
+    recall.setHeight(juce::jmax(36, (recall.getHeight() - 8) / 2));
+    restoreStep.setBounds(recall.withSizeKeepingCentre(150, 36));
+    const auto* cue = knobs[stepIndex]->suggestion();
+    for (auto* key : {&less, &more})
+    {
+        const bool up = key == &more;
+        const bool suggested = cue && cue->raise == up;
+        key->setColour(juce::TextButton::buttonColourId, !suggested ? juce::Colour(0xff343a3d)
+            : juce::Colour(up ? 0xff674324 : 0xff224750));
+        key->setColour(juce::TextButton::textColourOffId, juce::Colour(up ? 0xffffdfb8 : 0xffbcf6ff));
+    }
+    refreshSteps();
+}
+
+void IntuitiveEditor::refreshSteps()
+{
+    if (stepIndex >= controlCount) return;
+    const auto& knob = *knobs[stepIndex];
+    const auto& signs = directionFor(IntuitiveKernel::descriptors()[stepIndex].id);
+    const int here = knob.tenths();
+    const auto set = [&](ReversibleButton& key, bool up)
+    {
+        const int amount = juce::jmin(20, up ? 1000 - here : 1000 + here);
+        const auto delta = amount > 0 ? percentText((up ? amount : -amount) * .001) : u(up ? "上限" : "下限");
+        if (key.setAction(u(up ? "↑  " : "↓  ") + u(up ? signs.up : signs.down) + "    " + delta, amount > 0))
+            key.setDescription(knob.zhText() + u(up ? "，上推 " : "，下拉 ") + delta);
+    };
+    set(less, false);
+    set(more, true);
+    if (stepRecall && (stepRecall->after != here || stepRecall->bank != effect.voicingComparisonSelection()))
+        stepRecall.reset();
+    if (stepRecall) restoreStep.setAction(u("还原至 ") + percentText(stepRecall->before * .001));
+    restoreStep.setVisible(stepRecall.has_value());
+}
+
+void IntuitiveEditor::stepBy(int sign)
+{
+    if (stepIndex >= controlCount || comparing || reviewing || !filtered || searchEditor.getText() != stepQuery
+        || !isShowing() || !isEnabled() || isCurrentlyBlockedByAnotherModalComponent()) return;
+    const auto index = stepIndex;
+    auto& knob = *knobs[index];
+    auto& key = sign == 0 ? restoreStep : (sign < 0 ? less : more);
+    if (!key.isShowing() || !key.isEnabled() || !knob.isShowing() || knob.inUse()) return;
+    const int memory = effect.voicingComparisonSelection(), here = knob.tenths();
+    // Ignore a queued click during an external recall until the attachment catches up.
+    if (memory != targetBank || here != juce::roundToInt(effect.settings()[index] * 1000.f)) return;
+    refreshSteps();
+    if (!sign && !stepRecall) return;
+    const int origin = stepRecall ? stepRecall->before : here;
+    const int next = sign ? juce::jlimit(-1000, 1000, here + sign * 20) : origin;
+    if (here == next) return;
+    const juce::ScopedValueSetter<bool> moving(stepping, true);
+    knob.moveTo(next);
+    if (index != stepIndex || knob.tenths() != next || memory != effect.voicingComparisonSelection()) return;
+    if (origin != next) stepRecall = StepRecall{memory, origin, next};
+    else stepRecall.reset();
+    refreshSteps();
+    if (!key.isEnabled() || !key.isShowing()) knob.focusSlider();
+}
+
+void IntuitiveEditor::paintSteps(juce::Graphics& g) const
+{
+    auto area = stepArea().withBottom(less.getY() - 8);
+    if (!g.clipRegionIntersects(area)) return;
+    const auto& knob = *knobs[stepIndex];
+    const auto* cue = knob.suggestion();
+    auto title = area.removeFromTop(juce::jmax(36, area.getHeight() / 2));
+    title = title.withRight(restoreStep.getX() - 8);
+    const bool large = area.getWidth() >= 540;
+    const auto label = knob.zhText() + (large ? u("   /   ") + knob.enText() : juce::String());
+    hifi::screenLabel(g, label, title, large ? 21.f : 17.f, hifi::ink);
+    if (cue)
+        hifi::screenLabel(g, u("试着") + cue->action() + u("，") + u(cue->purpose), area,
+                          large ? 16.f : 14.f, directionLight(cue->raise ? 1 : -1));
+    else
+        hifi::screenLabel(g, u("每按一次微调 2%"), area, 15.f, hifi::muted);
 }
 
 void IntuitiveEditor::refreshTargets()
@@ -1306,7 +1518,7 @@ void IntuitiveEditor::refreshTargets()
         const bool differs = now[0][i] != now[1][i];
         count += int(differs);
         if (knobs[i] && (bank != targetBank || now[0][i] != targets[0][i] || now[1][i] != targets[1][i]))
-            knobs[i]->setReference(differs ? 1 - bank : -1, now[std::size_t(1 - bank)][i]);
+            knobs[i]->setReference(comparing && differs ? 1 - bank : -1, now[std::size_t(1 - bank)][i]);
     }
     if (count != differenceCount)
     {
@@ -1319,9 +1531,22 @@ void IntuitiveEditor::refreshTargets()
     {
         const auto i = matchesOnRack[firstMatch + std::size_t(n)];
         if (targetBank == bank && now[0][i] == targets[0][i] && now[1][i] == targets[1][i]) continue;
+        if (stepIndex == i)
+        {
+            if (!stepping) refreshSteps();
+            continue; // The fader owns the only numeric readout on this page.
+        }
         const ComparisonLayout layout(targetRow(n).withTrimmedTop(n ? 1 : 0), hasDirectionLabels(targetArea, stripCount));
-        for (std::size_t ab = 0; ab < 2; ++ab)
-            if (targetBank != bank || now[ab][i] != targets[ab][i]) repaint(layout.lines[ab].expanded(2));
+        if (!comparing)
+        {
+            if (targetBank != bank || now[std::size_t(bank)][i] != targets[std::size_t(bank)][i])
+                repaint(layout.lines[0].getUnion(layout.lines[1]).expanded(2));
+        }
+        else
+        {
+            for (std::size_t ab = 0; ab < 2; ++ab)
+                if (targetBank != bank || now[ab][i] != targets[ab][i]) repaint(layout.lines[ab].expanded(2));
+        }
     }
     targetBank = bank;
     targets = now;
@@ -1330,6 +1555,7 @@ void IntuitiveEditor::refreshTargets()
 void IntuitiveEditor::paintTargets(juce::Graphics& g)
 {
     if (targetArea.isEmpty() || !g.clipRegionIntersects(targetArea)) return;
+    if (stepIndex < controlCount) { paintSteps(g); return; }
     if (!stripCount)
     {
         hifi::screenText(g, u("未找到匹配的推子"), targetArea, 17.f, hifi::accent, juce::Justification::centred);
@@ -1373,6 +1599,43 @@ void IntuitiveEditor::paintTargets(juce::Graphics& g)
             g.setColour(hifi::muted.withAlpha(.34f));
             g.fillRect(labels.getX(), labels.getBottom(), labels.getWidth(), 1);
         }
+        if (!comparing)
+        {
+            // A listening request has only one live setting. Keep its scale
+            // centred on the zero detent and use the fader's own value.
+            auto scale = layout.lines[0].getUnion(layout.lines[1]);
+            if (!g.clipRegionIntersects(scale.expanded(2))) continue;
+            const float value = targets[std::size_t(juce::jlimit(0, 1, targetBank))][i];
+            const auto light = directionLight(value > 0.f ? 1 : value < 0.f ? -1 : 0);
+            if (!guide && scale.getHeight() >= 48)
+            {
+                const auto& signs = directionFor(descriptor.id);
+                auto keys = scale.removeFromTop(21);
+                hifi::screenLabel(g, u("↓  ") + u(signs.down), keys.removeFromLeft(keys.getWidth() / 2), 13.f, directionLight(-1));
+                hifi::screenText(g, u("↑  ") + u(signs.up), keys, 13.f, directionLight(1), juce::Justification::centredRight);
+            }
+            hifi::screenText(g, percentText(value), scale.removeFromRight(right), large ? 22.f : 15.f, light,
+                             juce::Justification::centredRight, 1, true);
+            scale.reduce(4, 0);
+            const int mid = scale.getCentreX(), y = scale.getCentreY();
+            const int indicator = mid + juce::roundToInt(float(scale.getWidth()/2) * value);
+            if (scale.getHeight() >= 32)
+            {
+                g.setColour(hifi::muted.withAlpha(.48f));
+                for (int tick = 0; tick <= 40; ++tick)
+                {
+                    const int length = tick % 10 == 0 ? 9 : tick % 5 == 0 ? 6 : 3;
+                    g.fillRect(scale.getX() + tick * scale.getWidth()/40, y - 6 - length, 1, length);
+                }
+            }
+            g.setColour(hifi::muted.withAlpha(.25f));
+            g.fillRect(scale.getX(), y - 2, scale.getWidth(), 4);
+            g.setColour(light);
+            g.fillRect(juce::jmin(mid, indicator), y - 2, std::abs(indicator - mid), 4);
+            g.setColour(hifi::ink.withAlpha(.62f)); g.fillRect(mid, y - 6, 1, 12);
+            hifi::screenBar(g, {float(indicator - 2), float(y - 6), 4.f, 12.f}, light);
+            continue;
+        }
         for (int ab = 0; ab < 2; ++ab)
         {
             auto line = layout.lines[std::size_t(ab)];
@@ -1413,7 +1676,9 @@ void IntuitiveEditor::drawFace(juce::Graphics& g) const
     if (!plate.reduced(8).contains(g.getClipBounds()) && !targetArea.reduced(8).contains(g.getClipBounds()))
     {
         g.fillAll(hifi::base);
-        hifi::machineShell(g, getLocalBounds().reduced(6), hifi::MachineFinish::champagne, 72);
+        // The strips span the available width. A second rack with ears
+        // underneath used to run through the header keys and value displays.
+        hifi::chassis(g, getLocalBounds().reduced(3));
     }
     if (stripCount && g.clipRegionIntersects(plate.expanded(2))) drawPlate(g, plate, stripCount);
     if (!targetArea.isEmpty()) hifi::lacquerGlass(g, targetArea.toFloat(), 6.f);
@@ -1424,6 +1689,37 @@ void IntuitiveEditor::paint(juce::Graphics& g)
 {
     face.paint(g, getLocalBounds(), {stripArea, targetArea, stripCount},
         [this](juce::Graphics& ink) { drawFace(ink); });
+    // The controls and their hit areas switch immediately. Only the
+    // narrow inlay crosses the gap, following the monitor refresh clock.
+    const auto track = headerBounds().withY(bankButtons.front().getBottom())
+        .withBottom(faderBounds().getY());
+    if (g.clipRegionIntersects(track))
+    {
+        if (!filtered && bankButtons.front().isVisible())
+        {
+            const auto pose = theme.motion.read(*this, false, false, float(currentBank) / float(bankCount - 1),
+                                                false, track, 210.);
+            const float x = float(bankButtons.front().getBounds().getCentreX());
+            const float span = float(bankButtons.back().getBounds().getCentreX()) - x;
+            const float head = x + pose.position * span, tail = x + pose.trailing * span;
+            const float w = .46f * float(bankButtons[std::size_t(currentBank)].getWidth());
+            const float mid = float(track.getCentreY());
+            const juce::Rectangle<float> lamp(juce::jmin(head, tail) - w * .5f, mid - 1.f,
+                                                w + std::abs(head - tail), 2.f);
+            g.setColour(hifi::copper.withAlpha(.24f));
+            g.fillRoundedRectangle(lamp.expanded(1.f), 2.f);
+            g.setColour(hifi::accent);
+            g.fillRoundedRectangle(lamp, 1.f);
+        }
+        else theme.motion.read(*this, false, false, -1.f, true);
+        if (track.contains(g.getClipBounds())) return;
+    }
+    if (!comparing && !review.isVisible() && g.clipRegionIntersects(review.getBounds()))
+    {
+        const auto cut = review.getBounds().withSizeKeepingCentre(review.getWidth() - 24, 1);
+        g.setColour(juce::Colours::white.withAlpha(.12f)); g.fillRect(cut.translated(0, 1));
+        g.setColour(juce::Colours::black.withAlpha(.68f)); g.fillRect(cut);
+    }
     const auto titleGlass = titleBounds.withHeight(34).expanded(2, 0);
     const auto query = searchEditor.getBounds();
     if (g.clipRegionIntersects(query))
@@ -1449,7 +1745,7 @@ void IntuitiveEditor::paint(juce::Graphics& g)
     // Short rails have no room for end labels. Preview only the footer,
     // without transferring keyboard focus or selecting a search result.
     const bool preview = previewControl < controlCount && knobs[previewControl] && knobs[previewControl]->isVisible()
-        && !knobs[previewControl]->hasRailLabels() && !hasDirectionLabels(targetArea, stripCount);
+        && (!comparing || !knobs[previewControl]->hasRailLabels()) && !hasDirectionLabels(targetArea, stripCount);
     const auto described = preview ? previewControl : selected;
     if (described >= controlCount)
     {
@@ -1458,6 +1754,7 @@ void IntuitiveEditor::paint(juce::Graphics& g)
             : !count ? u("换一个听感词，或清空搜索返回原页")
             : count > 8 ? u("显示 ") + juce::String(int(firstMatch) + 1) + " – " + juce::String(int(firstMatch) + stripCount)
                 + u("  /  共 ") + juce::String(count) + u(" 项，右上角可选择其他结果")
+            : !comparing ? u("选择推子查看它的作用")
             : u("调音 ") + juce::String(compareB.getToggleState() ? "B" : "A") + u("   /   选择推子查看它的作用");
         hifi::screenLabel(g, status, footer.reduced(10, 0), 13, hifi::ink);
         return;
@@ -1465,6 +1762,23 @@ void IntuitiveEditor::paint(juce::Graphics& g)
     const auto &d = IntuitiveKernel::descriptors();
     const auto &knob = knobs[described];
     if (!knob) return;
+    if (!comparing && !hasDirectionLabels(targetArea, stripCount))
+    {
+        const auto& direction = directionFor(d[described].id);
+        auto line = footer.reduced(16, 1);
+        const auto division = [&] {
+            line.removeFromLeft(12);
+            g.setColour(hifi::muted.withAlpha(.27f));
+            g.fillRect(line.removeFromLeft(1).reduced(0, 7));
+            line.removeFromLeft(18);
+        };
+        hifi::screenLabel(g, knob->zhText(), line.removeFromLeft(juce::jmin(142, line.getWidth()/5)), 16, hifi::ink);
+        division();
+        hifi::screenLabel(g, u("↓   下拉   ") + u(direction.down), line.removeFromLeft(juce::jmin(295, line.getWidth()/2 - 18)), 15, directionLight(-1));
+        division();
+        hifi::screenLabel(g, u("↑   上推   ") + u(direction.up), line, 15, directionLight(1));
+        return;
+    }
     const int x = footer.getX() + 10, w = footer.getWidth() - 20;
     if (footerTextWidth != w || footerControl != described)
     {

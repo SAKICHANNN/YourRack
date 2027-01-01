@@ -174,11 +174,15 @@ inline juce::var compressorEditorLayoutChecks(const juce::File& directory)
             && separate.supportsResponsiveSpectralLayout() && NativeEditorViewport::fitOwnedEditor(separate, {1187, 426}, 12)
             && separate.getWidth() == 1187 && separate.getHeight() == 426);
     }
-    PeakLimiterProcessor limiter; BuiltinEditor fixedLimiter(limiter); fixedLimiter.stopTimer(); const auto limiterBounds = fixedLimiter.getBounds();
+    PeakLimiterProcessor limiter; BuiltinEditor outputPanel(limiter); outputPanel.stopTimer();
     Builtin warmth("Warmth"); BuiltinEditor fixedWarmth(warmth); fixedWarmth.stopTimer(); const auto warmthBounds = fixedWarmth.getBounds();
     juce::Component vendor; vendor.setSize(1379, 811); const auto vendorBounds = vendor.getBounds();
-    check("limiter simple Warmth and vendor geometry stay fixed", !NativeEditorViewport::fitOwnedEditor(fixedLimiter, {1187, 426}, 12)
-        && fixedLimiter.getBounds() == limiterBounds && !NativeEditorViewport::fitOwnedEditor(fixedWarmth, {1187, 426}, 12)
+    check("limiter fits the dedicated output panel layout independently of Compressor",
+        outputPanel.supportsResponsiveOutputLayout() && !outputPanel.supportsResponsiveCompressorLayout()
+        && NativeEditorViewport::fitOwnedEditor(outputPanel, {1187, 426}, 12)
+        && outputPanel.getWidth() == 1187 && outputPanel.getHeight() == 426);
+    check("simple Warmth and vendor geometry stay fixed",
+        !NativeEditorViewport::fitOwnedEditor(fixedWarmth, {1187, 426}, 12)
         && fixedWarmth.getBounds() == warmthBounds && !NativeEditorViewport::fitOwnedEditor(vendor, {1187, 426}, 12) && vendor.getBounds() == vendorBounds);
     ColorProcessor colour; BuiltinEditor colourPanel(colour); colourPanel.stopTimer();
     IntuitiveProcessor intuitive; std::unique_ptr<juce::AudioProcessorEditor> intuitivePanel(intuitive.createEditor());

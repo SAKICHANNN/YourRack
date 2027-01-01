@@ -61,6 +61,7 @@ DynamicEqEditor::DynamicEqEditor(DynamicEqProcessor& owner) : AudioProcessorEdit
     knobs[7].setTooltip(u("检测之后的输出衰减，为峰值预留余量；不改变阈值、压缩比或动态衰减。"));
     hifi::installSignalMeter(knobs[7]);
     hifi::installSignalMeter(knobs[4]); // Owner's existing graph tap binds actual output.
+    reset.setButtonText(u("复位处理"));
     reset.setComponentID("dynamicEqReset"); reset.setTitle(u("复位处理参数"));
     reset.setTooltip(u("复位频段、动态参数与检测模式，保留输出衰减；现有衰减按恢复时间退出。"));
     reset.setWantsKeyboardFocus(true); addAndMakeVisible(reset);
@@ -72,9 +73,9 @@ DynamicEqEditor::DynamicEqEditor(DynamicEqProcessor& owner) : AudioProcessorEdit
         if (detectorParameter)
         { detectorParameter->beginChangeGesture(); detectorParameter->setValueNotifyingHost(detectorParameter->getDefaultValue()); detectorParameter->endChangeGesture(); }
         refreshDetectorMode();
-        repaint();
+        repaintCurve();
     };
-    setTooltip(u("拖动控制点调整频率与最大衰减。在控制点上滚轮调 Q，双击控制点复位。铜色为目标上限，绿色为近似动态响应。"));
+    setTooltip(u("拖动控制点调整频率与最大衰减。在控制点上滚轮调 Q，双击控制点复位。铜色为目标上限，绿色为近似动态响应。左右联动，无前瞻。衰减按启动与恢复时间跟随，不能保证峰值保护。"));
     peak.setComponentID("dynamicEqOutputPeak"); peak.setTitle(u("输出峰值与余量"));
     peak.setWantsKeyboardFocus(true);
     peak.setTooltip(u("本处理器输出的估计真峰值。点击可清除保持，或为满幅输入设置固定采样余量。余量只用于当前频段与处理采样率，不含后续设备。"));
@@ -106,8 +107,20 @@ float DynamicEqEditor::plain(std::size_t n) const
 { return parameters[n] ? parameters[n]->convertFrom0to1(parameters[n]->getValue()) : 0.f; }
 double DynamicEqEditor::displayRate() const
 { const auto rate = effect.preparedSampleRate(); return rate > 0 ? rate : 48000.; }
+juce::Rectangle<int> DynamicEqEditor::display() const
+{
+    const int controls = juce::jlimit(134, 196, int(getHeight() * .355f));
+    return {16, 54, getWidth() - 32, getHeight() - 54 - controls};
+}
+juce::Rectangle<int> DynamicEqEditor::statusArea() const
+{
+    return {136, 11, detector.getX() - 148, 32};
+}
 juce::Rectangle<float> DynamicEqEditor::plot() const
-{ return {62.f, 84.f, float(getWidth() - 100), 130.f}; }
+{
+    return display().toFloat().withTrimmedLeft(44.f).withTrimmedRight(28.f)
+        .withTrimmedTop(40.f).withTrimmedBottom(32.f);
+}
 double DynamicEqEditor::minimumDb() const
 { return std::min(-24., std::min(double(plain(7)), double(effect.appliedOutputTrimDb())) - 24); }
 std::optional<juce::Point<float>> DynamicEqEditor::curveHandle() const
@@ -133,39 +146,88 @@ double DynamicEqEditor::responseDb(double rate, double centre, double q, double 
 }
 void DynamicEqEditor::resized()
 {
-    constexpr std::size_t primary[]{0,1,4,2,7};
-    for (std::size_t column = 0; column < 5; ++column)
-        knobs[primary[column]].setBounds(24 + int(column) * 186, 280, 168, 120);
-    constexpr std::size_t secondary[]{3,5,6};
-    for (std::size_t column = 0; column < 3; ++column)
-        knobs[secondary[column]].setBounds(56 + int(column) * 304, 466, 240, 120);
-    reset.setBounds(getWidth() - 132, 18, 108, 30);
-    peak.setBounds(610,18,204,30);
-    detector.setBounds(getWidth()-256,412,232,26);
+    constexpr std::size_t order[]{0, 1, 4, 2, 3, 5, 6, 7};
+    const int gap = juce::jlimit(8, 24, getWidth() / 66);
+    const int width = getWidth() - 32 - 2 * gap;
+    const int top = display().getBottom() + 32;
+    for (int i = 0; i < 8; ++i)
+    {
+        const int x = 16 + (i >= 3 ? gap : 0) + (i == 7 ? gap : 0);
+        const auto left = i * width / 8, right = (i + 1) * width / 8;
+        auto& knob = knobs[order[i]];
+        knob.setBounds(x + left + 2, top, right - left - 4, getHeight() - top - 12);
+        knob.setExplicitFocusOrder(i + 4);
+    }
+    auto head = getLocalBounds().reduced(16, 11).removeFromTop(32);
+    reset.setBounds(head.removeFromRight(96));
+    head.removeFromRight(10);
+    peak.setBounds(head.removeFromRight(juce::jlimit(162, 206, getWidth() / 5)));
+    head.removeFromRight(10);
+    detector.setBounds(head.removeFromRight(juce::jlimit(146, 180, getWidth() / 6)));
+    detector.setExplicitFocusOrder(1);
+    peak.setExplicitFocusOrder(2);
+    reset.setExplicitFocusOrder(3);
+}
+void DynamicEqEditor::paintPanel(juce::Graphics& g, double rate)
+{
+    hifi::chassis(g, getLocalBounds());
+    hifi::screenText(g, u("动态均衡"), {22, 11, 108, 32}, 21.f, hifi::ink);
+    hifi::inset(g, display());
+    const auto p = plot();
+    const auto top = display().getY() + 5;
+    g.setColour(hifi::accent);
+    g.fillRoundedRectangle(34.f, float(top + 10), 18.f, 2.f, 1.f);
+    hifi::screenText(g, u("最大衰减"), {60, top, 84, 22}, 13.f, hifi::accent);
+    hifi::screenText(g, u("拖动圆点调频率与衰减   ·   滚轮调宽度"),
+        {getWidth() - 400, top, 366, 22}, 13.f, hifi::ink, juce::Justification::centredRight);
+
+    const double maximum = std::min(20000., std::ceil(.45 * rate) - 1);
+    for (double hz : {20., 50., 100., 200., 500., 1000., 2000., 5000., 10000., 20000.})
+    {
+        if (hz > maximum) continue;
+        const auto x = p.getX() + float(std::log(hz / 20.) / std::log(maximum / 20.)) * p.getWidth();
+        g.setColour(hifi::muted.withAlpha(.16f));
+        g.drawVerticalLine(int(x), p.getY(), p.getBottom());
+        const auto name = hz >= 1000 ? juce::String(hz / 1000, 0) + "k" : juce::String(int(hz));
+        hifi::screenText(g, name, {int(x) - 20, int(p.getBottom()) + 11, 40, 18}, 12.f,
+                         hifi::muted, juce::Justification::centred);
+    }
+    for (std::size_t i = 0; i < knobs.size(); ++i)
+    {
+        const auto box = knobs[i].getBounds();
+        const auto colour = i == 4 ? hifi::accent : hifi::ink;
+        hifi::screenText(g, u(labels[i]), box.translated(0, -23).withHeight(21),
+                         14.f, colour, juce::Justification::centred);
+    }
+    for (const auto divider : {(knobs[4].getRight() + knobs[2].getX()) / 2,
+                               (knobs[6].getRight() + knobs[7].getX()) / 2})
+    {
+        g.setColour(hifi::ink.withAlpha(.14f));
+        g.drawVerticalLine(divider, float(display().getBottom() + 16), float(getHeight() - 16));
+    }
 }
 void DynamicEqEditor::paint(juce::Graphics& g)
 {
-    hifi::chassis(g, getLocalBounds());
-    hifi::screenText(g, "YourRack / DYNAMIC EQ", {28,18,410,30}, 22.f, hifi::ink);
+    const auto rate = displayRate();
+    panel.paint(g, getLocalBounds(), rate, [this, rate](auto& dest) { paintPanel(dest, rate); });
+    if (!g.clipRegionIntersects(display()) && !g.clipRegionIntersects(statusArea())) return;
     const bool prepared = effect.isPrepared();
     const bool morphing = prepared && effect.shapeTransitioning();
     const auto status = effect.processingFailed() ? u("处理未完成") : !prepared ? u("未运行 · 48 kHz 预览")
         : morphing ? u("频段切换中") : u("衰减 ") + juce::String(effect.sourceReductionDb(), 2) + " dB";
-    hifi::screenText(g, status, {440,18,164,30}, 14.f, hifi::accent);
-    hifi::inset(g, {24,64,getWidth()-48,174});
-    const auto p = plot(); const double rate = displayRate(), maximumHz = std::min(20000., std::ceil(.45 * rate) - 1);
+    hifi::screenText(g, status, statusArea(), 14.f, hifi::accent);
+    if (!g.clipRegionIntersects(display())) return;
+    const auto p = plot();
+    const double maximumHz = std::min(20000., std::ceil(.45 * rate) - 1);
     const auto minimum = minimumDb();
-    const auto x = [&](double hz) { return p.getX()+float(std::log(hz/20)/std::log(maximumHz/20))*p.getWidth(); };
-    const auto y = [&](double db) { return p.getY()+float(db/minimum)*p.getHeight(); };
-    for (int db : {0,-6,-12,-18,-24,-30,-36,-42,-48}) if (db >= minimum)
+    const auto y = [&](double db) { return p.getY() + float(db / minimum) * p.getHeight(); };
+    const int step = p.getHeight() * 6.f < -minimum * 18. ? 12 : 6;
+    for (int db = 0; db >= minimum; db -= step)
     {
-        g.setColour(hifi::muted.withAlpha(.15f)); g.drawHorizontalLine(int(y(db)),p.getX(),p.getRight());
-        hifi::screenText(g,juce::String(db),{26,int(y(db))-8,30,16},10.f,hifi::muted);
-    }
-    for (double hz : {20.,100.,1000.,10000.}) if (hz <= maximumHz)
-    {
-        g.setColour(hifi::muted.withAlpha(.12f));g.drawVerticalLine(int(x(hz)),p.getY(),p.getBottom());
-        hifi::screenText(g,hz>=1000?juce::String(hz/1000,0)+"k":juce::String(int(hz)),{int(x(hz))-18,216,38,16},10.f,hifi::muted);
+        g.setColour(hifi::muted.withAlpha(.18f));
+        g.drawHorizontalLine(int(y(db)), p.getX(), p.getRight());
+        hifi::screenText(g, juce::String(db), {20, int(y(db)) - 9, 32, 18}, 12.f,
+                         hifi::muted, juce::Justification::centredRight);
     }
     const double frequency = plain(0), q = plain(1), range = plain(4);
     const bool valid = DynamicEqMorph::validShape(rate,{frequency,q});
@@ -188,7 +250,17 @@ void DynamicEqEditor::paint(juce::Graphics& g)
         g.setColour(colour.withAlpha(.12f));g.strokePath(cache.path,juce::PathStrokeType(5.f));
         g.setColour(colour);g.strokePath(cache.path,juce::PathStrokeType(1.5f));
     };
-    if(valid && g.clipRegionIntersects(p.expanded(10.f).getSmallestIntegerContainer()))
+    const juce::Colour responseColour(0xff6cd2a0);
+    const auto legendY = display().getY() + 5;
+    if (!valid)
+        hifi::screenText(g, u("当前频率超出采样率范围"), {145, legendY, 190, 22}, 13.f, hifi::accent);
+    else if (prepared && !morphing && !effect.processingFailed())
+    {
+        g.setColour(responseColour);
+        g.fillRoundedRectangle(145.f, float(legendY + 10), 18.f, 2.f, 1.f);
+        hifi::screenText(g, u("当前响应"), {171, legendY, 104, 22}, 13.f, responseColour);
+    }
+    if (valid && g.clipRegionIntersects(p.expanded(16.f).getSmallestIntegerContainer()))
     {
         const CurveBasisKey basis{rate, frequency, q};
         if (curveBasisKey != basis)
@@ -203,19 +275,45 @@ void DynamicEqEditor::paint(juce::Graphics& g)
             }
             curveBasisKey = basis;
         }
-        drawCurve(targetCurve,range,plain(7),hifi::accent);
-        if(prepared&&!morphing)drawCurve(appliedCurve,effect.sourceReductionDb(),effect.appliedOutputTrimDb(),juce::Colour(0xff6cd2a0));
+        drawCurve(targetCurve, range, plain(7), hifi::accent);
+        if (prepared && !morphing && !effect.processingFailed())
+            drawCurve(appliedCurve, effect.sourceReductionDb(), effect.appliedOutputTrimDb(), responseColour);
         if (const auto point = curveHandle())
         {
-            g.setColour(hifi::accent.withAlpha(.15f));g.fillEllipse(point->x-9,point->y-9,18,18);
-            g.setColour(hifi::accent);g.drawEllipse(point->x-5,point->y-5,10,10,2.f);
+            const auto damage = juce::Rectangle<float>(32.f, 32.f).withCentre(*point).getSmallestIntegerContainer();
+            const auto pose = hifi::controlPose(*this, handleHover, dragging, -1.f, damage);
+            const auto size = 13.f + 4.f * pose.light - 2.f * pose.press;
+            const auto dot = juce::Rectangle<float>(size, size).withCentre(*point);
+            g.setColour(hifi::accent.withAlpha(.15f + .15f * pose.light));
+            g.fillEllipse(dot.expanded(4.f + pose.press));
+            g.setColour(hifi::base);
+            g.fillEllipse(dot);
+            g.setColour(hifi::accent);
+            g.drawEllipse(dot, 2.f);
+            g.fillEllipse(dot.reduced(4.f));
         }
     }
-    hifi::screenText(g,valid?u("最大范围 / 近似动态响应"):u("当前频率不可用于该采样率"),{28,238,getWidth()-56,20},12.f,hifi::accent);
-    for(std::size_t n=0;n<knobs.size();++n)
-        hifi::screenText(g,u(labels[n]),knobs[n].getBounds().translated(0,-24).withHeight(22),14.f,hifi::ink);
-    hifi::screenText(g,u("左右声道联动 · 不增加前瞻延迟"),{28,420,getWidth()-320,22},12.f,hifi::muted);
-    hifi::screenText(g,u("范围为衰减目标；实际按启动与恢复跟随。静态曲线不表示瞬时峰值保护。"),{28,594,getWidth()-56,20},11.f,hifi::muted);
+}
+void DynamicEqEditor::repaintCurve()
+{
+    repaint(display());
+}
+void DynamicEqEditor::trackHandle(bool hovering)
+{
+    if (handleHover == hovering) return;
+    handleHover = hovering;
+    setMouseCursor(hovering ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::NormalCursor);
+    if (const auto point = curveHandle())
+        repaint(juce::Rectangle<float>(32.f, 32.f).withCentre(*point).getSmallestIntegerContainer());
+}
+void DynamicEqEditor::mouseMove(const juce::MouseEvent& event)
+{
+    const auto handle = curveHandle();
+    trackHandle(handle && event.position.getDistanceFrom(*handle) <= 14.f);
+}
+void DynamicEqEditor::mouseExit(const juce::MouseEvent&)
+{
+    if (!dragging) trackHandle(false);
 }
 void DynamicEqEditor::dragTo(juce::Point<float> point)
 {
@@ -223,7 +321,7 @@ void DynamicEqEditor::dragTo(juce::Point<float> point)
     const double hz=20*std::pow(maximum/20,juce::jlimit(0.,1.,double((point.x-p.getX())/p.getWidth())));
     knobs[0].setValue(hz,juce::sendNotificationSync);
     knobs[4].setValue(juce::jlimit(0.,24.,double((point.y-p.getY())/p.getHeight())*(-minimumDb())+plain(7)),juce::sendNotificationSync);
-    repaint();
+    repaintCurve();
 }
 void DynamicEqEditor::mouseDown(const juce::MouseEvent& event)
 {
@@ -232,14 +330,23 @@ void DynamicEqEditor::mouseDown(const juce::MouseEvent& event)
     const auto handle = curveHandle();
     if (!handle || event.position.getDistanceFrom(*handle) > 14.f) return;
     dragging = true;
+    trackHandle(true);
+    repaint(juce::Rectangle<float>(32.f, 32.f).withCentre(*handle).getSmallestIntegerContainer());
     grabOffset = *handle - event.position;
     for(auto n:{0,4})if(parameters[std::size_t(n)])parameters[std::size_t(n)]->beginChangeGesture();
 }
 void DynamicEqEditor::mouseDrag(const juce::MouseEvent& event){if(dragging)dragTo(event.position + grabOffset);}
-void DynamicEqEditor::mouseUp(const juce::MouseEvent&){endGesture();}
+void DynamicEqEditor::mouseUp(const juce::MouseEvent& event)
+{
+    if (!dragging) return;
+    endGesture();
+    mouseMove(event);
+    repaintCurve();
+}
 void DynamicEqEditor::endGesture()
 {
-    if(!dragging)return;dragging=false;
+    if (!dragging) return;
+    dragging = false;
     for(auto n:{0,4})if(parameters[std::size_t(n)])parameters[std::size_t(n)]->endChangeGesture();
 }
 void DynamicEqEditor::mouseDoubleClick(const juce::MouseEvent& event)
@@ -248,7 +355,7 @@ void DynamicEqEditor::mouseDoubleClick(const juce::MouseEvent& event)
     if (!event.mods.isLeftButtonDown() || !handle || event.position.getDistanceFrom(*handle) > 14.f) return;
     endGesture();for(auto n:{0,1,4})if(auto* parameter=parameters[std::size_t(n)])
     {parameter->beginChangeGesture();parameter->setValueNotifyingHost(parameter->getDefaultValue());parameter->endChangeGesture();}
-    repaint();
+    repaintCurve();
 }
 void DynamicEqEditor::mouseWheelMove(const juce::MouseEvent& event,const juce::MouseWheelDetails& wheel)
 {
@@ -262,7 +369,8 @@ void DynamicEqEditor::mouseWheelMove(const juce::MouseEvent& event,const juce::M
     if (dragging) return;
     if(auto* parameter=parameters[1])parameter->beginChangeGesture();
     knobs[1].setValue(juce::jlimit(.3,8.,double(plain(1))*std::exp(double(wheel.deltaY)*2)),juce::sendNotificationSync);
-    if(auto* parameter=parameters[1])parameter->endChangeGesture();repaint();
+    if (auto* parameter = parameters[1]) parameter->endChangeGesture();
+    repaintCurve();
 }
 void DynamicEqEditor::refreshPeak()
 {
@@ -272,8 +380,10 @@ void DynamicEqEditor::refreshPeak()
     peak.setEnabled(effect.isPrepared() && !effect.processingFailed());
     const auto text = !available ? u("OUT — dBTP") : effect.peakHoldClearPending() ? u("OUT …")
         : value > 0 ? "OUT " + juce::String(20*std::log10(value),2) + " dBTP" : u("OUT −∞ dBTP");
-    peak.setButtonText(text);
-    peak.setColour(juce::TextButton::textColourOffId,available&&value>1?juce::Colour(0xffed7066):hifi::accent);
+    if (peak.getButtonText() != text) peak.setButtonText(text);
+    const auto ink = available && value > 1 ? juce::Colour(0xffed7066) : hifi::accent;
+    if (peak.findColour(juce::TextButton::textColourOffId) != ink)
+        peak.setColour(juce::TextButton::textColourOffId, ink);
 }
 void DynamicEqEditor::showOutputPeakMenu()
 {
@@ -309,7 +419,10 @@ void DynamicEqEditor::showOutputPeakMenu()
 void DynamicEqEditor::refreshDetectorMode()
 {
     const bool dual = effect.settings().detectorMode == 1;
+    if (displayedDetector == dual) return;
+    displayedDetector = dual;
     detector.setEnabled(detectorParameter != nullptr);
+    detector.setToggleState(dual, juce::dontSendNotification);
     detector.setButtonText(u(dual ? "检测 · 双级平滑" : "检测 · 单级"));
     detector.setDescription(detector.getButtonText() + u(" · 已选择的检测设置"));
     detector.setColour(juce::TextButton::textColourOffId, dual ? hifi::accent : hifi::ink);
@@ -326,7 +439,8 @@ void DynamicEqEditor::timerCallback()
     if (displayed != next)
     {
         displayed = next;
-        repaint({24, 14, getWidth() - 48, 246});
+        repaint(statusArea());
+        repaintCurve();
     }
 }
 juce::String DynamicEqEditor::screenshot(const juce::File& file)

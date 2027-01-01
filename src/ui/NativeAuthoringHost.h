@@ -102,13 +102,16 @@ public:
     {
         if (!host || !component.getPeer()) return;
         auto* peer = component.getPeer();
-        const auto origin = peer->getComponent().getLocalPoint(&component, bounds.getPosition());
+        const auto& root = peer->getComponent();
+        // A compact desktop scales the whole rack. Convert both edges into
+        // client coordinates before rounding, including the editor's far edge.
+        const auto area = root.getLocalArea(&component, bounds.toFloat())
+            .getIntersection(root.getLocalBounds().toFloat());
         const double scale = peer->getPlatformScaleFactor();
         // Round shared edges once so adjacent native and JUCE layers meet.
         const auto physical = juce::Rectangle<int>::leftTopRightBottom(
-            juce::roundToInt(origin.x * scale), juce::roundToInt(origin.y * scale),
-            juce::roundToInt((origin.x + bounds.getWidth()) * scale),
-            juce::roundToInt((origin.y + bounds.getHeight()) * scale));
+            juce::roundToInt(area.getX() * scale), juce::roundToInt(area.getY() * scale),
+            juce::roundToInt(area.getRight() * scale), juce::roundToInt(area.getBottom() * scale));
         if (placedBounds && *placedBounds == physical) return;
         if (SetWindowPos(host, nullptr, physical.getX(), physical.getY(), physical.getWidth(), physical.getHeight(),
             SWP_NOACTIVATE | SWP_NOZORDER)) placedBounds = physical;
@@ -169,7 +172,18 @@ public:
         }
         setSlotVisible(true);
     }
-    void show() { cancelWait(); setSlotVisible(true); }
+    void show()
+    {
+        if (ownsSlot()) RemovePropW(host, ("AuraCabinetHome-" + nonce).toWideCharPointer());
+        cancelWait(); setSlotVisible(true);
+    }
+    void parkAtHome()
+    {
+        const bool visible = ownsSlot() && IsWindowVisible(host);
+        hide();
+        if (visible && ownsSlot() && !IsWindowVisible(host))
+            SetPropW(host, ("AuraCabinetHome-" + nonce).toWideCharPointer(), reinterpret_cast<HANDLE>(uintptr_t(1)));
+    }
     void hide() { cancelWait(); setSlotVisible(false); }
 private:
     // Only the UI thread that created the slot can arm or paint it. Keep
@@ -394,7 +408,7 @@ public:
             && SetPropW(reinterpret_cast<HWND>(uintptr_t(surface.hwnd)), ("AuraRackFader-" + nonce).toWideCharPointer(),
                         reinterpret_cast<HANDLE>(key));
     }
-    // A detour to the meter may keep exactly the last accepted native peer.
+    // A meter detour or quick fold may keep exactly the last accepted native peer.
     // The worker still acknowledges an ordinary close with an empty surface.
     static juce::String inspectionKey(const juce::String& token)
     { return "AuraRackInspect-" + token; }
@@ -406,6 +420,13 @@ public:
     }
     bool holdsInspection() const noexcept { return inspectionChild != 0; }
     uint64_t heldInspectionChild() const noexcept { return inspectionChild; }
+    bool parkedChildReady(uint64_t child, DWORD pid) const
+    {
+        const auto window = reinterpret_cast<HWND>(uintptr_t(child));
+        return child && child == inspectionChild && ownsSlot() && acceptsChild(child, pid)
+            && GetPropW(host, inspectionKey(nonce).toWideCharPointer()) == window
+            && !IsWindowEnabled(window) && !(GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE);
+    }
     void endInspection()
     {
         if (!holdsInspection()) return;
@@ -432,6 +453,7 @@ public:
             {
                 RemovePropW(host, ("AuraCabinetNavigate-" + nonce).toWideCharPointer());
                 RemovePropW(host, ("AuraCabinetUserSave-" + nonce).toWideCharPointer());
+                RemovePropW(host, ("AuraCabinetHome-" + nonce).toWideCharPointer());
                 RemovePropW(host, ("AuraCabinetParkedApply-" + nonce).toWideCharPointer());
                 RemovePropW(host, ("AuraCabinetParkedApplyResult-" + nonce).toWideCharPointer());
                 RemovePropW(host, property.toWideCharPointer()); DestroyWindow(host);

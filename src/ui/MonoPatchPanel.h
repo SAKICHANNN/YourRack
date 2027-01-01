@@ -179,7 +179,9 @@ public:
     bool animationTimerRunning() const noexcept { return isTimerRunning(); }
     void setCableDropLimit(float pixels)
     {
-        cableDropLimit = std::isfinite(pixels) ? pixels : -1.f;
+        const auto next = std::isfinite(pixels) ? pixels : -1.f;
+        if (cableDropLimit == next) return;
+        cableDropLimit = next;
         for (auto& view : cableViews) if (view.from >= 0 && view.to >= 0)
         { view.slack = view.targetSlack = restingSlack(view); view.velocity = 0; view.motionFrames = 18; }
         gravityMoving = false;
@@ -758,6 +760,14 @@ public:
             }
         }
         if (!revealArrows.isEmpty()) { g.setColour(hifi::copper); g.fillPath(revealArrows); }
+        bool nativeJacks = false;
+       #if JUCE_WINDOWS
+        if (excludeChassis && !g.getInternalContext().isVectorDevice())
+        {
+            const auto type = g.getInternalContext().getPreferredImageTypeForTemporaryImages();
+            nativeJacks = type && type->getTypeID() == juce::NativeImageType{}.getTypeID();
+        }
+       #endif
         for (size_t i = 0; i < sockets.size(); ++i)
         {
             const auto& socket = sockets[i];
@@ -781,14 +791,15 @@ public:
                 && (target == int(i) || (stereoGesture && pairedGeometry(target) && socketPartners[size_t(target)] == int(i)));
             const bool seated = count > 0 && !lifted && !replacing;
             const int channel = paired ? 2 : socket.channel;
-            const bool stamped = !fineDetail && navigationPaintMode && excludeChassis && (seated || count == 0)
-                && paintMovingConnector(g, point, channel, seated);
-            if (fineDetail) hifi::audioJack(g, point, 6, count > 0);
-            else if (!stamped)
+            const bool stamped = (seated || count == 0)
+                && (nativeJacks || (!fineDetail && navigationPaintMode && excludeChassis))
+                && paintConnector(g, point, channel, seated, fineDetail, nativeJacks);
+            if (!stamped)
             {
-                paintMovingJack(g, point, count > 0);
+                if (fineDetail) hifi::audioJack(g, point, 6, count > 0);
+                else paintMovingJack(g, point, count > 0);
+                if (seated) plug(g, point, channel, true, fineDetail);
             }
-            if (seated && !stamped) plug(g, point, channel, true, fineDetail);
             if (!excludeChassis && stereoBundling) paintSocketLegend(g, socket, point, paired);
             if (socket.output && count > 1)
             {
@@ -1137,8 +1148,10 @@ private:
         const auto font=g.getCurrentFont();
         const auto direct=[&]{hifi::glowText(g,text,box,font,hifi::copper,juce::Justification::centred);};
         auto& context = g.getInternalContext();
+        const float scale = context.getPhysicalPixelScaleFactor();
+        const bool projectedScale = scale == 1.25f || scale == 1.5f || scale == 1.75f || scale == 2.f;
         if ((navigationPaintMode || excludeChassis) && !context.isVectorDevice()
-            && context.getPhysicalPixelScaleFactor() == 1.5f && box.getWidth() == 10 && box.getHeight() == 10)
+            && projectedScale && box.getWidth() == 10 && box.getHeight() == 10)
         {
             // Keep glowText's clipped-pass colour for stationary node legends.
             if (!navigationPaintMode && !g.clipRegionIntersects(box.expanded(1)))
@@ -1252,22 +1265,34 @@ private:
         if (!seated) { g.setColour(juce::Colours::black.withAlpha(.4f)); g.fillRect(x - 4.6f, y + 8.f, 9.2f, .7f); }
     }
     std::array<juce::Image, 3> movingConnectors;
-    bool paintMovingConnector(juce::Graphics& g, juce::Point<float> point, int channel, bool seated)
+    std::array<juce::Image, 6> nativeConnectors;
+    bool paintConnector(juce::Graphics& g, juce::Point<float> point, int channel, bool seated,
+                        bool fineDetail, bool native)
     {
         constexpr int density = 3;
         auto& context = g.getInternalContext();
-        if (context.isVectorDevice() || context.getPhysicalPixelScaleFactor() > density) return false;
-        // Seated stereo and left plugs share the same band. The small stamp
-        // holds only material ink; the socket position and occlusion stay live.
-        auto& image = movingConnectors[seated ? size_t(channel == 1) : 2];
+        const auto scale = context.getPhysicalPixelScaleFactor();
+        if (context.isVectorDevice() || !std::isfinite(scale) || scale <= 0.f || scale > density) return false;
+        // Only the nickel ring and the seated plug are fixed. The point,
+        // shadows cast by other units, cable and interaction remain live.
+        // Seated stereo and left plugs share the same colour band.
+        const size_t index = seated ? size_t(channel == 1) : 2;
+        auto& image = native ? nativeConnectors[index + (fineDetail ? 3 : 0)] : movingConnectors[index];
         if (!image.isValid())
         {
-            image = juce::Image(juce::Image::ARGB, 24 * density, 24 * density, true, juce::SoftwareImageType());
+            juce::Image stamp(juce::Image::ARGB, 24 * density, 24 * density, true, juce::SoftwareImageType{});
+            if (!stamp.isValid()) return false;
+            {
+                juce::Graphics ink(stamp);
+                ink.addTransform(juce::AffineTransform::scale(float(density)));
+                if (fineDetail) hifi::audioJack(ink, {12, 12}, 6, seated);
+                else paintMovingJack(ink, {12, 12}, seated);
+                if (seated) plug(ink, {12, 12}, channel, true, fineDetail);
+            }
+            // Close the CPU writer before uploading. Keep JUCE's native
+            // backup so display changes and device loss can recover.
+            image = native ? juce::NativeImageType{}.convert(stamp) : std::move(stamp);
             if (!image.isValid()) return false;
-            juce::Graphics ink(image);
-            ink.addTransform(juce::AffineTransform::scale(float(density)));
-            paintMovingJack(ink, {12, 12}, seated);
-            if (seated) plug(ink, {12, 12}, channel, true, false);
         }
         g.setOpacity(1.f);
         g.drawImageTransformed(image, juce::AffineTransform::scale(1.f / density).translated(point.x - 12, point.y - 12));

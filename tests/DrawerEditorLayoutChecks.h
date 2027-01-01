@@ -45,6 +45,18 @@ inline juce::var drawerEditorLayoutChecks(const juce::File& directory)
     IntuitiveEditor panel(effect);
     const auto get = [&](const juce::String& id) { return find(find, panel, id); };
     const auto& descriptors = IntuitiveKernel::descriptors();
+    panel.setSize(980, 480);
+    const auto dailyKey = [&](const char* id, bool visible)
+    {
+        auto* key = get(id);
+        return key && key->isVisible() == visible;
+    };
+    check("a neutral listening surface has search, the listening key and a single comparison entry",
+        dailyKey("voicingSearch", true) && dailyKey("voicingBrowse", true) && dailyKey("voicingComparisonTools", true)
+        && dailyKey("voicingNeutral", false) && dailyKey("voicingReview", false) && dailyKey("voicingResults", false)
+        && dailyKey("voicingDifferences", false) && dailyKey("voicingCompareCopy", false)
+        && dailyKey("voicingCompareA", false) && dailyKey("voicingCompareB", false)
+        && panel.screenshot(directory.getChildFile("intuitive-first.png")).isEmpty());
     for (size_t i = 0; i < descriptors.size(); ++i) effect.setParameterPlain(descriptors[i].id, float(int(i % 7) - 3) * .1f);
     juce::MemoryBlock beforeLayout; effect.getStateInformation(beforeLayout);
     double shortestTravel = 1.e9;
@@ -183,7 +195,7 @@ inline juce::var drawerEditorLayoutChecks(const juce::File& directory)
     }
     bankA = IntuitiveKernel::canonical(bankA); bankB = IntuitiveKernel::canonical(bankB);
     for (size_t i = 0; i < bankA.size(); ++i) effect.setParameterPlain(descriptors[i].id, bankA[i]);
-    bool comparison = clickButton("voicingCompareB");
+    bool comparison = clickButton("voicingComparisonTools") && clickButton("voicingCompareB");
     for (size_t i = 0; i < bankB.size(); ++i) effect.setParameterPlain(descriptors[i].id, bankB[i]);
     comparison &= clickButton("voicingCompareA") && effect.settings() == bankA;
     comparison &= clickButton("voicingCompareCopy") && clickButton("voicingCompareB") && effect.settings() == bankA;
@@ -201,10 +213,11 @@ inline juce::var drawerEditorLayoutChecks(const juce::File& directory)
             && juce::Point<int>(generic.getWidth(), generic.getHeight()) == size
             && juce::Point<int>(lv2.getWidth(), lv2.getHeight()) == size);
     }
-    Builtin trim("Trim"); BuiltinEditor fixed(trim); const auto fixedBounds = fixed.getBounds();
+    Builtin trim("Trim"); BuiltinEditor level(trim);
     juce::Component vendor; vendor.setSize(1379, 811); const auto vendorBounds = vendor.getBounds();
-    check("fixed builtin and unknown vendor geometry remain outside responsive opt-in", !NativeEditorViewport::fitOwnedEditor(fixed, {800, 350}, 12)
-        && fixed.getBounds() == fixedBounds && !NativeEditorViewport::fitOwnedEditor(vendor, {800, 350}, 12) && vendor.getBounds() == vendorBounds);
+    check("the gain face fills its bay and unknown vendors remain outside responsive opt-in",
+        NativeEditorViewport::fitOwnedEditor(level, {800, 350}, 12) && level.getBounds() == juce::Rectangle<int>(0, 0, 800, 350)
+        && !NativeEditorViewport::fitOwnedEditor(vendor, {800, 350}, 12) && vendor.getBounds() == vendorBounds);
     check("undersized drawers retain readable owned minimums and scroll fallback", NativeEditorViewport::fitOwnedEditor(panel, {600, 250}, 12)
         && panel.getWidth() == 800 && panel.getHeight() == 350);
     // The stopped machine has a moving board. The live surface uses the

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <array>
 #include "MasterDial.h"
+#include "ControlMotion.h"
 #include "PixelDisplay.h"
 #include "TextGlow.h"
 #include "Appearance.h"
@@ -128,20 +129,46 @@ inline void textureFill(juce::Graphics& g, const juce::Image& tile, juce::Rectan
     g.setOpacity(opacity); g.fillRect(area);
 }
 // A softbox seen in a polished coat: hard upper boundary, falling off downward and to the right.
-// Built from thin vertical slices so the fade has no drawn right edge.
+// A fixed optical field keeps the fade continuous at any cabinet width.
 inline void softboxReflection(juce::Graphics& g, juce::Rectangle<float> area, juce::Colour lamp, float peak)
 {
-    if (area.getWidth() < 2 || area.getHeight() < 1) return;
-    constexpr int slices = 48;
-    const float sw = area.getWidth() / float(slices);
-    for (int i = 0; i < slices; ++i)
+    if (area.getWidth() < 2 || area.getHeight() < 1 || peak <= 0.f
+        || !g.clipRegionIntersects(area.getSmallestIntegerContainer())) return;
+    // The same two falloffs at every scale. One filtered mask avoids
+    // both thin seams and 48 gradient brush creations per reflection.
+    static const auto coverage = []
     {
-        const float t = (float(i) + .5f) / float(slices);
-        const float a = peak * std::pow(1.0f - t, 1.6f) * (t < .04f ? .75f + 6.0f * t : 1.0f);
-        juce::ColourGradient fall(lamp.withAlpha(a), 0, area.getY(), lamp.withAlpha(0.0f), 0, area.getBottom(), false);
-        fall.addColour(.18, lamp.withAlpha(a * .72f));
-        g.setGradientFill(fall); g.fillRect(area.getX() + sw * float(i), area.getY(), sw + .02f, area.getHeight());
+        constexpr int width = 96, height = 96;
+        juce::Image mask(juce::Image::SingleChannel, width, height, true, juce::SoftwareImageType{});
+        if (!mask.isValid()) return mask;
+        juce::Image::BitmapData pixels(mask, juce::Image::BitmapData::writeOnly);
+        for (int x = 0; x < width; ++x)
+        {
+            const float t = (float(x) + .5f) / width;
+            const float a = std::pow(1.f - t, 1.6f) * (t < .04f ? .75f + 6.f * t : 1.f);
+            for (int y = 0; y < height; ++y)
+            {
+                const float d = (float(y) + .5f) / height;
+                const float k = d < .18f ? 1.f - d * (.28f / .18f) : .72f * ((1.f - d) / .82f);
+                *pixels.getPixelPointer(x, y) = juce::uint8(juce::roundToInt(a * k * 255.f));
+            }
+        }
+        return mask;
+    }();
+    if (!coverage.isValid()) return;
+    const auto* mask = &coverage;
+   #if JUCE_WINDOWS
+    const auto backend = g.getInternalContext().getPreferredImageTypeForTemporaryImages();
+    if (backend && backend->getTypeID() == juce::NativeImageType{}.getTypeID())
+    {
+        static const auto native = juce::NativeImageType{}.convert(coverage);
+        if (native.isValid()) mask = &native;
     }
+   #endif
+    juce::Graphics::ScopedSaveState saved(g);
+    g.setImageResamplingQuality(juce::Graphics::mediumResamplingQuality);
+    g.setColour(lamp.withAlpha(peak));
+    g.drawImage(*mask, area, juce::RectanglePlacement::stretchToFit, true);
 }
 // One fixed environment source, filtered by finish roughness. Original procedural
 // field; three immutable 256x128 masks, no per-paint pixel work or growing cache.
@@ -202,69 +229,76 @@ inline void cabinetReflection(juce::Graphics& g, juce::Rectangle<float> area, in
 inline void machineFaceLight(juce::Graphics& g, juce::Rectangle<float> face, int finish)
 {
     if (face.isEmpty()) return;
-    static const std::array<juce::Image, 3> images = []
+    // Generate only the finish that is actually installed. A cold
+    // settings page has no need for two other reflection maps.
+    const auto make = [](int f)
     {
-        std::array<juce::Image, 3> result;
+        juce::Image result(juce::Image::ARGB, 256, 128, true);
+        if (!result.isValid()) return result;
+        juce::Image::BitmapData px(result, juce::Image::BitmapData::writeOnly);
         auto smooth = [](float a, float b, float x)
         { const float t = juce::jlimit(0.0f, 1.0f, (x-a)/(b-a)); return t*t*(3.0f-2.0f*t); };
-        for (int f = 0; f < 3; ++f)
-        {
-            result[size_t(f)] = juce::Image(juce::Image::ARGB, 256, 128, true);
-            juce::Image::BitmapData px(result[size_t(f)], juce::Image::BitmapData::writeOnly);
-            const juce::Colour lamp(f == 1 ? 0xfffff5e2 : f == 2 ? 0xfff3f2ec : 0xfff6f8fa);
-            const juce::Colour away(f == 1 ? 0xff2b2115 : f == 2 ? 0xff1d1e1c : 0xff181c20);
-            for (int y = 0; y < 128; ++y)
-                for (int x = 0; x < 256; ++x)
+        const juce::Colour lamp(f == 1 ? 0xfffff5e2 : f == 2 ? 0xfff3f2ec : 0xfff6f8fa);
+        const juce::Colour away(f == 1 ? 0xff2b2115 : f == 2 ? 0xff1d1e1c : 0xff181c20);
+        for (int y = 0; y < 128; ++y)
+            for (int x = 0; x < 256; ++x)
+            {
+                const float u = float(x)/255.0f, v = float(y)/127.0f;
+                float lift, shade;
+                if (f == 0)
                 {
-                    const float u = float(x)/255.0f, v = float(y)/127.0f;
-                    float lift, shade;
-                    if (f == 0)
-                    {
-                        // Satin hairline: the source smeared across the brushing into one raked
-                        // column with a smooth skirt; the far side turns away.
-                        const float c = .30f - .06f*v;
-                        const float core = (u-c)/.075f, skirt = (u-c)/.28f;
-                        lift = (.28f*std::exp(-core*core) + .10f*std::exp(-skirt*skirt))
-                             * (.72f + .28f*std::exp(-v*1.6f));
-                        shade = .085f*smooth(.48f,1.0f,u)*(.55f+.45f*v) + .035f*smooth(.55f,1.0f,v);
-                    }
-                    else if (f == 1)
-                    {
-                        // Smooth coated champagne: a defined window image with a crisp raked
-                        // top edge and long fall, higher contrast to the shaded right.
-                        const float top = .05f + .06f*u, below = juce::jmax(0.0f, v-top);
-                        const float window = smooth(top-.012f,top+.012f,v) * smooth(.035f,.085f,u)
-                                           * (1.0f-smooth(.30f,.42f,u)) * std::exp(-std::pow(below/.50f,1.4f));
-                        const float halo = (u-.22f)/.32f;
-                        lift = .27f*window + .05f*std::exp(-halo*halo);
-                        shade = .09f*smooth(.50f,1.0f,u)*(.6f+.4f*v) + .035f*smooth(.6f,1.0f,v);
-                    }
-                    else
-                    {
-                        // Blasted pewter: no image of the source, only a broad diffuse tonal roll.
-                        const float t = .58f*u + .42f*v, k = t/.40f;
-                        lift = .15f*std::exp(-k*k);
-                        shade = .08f*smooth(.40f,1.0f,t);
-                    }
-                    const float s = juce::jlimit(-.12f, .40f, lift - shade);
-                    px.setPixelColour(x, y, (s >= 0 ? lamp : away).withAlpha(std::abs(s)));
+                    // Satin hairline: the source smeared across the brushing into one raked
+                    // column with a smooth skirt; the far side turns away.
+                    const float c = .30f - .06f*v;
+                    const float core = (u-c)/.075f, skirt = (u-c)/.28f;
+                    lift = (.28f*std::exp(-core*core) + .10f*std::exp(-skirt*skirt))
+                         * (.72f + .28f*std::exp(-v*1.6f));
+                    shade = .085f*smooth(.48f,1.0f,u)*(.55f+.45f*v) + .035f*smooth(.55f,1.0f,v);
                 }
-        }
+                else if (f == 1)
+                {
+                    // Smooth coated champagne: a defined window image with a crisp raked
+                    // top edge and long fall, higher contrast to the shaded right.
+                    const float top = .05f + .06f*u, below = juce::jmax(0.0f, v-top);
+                    const float window = smooth(top-.012f,top+.012f,v) * smooth(.035f,.085f,u)
+                                       * (1.0f-smooth(.30f,.42f,u)) * std::exp(-std::pow(below/.50f,1.4f));
+                    const float halo = (u-.22f)/.32f;
+                    lift = .27f*window + .05f*std::exp(-halo*halo);
+                    shade = .09f*smooth(.50f,1.0f,u)*(.6f+.4f*v) + .035f*smooth(.6f,1.0f,v);
+                }
+                else
+                {
+                    // Blasted pewter: no image of the source, only a broad diffuse tonal roll.
+                    const float t = .58f*u + .42f*v, k = t/.40f;
+                    lift = .15f*std::exp(-k*k);
+                    shade = .08f*smooth(.40f,1.0f,t);
+                }
+                const float s = juce::jlimit(-.12f, .40f, lift - shade);
+                px.setPixelColour(x, y, (s >= 0 ? lamp : away).withAlpha(std::abs(s)));
+            }
         return result;
+    };
+    const auto& layer = [&]() -> const juce::Image&
+    {
+        if (finish == 1) { static const auto warm = make(1); return warm; }
+        if (finish >= 2) { static const auto pewter = make(2); return pewter; }
+        static const auto satin = make(0);
+        return satin;
     }();
+    if (!layer.isValid()) return;
     juce::Graphics::ScopedSaveState saved(g);
     g.setImageResamplingQuality(juce::Graphics::highResamplingQuality);
     g.setOpacity(1.0f);
-    g.drawImage(images[size_t(juce::jlimit(0, 2, finish))], face);
+    g.drawImage(layer, face);
 }
 
 }
 // Mirror-varnished walnut side. Original procedural veneer (no photograph or brand asset),
 // built once: dark figured heartwood with pores along the grain. Depth comes from a thick
 // amber coat over the wood and a crisp softbox reflection in that coat, not from lightening the wood.
-inline void cabinetSide(juce::Graphics& g, juce::Rectangle<int> box)
+inline void cabinetSideForFinish(juce::Graphics& g, juce::Rectangle<int> box, Skin finish)
 {
-    if (modern())
+    if (finish == Skin::modern)
     {
         // Midnight ceramic-glass cheek: flat and cool, one pale glass edge on the lit side.
         if (box.isEmpty()) return;
@@ -281,7 +315,7 @@ inline void cabinetSide(juce::Graphics& g, juce::Rectangle<int> box)
         g.setColour(juce::Colours::black.withAlpha(.7f)); g.fillRect(r.getRight() - 2, r.getY(), 2.0f, r.getHeight());
         return;
     }
-    if (titanium())
+    if (finish == Skin::titanium)
     {
         const auto r = box.toFloat();
         juce::Graphics::ScopedSaveState saved(g); g.reduceClipRegion(box);
@@ -365,6 +399,10 @@ inline void cabinetSide(juce::Graphics& g, juce::Rectangle<int> box)
     g.setGradientFill(juce::ColourGradient(lamp.withAlpha(.16f), r.getX(), 0,
         juce::Colours::transparentWhite, r.getX() + juce::jmin(3.0f, r.getWidth() * .15f), 0, false));
     g.fillRect(r.withWidth(juce::jmin(3.0f, r.getWidth() * .15f)));
+}
+inline void cabinetSide(juce::Graphics& g, juce::Rectangle<int> box)
+{
+    cabinetSideForFinish(g, box, currentSkin());
 }
 // Turned aluminium: angular softbox reflections and concentric tool marks.
 // The light stays fixed as the control moves; only its real pointer rotates.
@@ -713,7 +751,7 @@ inline void rackFace(juce::Graphics& g, juce::Rectangle<int> box, RackRole role)
 }
 // Dark enamel control fascia with warm anodized header. Deterministic; intended to be
 // painted once into a 2x cached juce::Image and blitted in paint().
-inline void controlFascia (juce::Graphics& g, juce::Rectangle<int> area, bool warm)
+inline void controlFascia (juce::Graphics& g, juce::Rectangle<int> area, bool warm, float headerHeight = 0.f)
 {
     using juce::Colour;
     juce::Graphics::ScopedSaveState saved(g); g.reduceClipRegion(area);
@@ -749,7 +787,8 @@ inline void controlFascia (juce::Graphics& g, juce::Rectangle<int> area, bool wa
     }
 
     // Neutral bead-blasted aluminium header; existing dimensions end above the measurement well.
-    const float hh = juce::jmin(body.getHeight(), juce::jlimit (40.0f, 84.0f, body.getHeight() * 0.22f));
+    const float hh = juce::jmin(body.getHeight(), headerHeight > 0.f ? headerHeight
+        : juce::jlimit (40.0f, 84.0f, body.getHeight() * 0.22f));
     const auto head = body.withHeight (hh);
     juce::Path hp;
     hp.addRoundedRectangle (head.getX(), head.getY(), head.getWidth(), head.getHeight(), br, br, true, true, false, false);
@@ -848,7 +887,6 @@ inline MachineFinish machineFinish(const juce::String& builtin)
 inline void machineShell(juce::Graphics& g, juce::Rectangle<int> box, MachineFinish finish = MachineFinish::aluminium, float faceHeight = 72)
 {
     if (box.getWidth() < 100 || box.getHeight() < 100) return;
-    const auto& hairline = detail::brushTile();
     const auto& beads = detail::beadTile();
     juce::Graphics::ScopedSaveState saved(g); g.reduceClipRegion(box); g.setOpacity(1.0f);
     const auto r = box.toFloat();
@@ -948,7 +986,7 @@ inline void machineShell(juce::Graphics& g, juce::Rectangle<int> box, MachineFin
             detail::textureFill(g, beads, face.translated(.5f, .5f), .16f);
         }
         else
-            detail::textureFill(g, hairline, face, warm ? .45f : .52f);
+            detail::textureFill(g, detail::brushTile(), face, warm ? .45f : .52f);
         // One finish-specific response to the upper-left source; it also carries the
         // right-hand and low-plane falloff, so no separate shade passes follow.
         detail::machineFaceLight(g, face, titanium() ? 0 : blasted ? 2 : warm ? 1 : 0);
@@ -1295,6 +1333,7 @@ inline void peakMeter(juce::Graphics& g, juce::Rectangle<int> box, float peak, b
 class LookAndFeel : public juce::LookAndFeel_V4
 {
 public:
+    ControlMotion motion;
     LookAndFeel()
     {
         setColour(juce::ComboBox::backgroundColourId, base);
@@ -1373,9 +1412,9 @@ public:
             g.drawRect(display.getLocalBounds()); return;
         }
         g.fillAll(display.findColour(juce::Label::backgroundColourId));
-        // A parameter sweep changes digits on every step, including when a
-        // target is dragged on its curve instead of on the knob itself. Keep
-        // their mask in CPU memory so pixel access needs no GPU readback.
+        // Selectors and static readouts also build their dot coverage
+        // from pixels. Keep all intermediate glyphs on the CPU to avoid
+        // stalling the first frame of a page on a Direct2D readback.
         const juce::Component* selector = dynamic_cast<const juce::ComboBox*>(parent);
         if (!selector && display.getComponentID() == "machine-current-name") selector = &display;
         if (selector)
@@ -1383,18 +1422,22 @@ public:
             const auto& props = selector->getProperties();
             if (const auto* name = props.getVarPointer("auraMachineName"); name && name->isString() && name->toString().isNotEmpty())
             {
-                machineReadout(g, display.getBorderSize().subtractedFrom(display.getLocalBounds()),
-                               name->toString(), props["auraMachinePath"].toString());
+                const bool numbered = bool(props["auraEffectKey"]);
+                const bool off = numbered && bool(props["auraEffectKeyOff"]);
+                // Joined keys have a verified two-digit ordinal. Keep their name
+                // in the same place when that effect is temporarily switched off.
+                const auto title = off ? juce::String::fromUTF8("关") + name->toString().substring(2) : name->toString();
+                machineReadout(g, display.getBorderSize().subtractedFrom(display.getLocalBounds()), title,
+                               numbered ? juce::String() : props["auraMachinePath"].toString(), off ? muted : ink);
                 return;
             }
         }
         // The active input stays legible when its selector is locked.
         const bool lockedInput = selector && !display.isEnabled() && bool(selector->getProperties()["auraLiveInput"]);
-        const bool movingDigits = slider != nullptr || display.getComponentID() == "monitor-master-number";
         screenText(g, display.getText(), display.getBorderSize().subtractedFrom(display.getLocalBounds()),
                    display.getFont().getHeight(), display.findColour(juce::Label::textColourId)
                        .withMultipliedAlpha(display.isEnabled() ? 1.0f : lockedInput ? .94f : .62f),
-                   display.getJustificationType(), 2, movingDigits);
+                   display.getJustificationType(), 2);
         g.setColour(display.findColour(juce::Label::outlineColourId)); g.drawRect(display.getLocalBounds());
     }
     static juce::Rectangle<float> powerKey(juce::Rectangle<float> local)
@@ -1404,7 +1447,7 @@ public:
         return juce::Rectangle<float>(side, side).withCentre({r.getX() + 7 + side * .5f, r.getCentreY()});
     }
     // Roles describe existing apparatus, never infer function from translated button text.
-    static bool drawApparatus(juce::Graphics& g, juce::Button& button, bool over, bool down)
+    bool drawApparatus(juce::Graphics& g, juce::Button& button, bool over, bool down)
     {
         const auto role = button.getProperties()["auraButtonRole"].toString();
         if (role != "reference" && role != "power" && role != "wiring" && role != "restore" && role != "mute" && role != "preset") return false;
@@ -1412,13 +1455,18 @@ public:
         const auto r = bounds.reduced(2);
         if (r.getWidth() < 8 || r.getHeight() < 8) return true;
         const bool en = button.isEnabled(), on = button.getToggleState();
+        const bool reference = role == "reference";
+        const bool known = reference && bool(button.getProperties()["auraReferenceKnown"]);
+        const bool held = known && down && en && button.getProperties()["auraReferenceDrag"].isInt();
+        // Only confirmed detents travel. The lamp always follows the worker.
+        auto pose = reference ? ControlMotion::Pose{} : motion.read(button, over, down);
         const float cy = r.getCentreY();
         juce::Graphics::ScopedSaveState saved(g); g.reduceClipRegion(button.getLocalBounds());
         if (role == "preset")
         {
             // A tone cartridge seated in a dark slot; the entire existing menu button is clickable.
             inset(g, button.getLocalBounds().reduced(1));
-            const auto card = r.reduced(3).withTrimmedBottom(down ? 0.0f : 2.0f);
+            const auto card = r.reduced(3).withTrimmedBottom(2.f * (1.f - pose.press));
             const bool suggested = en && button.isColourSpecified(juce::TextButton::buttonColourId);
             const auto tone = button.findColour(juce::TextButton::buttonColourId);
             const auto top = suggested ? tone.brighter(.08f) : juce::Colour(en ? 0xff555044 : 0xff3b3931);
@@ -1437,7 +1485,6 @@ public:
         else if (role == "reference")
         {
             const auto control = bounds.reduced(5, 2);
-            const bool known = bool(button.getProperties()["auraReferenceKnown"]);
             const float zone = juce::jmin(36.0f, control.getWidth() * .28f);
             const float w = juce::jlimit(44.0f, 56.0f, control.getWidth() - 2 * zone - 8);
             const auto slot = juce::Rectangle<float>(w, juce::jmin(22.0f, control.getHeight() - 6))
@@ -1448,12 +1495,15 @@ public:
             // One latching toggle, not two keys. Lamps never follow mouse travel
             // or command availability; they follow the confirmed worker source.
             const auto& drag = button.getProperties()["auraReferenceDrag"];
-            const float t = !known ? .5f : down && en && drag.isInt()
+            const float position = !known ? -1.f : held
                 ? juce::jlimit(0.f, 1.f, .5f + (float(int(drag)) - slot.getCentreX()) * 2.f / slot.getWidth())
-                : (on ? 1.f : 0.f);
+                : on ? 1.f : 0.f;
+            // A release starts at the actual drag point, even if the request is rejected.
+            pose = motion.read(button, over, down, position, held || !known);
+            const float t = known ? pose.position : .5f;
             const float bx = slot.getX() + slot.getWidth() * (.25f + .5f * t);
             const auto cap = juce::Rectangle<float>(24.0f, juce::jmin(18.0f, slot.getHeight() - 2))
-                .withCentre({bx, slot.getCentreY() + (down && en ? 1.0f : -1.0f)});
+                .withCentre({bx, slot.getCentreY() + 2.f * pose.press - 1.f});
             g.setColour(juce::Colours::black.withAlpha(.65f)); g.fillRoundedRectangle(cap.translated(0, 2), 4);
             g.setGradientFill(juce::ColourGradient(juce::Colour(en ? 0xffe0d5bf : 0xff969184), cap.getX(), cap.getY(),
                 juce::Colour(en ? 0xff817660 : 0xff615d52), cap.getRight(), cap.getBottom(), false));
@@ -1495,8 +1545,9 @@ public:
             // the transport switch that starts or stops the audio engine.
             const auto frame = r.withSizeKeepingCentre(r.getWidth(), juce::jmin(42.f, r.getHeight()));
             inset(g, frame.toNearestInt());
-            const auto cap = frame.reduced(2.5f).withTrimmedBottom(2.f).translated(0.f, down ? 2.f : 0.f);
-            const auto upper = juce::Colour(en ? (over ? 0xff80593b : 0xff694933) : 0xff443e37);
+            const auto cap = frame.reduced(2.5f).withTrimmedBottom(2.f).translated(0.f, 2.f * pose.press);
+            const auto upper = en ? juce::Colour(0xff694933).interpolatedWith(juce::Colour(0xff956442), pose.light)
+                                  : juce::Colour(0xff443e37);
             const auto lower = juce::Colour(en ? 0xff36271e : 0xff2b2926);
             g.setGradientFill(juce::ColourGradient(down ? lower : upper, 0, cap.getY(),
                 down ? upper : lower, 0, cap.getBottom(), false));
@@ -1538,7 +1589,7 @@ public:
             g.fillEllipse(collar);
             g.setColour(juce::Colour(0xff2a2823)); g.drawEllipse(collar, .8f);
             g.setColour(juce::Colour(0xff080807)); g.fillEllipse(key.expanded(1));
-            const auto cap = key.reduced(1.5f).translated(0, down ? 1.5f : active ? .8f : 0.0f);
+            const auto cap = key.reduced(1.5f).translated(0, active ? .8f + .7f * pose.press : 1.5f * pose.press);
             g.setGradientFill(juce::ColourGradient(juce::Colour(en ? 0xff4a483f : 0xff33322c), 0, cap.getY(),
                 juce::Colour(0xff1b1a16), 0, cap.getBottom(), false));
             g.fillEllipse(cap);
@@ -1561,7 +1612,7 @@ public:
                 g.setColour(accent.withAlpha(en ? .25f : .12f)); g.drawEllipse(key.expanded(1), 1);
             }
             else inset(g, key.expanded(2).toNearestInt());
-            const auto cap = key.reduced(2).translated(0, down ? 1.5f : active ? .8f : 0);
+            const auto cap = key.reduced(2).translated(0, active ? .8f + .7f * pose.press : 1.5f * pose.press);
             g.setGradientFill(juce::ColourGradient(juce::Colour(en ? 0xff58554a : 0xff38372f), 0, cap.getY(),
                 juce::Colour(0xff23221c), 0, cap.getBottom(), false));
             if (role == "power") g.fillEllipse(cap); else g.fillRoundedRectangle(cap, 2);
@@ -1573,9 +1624,9 @@ public:
             }
             else g.drawLine(cap.getX() + 5, cy, cap.getRight() - 5, cy, 2);
         }
-        if (en && over)
+        if (en && pose.light > 0.f)
         {
-            g.setColour(accent.withAlpha(.13f));
+            g.setColour(accent.withAlpha(.25f * pose.light));
             if (role == "power") g.drawEllipse(powerKey(bounds).expanded(6.5f), .8f);
             else g.drawRoundedRectangle(r, 3, .8f);
         }
@@ -1593,7 +1644,7 @@ public:
         {
             g.setFont(getTextButtonFont(button, button.getHeight()));
             const auto area = button.getLocalBounds().withTrimmedLeft(32).withTrimmedRight(role == "restore" ? 10 : 23)
-                .translated(0, down ? 1 : -1);
+                .translated(0, juce::roundToInt(2.f * motion.read(button, over, down).press) - 1);
             glowFittedText(g, button.getButtonText(), area, button.isEnabled() ? juce::Colour(0xffffedcf) : muted,
                 juce::Justification::centred, 1, .78f);
             return;
@@ -1721,7 +1772,9 @@ public:
         }
         const float depth = 2.0f;
         // Pressed sinks the cap onto its skirt; a latched toggle rests partway down.
-        const float sink = down ? depth - .5f : latched ? (workspace ? 1.5f : .75f) : 0.0f;
+        const auto pose = motion.read(button, over, down);
+        const float rest = latched ? (workspace ? 1.5f : .75f) : -.55f * pose.light;
+        const float sink = rest + (depth - .5f - rest) * pose.press;
         const auto cap = r.withTrimmedBottom(depth).translated(0, sink);
         // Line insets never cross on narrow keys.
         const float edge = juce::jmin(rad, cap.getWidth() * .5f);
@@ -1743,14 +1796,16 @@ public:
             juce::Graphics::ScopedSaveState faceClip(g);
             juce::Path capPath; capPath.addRoundedRectangle(cap, rad);
             g.reduceClipRegion(capPath);
-            const auto wash = down ? juce::Colours::black.withAlpha(.12f) : juce::Colours::white.withAlpha(over ? .075f : .045f);
+            const auto wash = down ? juce::Colours::black.withAlpha(.12f)
+                               : juce::Colours::white.withAlpha(.045f + .115f * pose.light);
             g.setGradientFill(juce::ColourGradient(wash, cap.getX(), cap.getY(), wash.withAlpha(0.0f),
                 cap.getX() + cap.getWidth() * .55f, cap.getBottom(), false));
             g.fillRect(cap);
         }
         g.setColour(juce::Colours::black.withAlpha(.5f)); g.drawRoundedRectangle(cap.reduced(.5f), rad, 1.0f);
         // Discrete chamfers: lit top and left arrises, shaded right and lower arrises; hover lifts only the light.
-        const auto topLight = down ? juce::Colours::black.withAlpha(.25f) : juce::Colours::white.withAlpha(over ? .27f : .19f);
+        const auto topLight = down ? juce::Colours::black.withAlpha(.25f)
+                                   : juce::Colours::white.withAlpha(.19f + .27f * pose.light);
         g.setGradientFill(juce::ColourGradient(topLight, cap.getX(), 0, topLight.withMultipliedAlpha(.2f), cap.getRight(), 0, false));
         g.drawLine(cap.getX() + edge, cap.getY() + 1.5f, cap.getRight() - edge, cap.getY() + 1.5f, 1.0f);
         if (tallEnough)
@@ -1828,27 +1883,41 @@ public:
             g.fillEllipse(x - 1, y + 1.5f, 2.f, 2.f);
             return;
         }
-        const float radius = juce::jlimit(4.0f, 8.0f, float(height) * .22f);
-        const auto cap = juce::Rectangle<float>(x - radius, y - radius, radius * 2, radius * 2);
-        // A machined counterbore holds the weighted actuator.
-        g.setColour(juce::Colour(0xff0a0a09)); g.fillEllipse(cap.expanded(2.0f));
-        g.setGradientFill(juce::ColourGradient(juce::Colours::black.withAlpha(.5f), cap.getX(), cap.getY() - 2,
-            juce::Colours::white.withAlpha(en ? .08f : .04f), cap.getRight(), cap.getBottom() + 2, false));
-        g.drawEllipse(cap.expanded(1.5f), 1.0f);
-        g.setColour(juce::Colours::black.withAlpha(.7f)); g.fillEllipse(cap.expanded(.5f).translated(0, pressed ? .5f : 1.0f));
-        auto hi = juce::Colour(en ? 0xffb0a590 : 0xff757064), lo = juce::Colour(en ? 0xff5a5244 : 0xff48453c);
-        if (over && !pressed) hi = hi.brighter(.06f);
-        if (pressed) { hi = hi.darker(.18f); lo = lo.darker(.1f); }
-        g.setGradientFill(juce::ColourGradient(hi, cap.getX(), cap.getY(), lo, cap.getRight(), cap.getBottom(), false));
-        g.fillEllipse(cap);
-        // One spun land clear of the arrow, then a chamfered rim lit upper-left and shaded lower-right.
-        if (radius >= 6.0f) { g.setColour(juce::Colours::white.withAlpha(en ? .1f : .05f)); g.drawEllipse(cap.reduced(radius * .25f), .6f); }
-        g.setGradientFill(juce::ColourGradient(juce::Colours::white.withAlpha(en ? (pressed ? .12f : .3f) : .12f), cap.getX(), cap.getY(),
-            juce::Colours::black.withAlpha(.4f), cap.getRight(), cap.getBottom(), false));
-        g.drawEllipse(cap.reduced(.5f), 1.0f);
-        g.setColour(juce::Colour(0xff191712));
-        juce::Path arrow; arrow.startNewSubPath(x - 3, y - 1); arrow.lineTo(x, y + 2); arrow.lineTo(x + 3, y - 1);
-        g.strokePath(arrow, juce::PathStrokeType(1.2f));
+        // A menu has one moving chevron. Keep the actual selection and hit
+        // target fixed, and request motion only in the recessed end key.
+        const bool open = en && box.isPopupActive();
+        const auto endKey = juce::Rectangle<int>(juce::jmax(0, width - 32), 0, juce::jmin(32, width), height);
+        const auto pose = motion.read(box, over || open || box.hasKeyboardFocus(true),
+                                      pressed || open, -1.f, false, endKey);
+        const auto centre = juce::Point<float>(width < 32 ? width * .5f : x, y);
+        const float side = juce::jlimit(8.f, 22.f, float(juce::jmin(width, height)) - 8.f);
+        const auto cap = juce::Rectangle<float>(side, side).withCentre(centre);
+        const float radius = juce::jmin(5.f, side * .24f);
+        const auto light = pose.light, press = pose.press;
+        const auto glow = copper.interpolatedWith(ink, .55f * light);
+        g.setColour(juce::Colours::black.withAlpha(.46f));
+        g.fillRoundedRectangle(cap.expanded(1.f), radius + 1.f);
+        const auto top = cap.translated(0.f, 1.2f * press - .45f * light);
+        const auto enamel = en ? juce::Colour(0xff49433a).interpolatedWith(juce::Colour(0xff716048), light)
+                               : juce::Colour(0xff333332);
+        g.setGradientFill(juce::ColourGradient(enamel, 0.f, top.getY(), enamel.darker(.68f), 0.f, top.getBottom(), false));
+        g.fillRoundedRectangle(top, radius);
+        g.setColour(glow.withAlpha(en ? .32f + .36f * light : .12f));
+        g.drawRoundedRectangle(top.reduced(.5f), radius, 1.f);
+        const float span = side * .235f;
+        juce::Path arrow;
+        arrow.startNewSubPath(-span, -span * .44f);
+        arrow.lineTo(0.f, span * .48f);
+        arrow.lineTo(span, -span * .44f);
+        const auto position = juce::AffineTransform::rotation(juce::MathConstants<float>::pi * press)
+            .translated(top.getCentreX(), top.getCentreY());
+        const auto stroke = [](float weight) {
+            return juce::PathStrokeType(weight, juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
+        };
+        g.setColour(glow.withAlpha(.16f * light));
+        if (light > 0.f) g.strokePath(arrow, stroke(4.f), position);
+        g.setColour(en ? glow : muted.withAlpha(.64f));
+        g.strokePath(arrow, stroke(juce::jlimit(1.25f, 2.f, side * .10f)), position);
         if (box.hasKeyboardFocus(true)) { g.setColour(accent); g.drawRoundedRectangle(window.reduced(1), 6, 1); }
     }
     // NODE output trim: etched -60..+18 dB ring on the card metal, knurled black skirt,
@@ -1878,15 +1947,20 @@ public:
             g.setColour(lip); g.drawLine({p0.translated(0, .6f), p1.translated(0, .6f)}, major ? 1.1f : .7f);
             g.setColour(db == 0 && en ? copper : etch); g.drawLine({p0, p1}, major ? 1.1f : .7f);
         }
-        const juce::Font font(juce::FontOptions(juce::jmax(6.5f, .21f * r), juce::Font::bold));
-        g.setFont(font);
-        for (const int db : {-60, -36, -12, 0, 18})
+        // In the short sidewall the full value sits beside the dial.
+        // A clipped -36 or +18 on this scale reads as a different gain.
+        if (r >= 28.f)
         {
-            const auto box = juce::Rectangle<float>(.5f * r, font.getHeight() + 1.0f)
-                .withCentre(pt(at(double(db)), 1.02f * r)).constrainedWithin(area);
-            const auto text = juce::String(db > 0 ? "+" : "") + juce::String(db);
-            g.setColour(lip); g.drawText(text, box.translated(0, .6f), juce::Justification::centred, false);
-            g.setColour(etch); g.drawText(text, box, juce::Justification::centred, false);
+            const juce::Font font(juce::FontOptions(juce::jmax(6.5f, .21f * r), juce::Font::bold));
+            g.setFont(font);
+            for (const int db : {-60, -36, -12, 0, 18})
+            {
+                const auto box = juce::Rectangle<float>(.5f * r, font.getHeight() + 1.0f)
+                    .withCentre(pt(at(double(db)), 1.02f * r)).constrainedWithin(area);
+                const auto text = juce::String(db > 0 ? "+" : "") + juce::String(db);
+                g.setColour(lip); g.drawText(text, box.translated(0, .6f), juce::Justification::centred, false);
+                g.setColour(etch); g.drawText(text, box, juce::Justification::centred, false);
+            }
         }
         // Black machined skirt; knurl turns with the knob, light stays top-left.
         const float body = .56f * r, face = .42f * r;
@@ -1924,29 +1998,18 @@ public:
             drawNodeTrimDial(g, {float(x), float(y), float(width), float(height)}, position, start, end, slider);
             return;
         }
-        if (width <= 0 || height <= 0) return;
-        const bool en = slider.isEnabled();
-        const float radius = juce::jmin(float(width), float(height)) * .33f;
-        const float cx = float(x) + float(width) * .5f, cy = float(y) + float(height) * .5f;
-        const float p = juce::jlimit(0.0f, 1.0f, position), angle = start + p * (end - start);
-        const bool bipolar = slider.getMinimum() < 0 && slider.getMaximum() > 0;
-        const float p0 = bipolar ? juce::jlimit(0.0f, 1.0f, float(slider.valueToProportionOfLength(0.0))) : 0.0f;
-        const float lo = juce::jmin(p0, p), hi = juce::jmax(p0, p);
+        drawPanelDial(g, {x,y,width,height}, position, start, end, slider);
+    }
+
+    // This layer depends only on the bounds and enabled state. The shadow
+    // overlaps the lower arc, so it is composited between the scale and pointer.
+    static void drawPanelDialBody(juce::Graphics& g, juce::Rectangle<int> bounds, bool en)
+    {
+        if (bounds.isEmpty()) return;
+        const auto centre = bounds.toFloat().getCentre();
+        const auto cx = centre.x, cy = centre.y;
+        const float radius = float(juce::jmin(bounds.getWidth(), bounds.getHeight())) * .33f;
         auto point = [&](float a, float r) { return juce::Point<float>(cx + std::sin(a) * r, cy - std::cos(a) * r); };
-        juce::Path scale; scale.addCentredArc(cx, cy, radius + 3, radius + 3, 0, start, end, true);
-        g.setColour(muted.withAlpha(.16f)); g.strokePath(scale, juce::PathStrokeType(1.2f));
-        if (hi - lo > .001f)
-        {
-            juce::Path progress;
-            progress.addCentredArc(cx, cy, radius + 3, radius + 3, 0, start + lo * (end - start), start + hi * (end - start), true);
-            g.setColour((en ? accent : muted.withAlpha(.55f)).withMultipliedAlpha(.7f)); g.strokePath(progress, juce::PathStrokeType(1.5f));
-        }
-        for (int i = 0; i <= 16; ++i)
-        {
-            const float t = float(i) / 16, a = start + (end - start) * t;
-            g.setColour(en && t >= lo - .001f && t <= hi + .001f ? accent : muted.withAlpha(.4f));
-            g.drawLine({point(a, radius + 5), point(a, radius + (i % 4 ? 7 : 9))}, i % 4 ? .8f : 1.2f);
-        }
         const auto body = juce::Rectangle<float>(cx - radius, cy - radius, radius * 2, radius * 2);
         g.setColour(juce::Colours::black.withAlpha(en ? .75f : .4f)); g.fillEllipse(body.expanded(1).translated(0, en ? 3.0f : 1.5f));
         g.setGradientFill(juce::ColourGradient(juce::Colour(0xff8f9a9c), cx - radius, cy - radius,
@@ -1963,19 +2026,70 @@ public:
         turnedCap(g, face, en);
         g.setColour(juce::Colours::white.withAlpha(en ? .16f : .07f)); g.drawEllipse(face, .7f);
         g.setColour(juce::Colours::black.withAlpha(.28f)); g.drawEllipse(face.reduced(1.3f), .7f);
+    }
+
+    static void drawPanelDial(juce::Graphics& g, juce::Rectangle<int> bounds, float position,
+                              float start, float end, juce::Slider& slider,
+                              const juce::Image& plate = {}, float scaleFactor = 1.f)
+    {
+        if (bounds.isEmpty()) return;
+        const bool en = slider.isEnabled();
+        const auto centre = bounds.toFloat().getCentre();
+        const auto cx = centre.x, cy = centre.y;
+        const float radius = float(juce::jmin(bounds.getWidth(), bounds.getHeight())) * .33f;
+        const float p = juce::jlimit(0.0f, 1.0f, position), angle = start + p * (end - start);
+        const bool bipolar = slider.getMinimum() < 0 && slider.getMaximum() > 0;
+        const float p0 = bipolar ? juce::jlimit(0.0f, 1.0f, float(slider.valueToProportionOfLength(0.0))) : 0.0f;
+        const float lo = juce::jmin(p0, p), hi = juce::jmax(p0, p);
+        auto point = [&](float a, float r) { return juce::Point<float>(cx + std::sin(a) * r, cy - std::cos(a) * r); };
+        // A silver panel needs dark engravings. Other dials keep their
+        // original scale unless the individual control specifies the ink.
+        const auto outline = slider.isColourSpecified(juce::Slider::rotarySliderOutlineColourId)
+            ? slider.findColour(juce::Slider::rotarySliderOutlineColourId) : muted.withAlpha(.4f);
+        const auto progressInk = slider.isColourSpecified(juce::Slider::rotarySliderFillColourId)
+            ? slider.findColour(juce::Slider::rotarySliderFillColourId) : accent;
+        const bool numbered = radius >= 64.f && bool(slider.getProperties()["auraIntegerScale"]);
+        juce::Path scale; scale.addCentredArc(cx, cy, radius + 3, radius + 3, 0, start, end, true);
+        g.setColour(outline.withMultipliedAlpha(.4f)); g.strokePath(scale, juce::PathStrokeType(1.2f));
+        if (hi - lo > .001f)
+        {
+            juce::Path progress;
+            progress.addCentredArc(cx, cy, radius + 3, radius + 3, 0, start + lo * (end - start), start + hi * (end - start), true);
+            g.setColour((en ? progressInk : muted.withAlpha(.55f)).withMultipliedAlpha(.7f)); g.strokePath(progress, juce::PathStrokeType(1.5f));
+        }
+        for (int i = 0; i <= 16; ++i)
+        {
+            const float t = float(i) / 16, a = start + (end - start) * t;
+            g.setColour(en && t >= lo - .001f && t <= hi + .001f ? progressInk : outline);
+            g.drawLine({point(a, radius + 5), point(a, radius + (i % 4 ? (numbered ? 9 : 7) : (numbered ? 13 : 9)))}, i % 4 ? .8f : 1.2f);
+            if (numbered && i % 4 == 0)
+            {
+                const auto at = point(a, radius + 22.f).roundToInt();
+                g.setColour(outline);
+                g.setFont(juce::Font(juce::FontOptions(12.f)));
+                g.drawText(juce::String(juce::roundToInt(slider.proportionOfLengthToValue(t))),
+                    at.x - 12, at.y - 8, 24, 16, juce::Justification::centred, false);
+            }
+        }
+        const auto body = juce::Rectangle<float>(cx - radius, cy - radius, radius * 2, radius * 2);
+        if (plate.isValid())
+        {
+            g.setOpacity(1.f);
+            g.drawImageTransformed(plate, juce::AffineTransform::scale(1.f / scaleFactor));
+        }
+        else
+            drawPanelDialBody(g, bounds, en);
         const auto a0 = point(angle, radius * .38f), a1 = point(angle, radius * .74f);
         g.setColour(juce::Colours::black.withAlpha(en ? .55f : .3f)); g.drawLine({a0, a1}, 3.6f);
         g.setColour(en ? copper : muted.withAlpha(.55f)); g.drawLine({a0, a1}, 2.2f);
         if (en && slider.hasKeyboardFocus(false))
         { g.setColour(accent); g.drawEllipse(body.expanded(4), 1.3f); }
     }
-    // Weighted cap with a dished top lit from above: bright back lip, shaded upper wall,
-    // trough under the copper index, light-catching lower wall, then the dark front skirt.
-    static void faderCap(juce::Graphics& g, juce::Rectangle<float> cap, bool en, bool vertical)
+    static void horizontalFaderCap(juce::Graphics& g, juce::Rectangle<float> cap, bool en)
     {
-        if (en) { g.setColour(juce::Colours::black.withAlpha(.6f)); g.fillRoundedRectangle(cap.translated(0, vertical ? 3.0f : 2.0f), 3); }
+        if (en) { g.setColour(juce::Colours::black.withAlpha(.6f)); g.fillRoundedRectangle(cap.translated(0, 2.0f), 3); }
         g.setColour(juce::Colour(en ? 0xff1f2427 : 0xff30373a)); g.fillRoundedRectangle(cap, 3);
-        auto top = cap.reduced(1.2f).withTrimmedBottom(vertical ? 2.0f : 1.5f);
+        auto top = cap.reduced(1.2f).withTrimmedBottom(1.5f);
         if (! en)
         {
             g.setColour(juce::Colour(0xff4a5255)); g.fillRoundedRectangle(top, 2.5f);
@@ -1983,28 +2097,9 @@ public:
             g.drawLine(top.getX() + 2, top.getY() + .6f, top.getRight() - 2, top.getY() + .6f, .7f);
             return;
         }
-        if (vertical)
-        {
-            // Trough is centred on the cap centre, where drawLinearSlider puts the index line.
-            const double c = juce::jlimit(.3, .7, double((cap.getCentreY() - top.getY()) / top.getHeight()));
-            juce::ColourGradient dish(juce::Colour(0xffd2d6d4), 0, top.getY(), juce::Colour(0xff4c5558), 0, top.getBottom(), false);
-            dish.addColour(.12, juce::Colour(0xffa7aead));
-            dish.addColour(c - .12, juce::Colour(0xff6c7578));
-            dish.addColour(c, juce::Colour(0xff586164));
-            dish.addColour(c + .11, juce::Colour(0xff8b9395));
-            dish.addColour(.90, juce::Colour(0xffb4bab9));
-            g.setGradientFill(dish); g.fillRoundedRectangle(top, 2.5f);
-            juce::ColourGradient sides(juce::Colours::black.withAlpha(.22f), top.getX(), 0,
-                                       juce::Colours::black.withAlpha(.22f), top.getRight(), 0, false);
-            sides.addColour(.18, juce::Colours::transparentBlack); sides.addColour(.82, juce::Colours::transparentBlack);
-            g.setGradientFill(sides); g.fillRoundedRectangle(top, 2.5f);
-        }
-        else
-        {
-            juce::ColourGradient dish(juce::Colour(0xffb0b6b5), top.getX(), 0, juce::Colour(0xffb0b6b5), top.getRight(), 0, false);
-            dish.addColour(.3, juce::Colour(0xff899193)); dish.addColour(.5, juce::Colour(0xff626b6e)); dish.addColour(.7, juce::Colour(0xff899193));
-            g.setGradientFill(dish); g.fillRoundedRectangle(top, 2.5f);
-        }
+        juce::ColourGradient dish(juce::Colour(0xffb0b6b5), top.getX(), 0, juce::Colour(0xffb0b6b5), top.getRight(), 0, false);
+        dish.addColour(.3, juce::Colour(0xff899193)); dish.addColour(.5, juce::Colour(0xff626b6e)); dish.addColour(.7, juce::Colour(0xff899193));
+        g.setGradientFill(dish); g.fillRoundedRectangle(top, 2.5f);
         g.setColour(juce::Colours::white.withAlpha(.32f));
         g.drawLine(top.getX() + 2, top.getY() + .6f, top.getRight() - 2, top.getY() + .6f, .7f);
         g.setColour(juce::Colours::black.withAlpha(.45f));
@@ -2060,7 +2155,7 @@ public:
             else if (bipolar)
             { g.setColour(muted.withAlpha(.7f)); g.drawLine(origin, cy - 7, origin, cy - 4, 1); }
             const auto cap = juce::Rectangle<float>(pos - 6, cy - 7, 12, 14);
-            faderCap(g, cap, en, false);
+            horizontalFaderCap(g, cap, en);
             g.setColour(en ? copper : muted); g.drawLine(pos, cy - 4, pos, cy + 4, 1.3f);
             if (en && slider.hasKeyboardFocus(false))
             { g.setColour(accent); g.drawRoundedRectangle(cap.expanded(2), 4, 1.2f); }
@@ -2083,11 +2178,13 @@ public:
         {
             int labelled[10]; int count = 0;
             // The moving 36px cap, its focus ring and the legend halo all
-            // need clearance. Shorten the left tick before squeezing digits.
+            // need clearance. Shorten the tick beside the digits first.
             const int half = width / 2;
             const int inset = juce::jlimit(22, 32, half - 23);
             const int labelWidth = juce::jmin(22, half - inset - 1);
-            const float rightTick = float(juce::jmin(half - 1, 28));
+            const bool right = bool(slider.getProperties()["auraGainScaleRight"]);
+            const int labelX = right ? x + width - half + inset : x + half - inset - labelWidth;
+            const float nearTick = float(inset - 4), farTick = float(juce::jmin(half - 1, 28));
             g.setFont(juce::Font(juce::FontOptions(12.0f)));
             for (const int db : {0, 18, -60, -24, -12, 12, -36, -48, 6, -6})
             {
@@ -2096,8 +2193,8 @@ public:
                 const auto colour = (db == 0 ? accent : muted).withAlpha(en ? (db == 0 ? 1.0f : .75f) : .35f);
                 g.setColour(colour);
                 const auto thickness = db == 0 ? 1.5f : .7f;
-                g.drawLine(cx - float(inset - 4), yy, cx - 8, yy, thickness);
-                g.drawLine(cx + 8, yy, cx + rightTick, yy, thickness);
+                g.drawLine(cx - (right ? farTick : nearTick), yy, cx - 8, yy, thickness);
+                g.drawLine(cx + 8, yy, cx + (right ? nearTick : farTick), yy, thickness);
                 if (height < 32 || labelWidth < 12) continue;
                 // The thumb already reserves space beyond both travel ends.
                 // Use that space to line the end labels up with their marks.
@@ -2110,8 +2207,8 @@ public:
                 {
                     labelled[count++] = centre;
                     const auto text = db > 0 ? "+" + juce::String(db) : juce::String(db);
-                    glowFittedText(g, text, {x + half - inset - labelWidth, centre - 7, labelWidth, 14},
-                                   colour, juce::Justification::centredRight, 1, .6f);
+                    glowFittedText(g, text, {labelX, centre - 7, labelWidth, 14},
+                                   colour, right ? juce::Justification::centredLeft : juce::Justification::centredRight, 1, .6f);
                 }
             }
         }
@@ -2121,19 +2218,113 @@ public:
             g.setColour(muted.withAlpha(.4f)); g.drawLine(cx - 22, yy, cx - 13, yy, 1); g.drawLine(cx + 13, yy, cx + 22, yy, 1);
         }
     }
-    static void drawVerticalFaderCap(juce::Graphics& g, float cx, float pos, juce::Slider& slider)
+    void drawVerticalFaderCap(juce::Graphics& g, float cx, float pos, juce::Slider& slider)
     {
-        const bool en = slider.isEnabled();
-        auto cap = juce::Rectangle<float>(cx - 18, pos - 10, 36, 20);
-        faderCap(g, cap, en, true);
-        for (const float k : {-6.0f, -3.5f, 3.5f, 6.0f})
+        const auto frame = juce::Rectangle<float>(cx - 22, pos - 16, 44, 32);
+        if (!g.clipRegionIntersects(frame.getSmallestIntegerContainer())) return;
+        const bool enabled = slider.isEnabled();
+        const auto scale = g.getInternalContext().getPhysicalPixelScaleFactor();
         {
-            g.setColour(juce::Colours::black.withAlpha(en ? .24f : .12f)); g.drawLine(cx - 13, pos + k - .5f, cx + 13, pos + k - .5f, .7f);
-            g.setColour(juce::Colours::white.withAlpha(en ? .12f : .04f)); g.drawLine(cx - 13, pos + k + .5f, cx + 13, pos + k + .5f, .6f);
+            juce::Graphics::ScopedSaveState saved(g);
+            if (!std::isfinite(scale) || scale <= 0 || scale > 4 || g.getInternalContext().isVectorDevice())
+            {
+                g.addTransform(juce::AffineTransform::translation(cx, pos));
+                paintVerticalGrip(g, enabled);
+            }
+            else
+            {
+                // A 44 x 32 frame has integral edges at each quarter step. Where the
+                // device and raster match, translate on the pixel grid without filtering.
+                const int quarters = juce::jmax(4, juce::roundToInt(scale * 4.f));
+                auto& image = enabled ? activeGrip : inactiveGrip;
+                if (image.getWidth() != 11 * quarters)
+                {
+                    juce::Image raster(juce::Image::ARGB, 11 * quarters, 8 * quarters, true, juce::SoftwareImageType());
+                    {
+                        juce::Graphics surface(raster);
+                        surface.addTransform(juce::AffineTransform::scale(float(quarters) * .25f));
+                        surface.setOrigin(22, 16);
+                        paintVerticalGrip(surface, enabled);
+                    }
+                    image = juce::NativeImageType{}.convert(raster);
+                }
+                if (std::abs(float(quarters) - scale * 4.f) < .001f)
+                    g.setImageResamplingQuality(juce::Graphics::lowResamplingQuality);
+                g.setColour(juce::Colours::white);
+                g.drawImage(image, frame);
+            }
         }
-        g.setColour(en ? copper : base); g.drawLine(cx - 14, pos, cx + 14, pos, 2);
-        if (en && slider.hasKeyboardFocus(false))
-        { g.setColour(accent); g.drawRoundedRectangle(cap.expanded(2), 4, 1.2f); }
+        if (!enabled) return;
+        // The fine index follows the actual value even between physical pixels.
+        g.setColour(juce::Colour(0xffffc986));
+        g.fillRect(cx - 15.25f, pos - .6f, 30.5f, 1.2f);
+        if (slider.hasKeyboardFocus(false))
+        {
+            g.setColour(accent); g.drawRoundedRectangle(frame.reduced(2, 4), 4, 1.2f);
+        }
+    }
+
+private:
+    // One face per state for this theme, shared by every strip. Values, meter
+    // lights, hover and keyboard focus never become part of the cached material.
+    juce::Image activeGrip, inactiveGrip;
+    static void paintVerticalGrip(juce::Graphics& g, bool enabled)
+    {
+        using C = juce::Colour;
+        using Box = juce::Rectangle<float>;
+        const Box cap(-18, -10, 36, 20), face(-17, -9, 34, 16.8f);
+        const auto layer = [&](Box box, float radius, juce::uint32 colour)
+        {
+            g.setColour(C(colour)); g.fillRoundedRectangle(box, radius);
+        };
+        // A small diffuse shadow sits under the skirt. Keep the outer edge inside the halo.
+        if (enabled)
+        {
+            layer(cap.expanded(1.6f).translated(.4f, 2.7f), 4, 0x23000000);
+            layer(cap.expanded(.7f).translated(.2f, 2.5f), 3, 0x39000000);
+            layer(cap.translated(0, 2.0f), 2.5f, 0x6d000000);
+        }
+        layer(cap.expanded(.35f), 2.8f, 0xff07090a);
+        layer(cap, 2.5f, 0xff363a3c);
+        if (!enabled)
+        {
+            layer(face, 1.9f, 0xff51595b);
+            layer({-14, -1, 28, 2}, .45f, 0xff1a1b19);
+            return;
+        }
+        // A bright rear lip falls into a dark scoop, then catches the lower shoulder.
+        juce::ColourGradient saddle(C(0xfffaf6e9), 0, -9, C(0xff555b5c), 0, 7.8f, false);
+        saddle.addColour(.07, C(0xffc3c7c5));
+        saddle.addColour(.18, C(0xff888d90));
+        saddle.addColour(.41, C(0xff4a5155));
+        saddle.addColour(.58, C(0xff30373a));
+        saddle.addColour(.70, C(0xff737b7c));
+        saddle.addColour(.85, C(0xffbfc4c1));
+        saddle.addColour(.935, C(0xffe7e7dc));
+        g.setGradientFill(saddle); g.fillRoundedRectangle(face, 1.9f);
+        juce::ColourGradient edge(C(0xaa141719), -17, 0, C(0xcb101414), 17, 0, false);
+        edge.addColour(.035, C(0x7bf8fbf4)); edge.addColour(.09, C(0x00ffffff));
+        edge.addColour(.32, C(0x1cfff8ef)); edge.addColour(.67, C(0x05000000));
+        edge.addColour(.90, C(0x00000000)); edge.addColour(.955, C(0x73151a1a));
+        edge.addColour(.977, C(0x83aeaca4));
+        g.setGradientFill(edge); g.fillRoundedRectangle(face, 1.9f);
+        // The four fine cuts share a lit upper edge. Keep the index recessed between them.
+        for (const float y : { -6.f, -3.6f, 3.6f, 6.f })
+        {
+            layer({-13, y, 26, .58f}, .29f, 0x93fffef6);
+            layer({-13, y - .73f, 26, .83f}, .38f, 0x930d1114);
+        }
+        layer({-16.5f, -1.73f, 33, 3.46f}, .45f, 0xff151616);
+        layer({-15.6f, -.99f, 31.2f, 1.98f}, .38f, 0xffbf7643);
+        layer({-15.f, 8.25f, 30, .52f}, .25f, 0x55dae5e2);
     }
 };
+
+inline ControlMotion::Pose controlPose(juce::Component& owner, bool over, bool down, float position = -1.f,
+                                       juce::Rectangle<int> damage = {})
+{
+    if (auto* theme = dynamic_cast<LookAndFeel*>(&owner.getLookAndFeel()))
+        return theme->motion.read(owner, over, down, position, false, damage);
+    return {over ? 1.f : 0.f, down ? 1.f : 0.f, position};
+}
 }

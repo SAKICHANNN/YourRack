@@ -276,6 +276,15 @@ public:
         { identity.pipeline.state = DeadlinePipeline::CallIdentity::State::faulted; identity.phaseBefore = phase.load(std::memory_order_acquire); identity.phaseAfter = Phase::faulted; }
         lastOutputRequest = 0; if (failed) clear(output); else fault(output, ERROR_OPERATION_ABORTED);
     }
+    // Only the render thread owns the output cursor. A partial quantum
+    // already in that cursor needs no more work from the graph worker.
+    uint32_t readyPrefix(uint32_t requested, uint32_t cursorOffset) const noexcept
+    {
+        if (cursorOffset > frames || !idle() || !activeHealthy()) return requested;
+        const auto buffered = frames - cursorOffset;
+        if (requested <= buffered) return requested;
+        return buffered + std::min(requested - buffered, activePipe.availableFrames());
+    }
     uint64_t outputRequest() const noexcept { return lastOutputRequest; } // Render owner, before successful physical submission.
     bool activeHealthy() const noexcept
     { return !failed && active && validHeader(*active, rate, activeContract) && active->ownerPid == owner; }

@@ -18,6 +18,17 @@ struct WasapiRenderBuffer
     {
         return padding < queue ? std::min(queue - padding, burst) : 0;
     }
+
+    // A deep shared buffer may already contain enough programme for the
+    // next wake. Defer only the unready suffix and only if a complete burst
+    // remains queued. The next wake uses real padding to refill the gap.
+    // With less headroom, keep the normal deadline and its bounded stop.
+    constexpr uint32_t writablePrefix(uint32_t padding, uint32_t ready) const noexcept
+    {
+        const auto request = writable(padding);
+        if (queue <= burst || ready >= request) return request;
+        return padding >= burst || ready >= burst - padding ? ready : request;
+    }
 };
 
 constexpr WasapiRenderBuffer planWasapiRenderBuffer(bool exclusive, uint32_t period, uint32_t capacity) noexcept
@@ -42,6 +53,18 @@ constexpr WasapiRenderBuffer planWasapiRenderBuffer(bool exclusive, uint32_t per
     // just because a device reported an unusually large allocation.
     if (queue > 2 * burst) return {};
     return {queue, burst};
+}
+
+// A shared engine may drain another period while the worker is still
+// processing a catch-up write. The fit floor admits that single write,
+// but leaves no scheduling margin. Only recommend the extra interval on
+// the split-queue path. Manual low-latency settings keep the original floor.
+constexpr uint32_t sharedCatchUpReserveQuanta(uint32_t period, uint32_t capacity) noexcept
+{
+    const auto buffer = planWasapiRenderBuffer(false, period, capacity);
+    if (!buffer.burst || buffer.queue <= buffer.burst) return 0;
+    const auto blocks = (buffer.burst + period + transport::frames - 1) / transport::frames;
+    return std::min(blocks, transport::maximumReservedQuanta);
 }
 }
 

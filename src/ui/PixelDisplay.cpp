@@ -1,5 +1,7 @@
 #include "PixelDisplay.h"
 #include <array>
+#include <type_traits>
+#include <cstring>
 #include <deque>
 
 #if JUCE_INTEL && JUCE_64BIT
@@ -77,10 +79,54 @@ void blurScreenInk(juce::Image& alpha, int radius)
     }
 }
 
+template<int count, typename Pixel>
+bool blankPixels(const Pixel* p) noexcept
+{
+    static_assert((sizeof(Pixel) == 1 || sizeof(Pixel) == 4) && (count == 1 || count == 4));
+    const auto* words = reinterpret_cast<const __m128i*>(p);
+    auto block = _mm_loadu_si128(words);
+    if constexpr (count == 4)
+        block = _mm_or_si128(_mm_or_si128(block, _mm_loadu_si128(words + 1)),
+                             _mm_or_si128(_mm_loadu_si128(words + 2), _mm_loadu_si128(words + 3)));
+    const int zero = _mm_movemask_epi8(_mm_cmpeq_epi8(block, _mm_setzero_si128()));
+    constexpr int alphaBytes = sizeof(Pixel) == 1 ? 0xffff : (0x1111 << juce::PixelARGB::indexA);
+    return (zero & alphaBytes) == alphaBytes;
+}
+
 // This source is an integer-aligned, single-channel mask over an empty
 // target. JUCE's software renderer blends the first pixel of each span
 // and applies multiplyAlpha to the rest. Preserve the two rounding rules
 // and the full-coverage case without building an edge table for every row.
+void scaleHaloRow(juce::uint8* out, const juce::uint8* in, int width, juce::uint8 opacity) noexcept
+{
+    out[0] = juce::uint8(((in[0] + int(in[0] == 255)) * opacity) >> 8);
+    const auto zero = _mm_setzero_si128();
+    const auto full = _mm_set1_epi8(-1);
+    const auto factor = _mm_set1_epi16(short(opacity));
+    int x = 1;
+    for (; x + 16 <= width; x += 16)
+    {
+        const auto levels = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + x));
+        const auto previous = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in + x - 1));
+        const auto extra = _mm_or_si128(_mm_cmpeq_epi8(levels, previous), _mm_cmpeq_epi8(levels, full));
+        // Sign-extend the comparison to -1 before subtracting. The
+        // full-coverage lane needs 256, so add the correction in words.
+        const auto scale = [factor](__m128i values, __m128i correction)
+        {
+            return _mm_srli_epi16(_mm_mullo_epi16(_mm_sub_epi16(values, correction), factor), 8);
+        };
+        const auto lo = scale(_mm_unpacklo_epi8(levels, zero), _mm_unpacklo_epi8(extra, extra));
+        const auto hi = scale(_mm_unpackhi_epi8(levels, zero), _mm_unpackhi_epi8(extra, extra));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out + x), _mm_packus_epi16(lo, hi));
+    }
+    for (; x < width; ++x)
+    {
+        const int level = in[x];
+        const int multiplier = level + int(level == in[x - 1] || level == 255);
+        out[x] = juce::uint8((multiplier * opacity) >> 8);
+    }
+}
+
 juce::Image screenHalo(const juce::Image& source, int pad, juce::uint8 opacity)
 {
     jassert(source.isSingleChannel());
@@ -92,19 +138,54 @@ juce::Image screenHalo(const juce::Image& source, int pad, juce::uint8 opacity)
     {
         const auto* in = src.getLinePointer(y);
         auto* out = dst.getLinePointer(y + pad) + pad;
-        int previous = 0;
-        for (int x = 0; x < src.width; ++x)
-        {
-            const int level = in[x];
-            const int multiplier = level + int(level == previous || level == 255);
-            out[x] = juce::uint8((multiplier * opacity) >> 8);
-            previous = level;
-        }
+        scaleHaloRow(out, in, src.width, opacity);
     }
     return glow;
 }
 }
 #endif
+// JUCE creates Direct2D device pages lazily on the first use of a
+// native bitmap. Both layers are always read together. Store them as
+// two immutable views on one page while keeping the original alpha,
+// sampling transforms and separate tint passes.
+static size_t shareInkPage(juce::Image& dots, juce::Image& halo)
+{
+    const auto width = halo.getWidth(), height = dots.getHeight() + halo.getHeight() + 2;
+    if (!dots.isSingleChannel() || !halo.isSingleChannel() || width < dots.getWidth()
+        || width > 4096 || height > 4096)
+        return 0;
+
+    juce::Image page(juce::Image::SingleChannel, width, height, false, juce::NativeImageType{});
+    if (page.isNull() || !page.isSingleChannel()) return 0;
+    const int seam = dots.getHeight();
+    size_t bytes = 0;
+    {
+        juce::Image::BitmapData dst(page, juce::Image::BitmapData::writeOnly);
+        const juce::Image::BitmapData ink(dots, juce::Image::BitmapData::readOnly);
+        const juce::Image::BitmapData haze(halo, juce::Image::BitmapData::readOnly);
+        if (dst.pixelStride != 1 || ink.pixelStride != 1 || haze.pixelStride != 1) return 0;
+        bytes = size_t(dst.lineStride) * size_t(height);
+        // Bilinear sampling at a subimage edge needs the same clamp
+        // behaviour as two independent images, even for clipped text.
+        for (int y = 0; y < seam; ++y)
+        {
+            auto* out = dst.getLinePointer(y);
+            std::memcpy(out, ink.getLinePointer(y), size_t(ink.width));
+            std::memset(out + ink.width, out[ink.width - 1], size_t(width - ink.width));
+        }
+        std::memcpy(dst.getLinePointer(seam), dst.getLinePointer(seam - 1), size_t(width));
+        for (int y = 0; y < haze.height; ++y)
+            std::memcpy(dst.getLinePointer(seam + 2 + y), haze.getLinePointer(y), size_t(width));
+        std::memcpy(dst.getLinePointer(seam + 1), dst.getLinePointer(seam + 2), size_t(width));
+    }
+    auto top = page.getClippedImage(dots.getBounds());
+    auto bottom = page.getClippedImage(halo.getBounds().translated(0, seam + 2));
+    if (top.isNull() || bottom.isNull()) return 0;
+    dots = std::move(top);
+    halo = std::move(bottom);
+    return bytes;
+}
+
 void screenText(juce::Graphics& g, const juce::String& text, juce::Rectangle<int> box,
                 float size, juce::Colour colour,
                 juce::Justification alignment, int lines,
@@ -170,14 +251,19 @@ void screenText(juce::Graphics& g, const juce::String& text, juce::Rectangle<int
         };
         const juce::Font font(juce::FontOptions(cjk ? juce::Font::getDefaultSansSerifFontName()
                                                     : juce::Font::getDefaultMonospacedFontName(), rasterHeight, juce::Font::bold));
-        // Lay out wide one-line screens at their original dimensions. For a
-        // short title the 2x temporary otherwise covers several MB of blank glass.
+        // Keep JUCE's line fit at the original width and height. A short
+        // label can live on a two-line display, leaving megabytes of empty
+        // space in its 2x scratch raster. Trim only after shaping.
+        // The multilevel display can rasterise white directly into coverage.
+        // Keep the binary Latin display in ARGB. JUCE rounds antialiased
+        // edges differently by one level, enough to flip a threshold dot.
+        const bool alphaGlyphs = rasterOnCpu && cjk;
         const juce::Rectangle<int> full(0, 0, w, h);
         auto region = full;
         juce::GlyphArrangement fitted;
-        if (rasterOnCpu && cjk && lines == 1 && w >= 960)
+        if (rasterOnCpu && cjk && lines > 0 && lines <= 2 && w >= 720)
         {
-            fitted.addFittedText(font, bounded, 0.f, 0.f, float(w), float(h), alignment, 1, .8f);
+            fitted.addFittedText(font, bounded, 0.f, 0.f, float(w), float(h), alignment, lines, .8f);
             const auto ink = fitted.getBoundingBox(0, -1, true);
             if (!ink.isEmpty())
             {
@@ -191,7 +277,10 @@ void screenText(juce::Graphics& g, const juce::String& text, juce::Rectangle<int
         juce::Rectangle<int> work;
         for (;;)
         {
-            auto glyphs = makeRaster(region.getWidth() * 2, region.getHeight() * 2);
+            auto glyphs = alphaGlyphs
+                ? juce::Image(juce::Image::SingleChannel, region.getWidth() * 2, region.getHeight() * 2,
+                              true, juce::SoftwareImageType{})
+                : makeRaster(region.getWidth() * 2, region.getHeight() * 2);
             {
                 juce::Graphics raster(glyphs);
                 raster.setOrigin(-2 * region.getX(), -2 * region.getY());
@@ -203,16 +292,33 @@ void screenText(juce::Graphics& g, const juce::String& text, juce::Rectangle<int
             }
             juce::Image::BitmapData src(glyphs, juce::Image::BitmapData::readOnly);
             int left = src.width, top = src.height, right = 0, bottom = 0;
-            for (int y = 0; y < src.height; ++y)
+            const auto findEdges = [&]<typename Glyph>()
             {
-                const auto* line = reinterpret_cast<const juce::PixelARGB*>(src.getLinePointer(y));
-                for (int x = 0; x < src.width; ++x)
-                    if (line[x].getAlpha() != 0)
-                    {
-                        left = std::min(left, x); right = std::max(right, x + 1);
-                        top = std::min(top, y); bottom = std::max(bottom, y + 1);
-                    }
-            }
+                for (int y = 0; y < src.height; ++y)
+                {
+                    const auto* line = reinterpret_cast<const Glyph*>(src.getLinePointer(y));
+                    // Only the outside edges of a row can expand the ink box.
+                    // Skip blank margins in blocks, then finish at
+                    // the exact source pixel, including any fallback overhang.
+                    int first = 0, last = src.width;
+                    #if JUCE_INTEL && JUCE_64BIT
+                    constexpr int block = 16 / int(sizeof(Glyph));
+                    while (first + 4 * block <= last && blankPixels<4>(line + first)) first += 4 * block;
+                    while (first + block <= last && blankPixels<1>(line + first)) first += block;
+                    #endif
+                    while (first < last && !line[first].getAlpha()) ++first;
+                    if (first == last) continue;
+                    #if JUCE_INTEL && JUCE_64BIT
+                    while (last - first >= 4 * block && blankPixels<4>(line + last - 4 * block)) last -= 4 * block;
+                    while (last - first >= block && blankPixels<1>(line + last - block)) last -= block;
+                    #endif
+                    while (!line[last - 1].getAlpha()) --last;
+                    left = std::min(left, first); right = std::max(right, last);
+                    top = std::min(top, y); bottom = y + 1;
+                }
+            };
+            if (alphaGlyphs) findEdges.template operator()<juce::PixelAlpha>();
+            else findEdges.template operator()<juce::PixelARGB>();
             // Revert to the full raster once for an unusual fallback font or
             // overhang. Keep both the glow margin and the original two-pixel grid.
             const int margin = 2 * haloPadding;
@@ -233,11 +339,18 @@ void screenText(juce::Graphics& g, const juce::String& text, juce::Rectangle<int
                 const int x1 = std::min(region.getWidth(), (right + 1) / 2 + guard);
                 const int y1 = std::min(region.getHeight(), (bottom + 1) / 2 + guard);
                 work = {x0 * 2, y0 * 2, (x1 - x0) * 2, (y1 - y0) * 2};
-                mask = makeRaster(work.getWidth(), work.getHeight());
+                // The CPU blur reads only coverage. Emit single-channel
+                // dots directly, with the same rounded alpha as the ARGB
+                // path. Narrow and platform-rendered shadows keep ARGB.
+                #if JUCE_INTEL && JUCE_64BIT
+                const bool coverageOnly = rasterOnCpu && work.getWidth() >= 18 && work.getHeight() > 2;
+                #else
+                constexpr bool coverageOnly = false;
+                #endif
+                mask = coverageOnly ? juce::Image(juce::Image::SingleChannel, work.getWidth(), work.getHeight(),
+                                                  true, juce::SoftwareImageType{})
+                                    : makeRaster(work.getWidth(), work.getHeight());
                 juce::Image::BitmapData dst(mask, juce::Image::BitmapData::writeOnly);
-                // These images use ARGB. Only alpha contributes to coverage, so
-                // read its byte directly and write the same premultiplied white
-                // pixels that BitmapData::setPixelColour would produce.
                 static const auto cellPixels = []
                 {
                     std::array<std::array<juce::PixelARGB, 3>, 16> cells{};
@@ -249,36 +362,54 @@ void screenText(juce::Graphics& g, const juce::String& text, juce::Rectangle<int
                     }
                     return cells;
                 }();
-                const auto alpha = [](const juce::PixelARGB& pixel) { return pixel.getAlpha() / 255.f; };
-                for (int y = 0; y < work.getHeight(); y += 2)
+                const auto alpha = [](const auto& pixel) { return pixel.getAlpha() / 255.f; };
+                const auto drawCells = [&]<typename Glyph, typename Pixel>()
                 {
-                    const auto* topRow = reinterpret_cast<const juce::PixelARGB*>(src.getLinePointer(work.getY() + y)) + work.getX();
-                    const auto* bottomRow = reinterpret_cast<const juce::PixelARGB*>(src.getLinePointer(work.getY() + y + 1)) + work.getX();
-                    auto* first = reinterpret_cast<juce::PixelARGB*>(dst.getLinePointer(y));
-                    auto* second = reinterpret_cast<juce::PixelARGB*>(dst.getLinePointer(y + 1));
-                    for (int x = 0; x < work.getWidth(); x += 2)
+                    const auto dot = [](juce::PixelARGB pixel) -> Pixel
                     {
-                        size_t intensity = 15;
-                        if (cjk)
+                        if constexpr (std::is_same_v<Pixel, juce::uint8>) return pixel.getAlpha();
+                        else return pixel;
+                    };
+                    for (int y = 0; y < work.getHeight(); y += 2)
+                    {
+                        const auto* topRow = reinterpret_cast<const Glyph*>(src.getLinePointer(work.getY() + y)) + work.getX();
+                        const auto* bottomRow = reinterpret_cast<const Glyph*>(src.getLinePointer(work.getY() + y + 1)) + work.getX();
+                        auto* first = reinterpret_cast<Pixel*>(dst.getLinePointer(y));
+                        auto* second = reinterpret_cast<Pixel*>(dst.getLinePointer(y + 1));
+                        for (int x = 0; x < work.getWidth(); x += 2)
                         {
-                            const float coverage = (alpha(topRow[x]) + alpha(topRow[x + 1]) + alpha(bottomRow[x]) + alpha(bottomRow[x + 1])) * .25f;
-                            if (coverage < .10f) continue;
-                            intensity = size_t(std::round(coverage * 15.f));
-                        }
-                        else
-                        {
-                            // This path writes fully lit dots. .34 * (4 * 255)
-                            // lies strictly between sums 346 and 347.
                             const int sum = topRow[x].getAlpha() + topRow[x + 1].getAlpha()
-                                + bottomRow[x].getAlpha() + bottomRow[x + 1].getAlpha();
-                            if (sum < 347) continue;
+                                          + bottomRow[x].getAlpha() + bottomRow[x + 1].getAlpha();
+                            if (sum < (cjk ? 102 : 347)) continue;
+                            size_t intensity = 15;
+                            if (cjk)
+                            {
+                                // Four bytes span exactly fifteen levels of
+                                // 68. Only half-step ties (including the .10
+                                // threshold) can depend on float addition order.
+                                intensity = size_t((sum + 34) / 68);
+                                if (sum % 68 == 34)
+                                {
+                                    const auto value = (alpha(topRow[x]) + alpha(topRow[x + 1])
+                                                      + alpha(bottomRow[x]) + alpha(bottomRow[x + 1])) * .25f;
+                                    if (value < .10f) continue;
+                                    intensity = size_t(std::round(value * 15.f));
+                                }
+                            }
+                            const auto& cell = cellPixels[intensity];
+                            first[x] = dot(cell[0]);
+                            first[x + 1] = second[x] = dot(cell[1]);
+                            second[x + 1] = dot(cell[2]);
                         }
-                        const auto& cell = cellPixels[intensity];
-                        first[x] = cell[0];
-                        first[x + 1] = second[x] = cell[1];
-                        second[x + 1] = cell[2];
                     }
-                }
+                };
+                const auto emit = [&]<typename Glyph>()
+                {
+                    if (coverageOnly) drawCells.template operator()<Glyph, juce::uint8>();
+                    else drawCells.template operator()<Glyph, juce::PixelARGB>();
+                };
+                if (alphaGlyphs) emit.template operator()<juce::PixelAlpha>();
+                else emit.template operator()<juce::PixelARGB>();
             }
             work.translate(2 * region.getX(), 2 * region.getY());
             break;
@@ -287,9 +418,8 @@ void screenText(juce::Graphics& g, const juce::String& text, juce::Rectangle<int
         {
             const auto ink = juce::Colours::white.withAlpha(.18f);
            #if JUCE_INTEL && JUCE_64BIT
-            if (rasterOnCpu && mask.getWidth() >= 18 && mask.getHeight() > 2)
+            if (mask.isSingleChannel())
             {
-                mask = mask.convertedToFormat(juce::Image::SingleChannel);
                 auto alpha = mask.createCopy();
                 blurScreenInk(alpha, haloRadius);
                 halo = screenHalo(alpha, haloPadding, ink.getAlpha());
@@ -314,7 +444,8 @@ void screenText(juce::Graphics& g, const juce::String& text, juce::Rectangle<int
                 halo = std::move(haze);
             }
         }
-        if (nativeMasks && mask.isValid() && halo.isValid())
+        const auto pageBytes = nativeMasks && mask.isValid() && halo.isValid() ? shareInkPage(mask, halo) : 0;
+        if (!pageBytes && nativeMasks && mask.isValid() && halo.isValid())
         {
             const juce::NativeImageType native;
             auto dots = native.convert(mask);
@@ -333,7 +464,7 @@ void screenText(juce::Graphics& g, const juce::String& text, juce::Rectangle<int
             const size_t row = size_t(layer.getWidth()) * (layer.isSingleChannel() ? 1u : 4u);
             return ((row + 3) & ~size_t(3)) * size_t(layer.getHeight());
         };
-        const size_t bytes = (storage(mask) + storage(halo)) * (nativeMasks ? 2u : 1u);
+        const size_t bytes = pageBytes ? 2 * pageBytes : (storage(mask) + storage(halo)) * (nativeMasks ? 2u : 1u);
         while (!cache.empty() && (cache.size() >= 256 || cachedBytes + bytes > 64u * 1024u * 1024u))
         {
             cachedBytes -= cache.front().bytes;

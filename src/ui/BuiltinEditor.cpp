@@ -67,7 +67,10 @@ juce::String shortName(juce::RangedAudioParameter& parameter)
     if (id == "highHz") return "High / Hz";
     if (id == "thresholdDb") return "Threshold / dB";
     if (id == "attackMs") return "Attack / ms";
-    if (id == "releaseMs") return "Release / ms";
+    if (id == "releaseMs") return u("释放时间 / ms");
+    if (id == "ceilingDb") return u("峰值上限 / dBFS");
+    if (id == "widthPercent") return u("声场宽度 / %");
+    if (id == "gainDb") return u("增益 / dB");
     if (id == "kneeDb") return "Knee / dB";
     if (id == "makeupDb") return "Makeup / dB";
     if (id == "detectorHighpassHz") return u("检测高通 / Hz");
@@ -152,7 +155,36 @@ juce::String rangeLegend(BasicKind kind, float value)
         return (value > 0.0f ? juce::String("+") : u("−")) + juce::String(juce::roundToInt(std::abs(value)));
     return juce::String(juce::roundToInt(value));
 }
-// Basic machine faceplate, baked once into the cached 2x fascia image. One full-height machined plate
+// The legend, responsive display and grip share one geometry. Keep the
+// original 680 x 270 instrument intact when the rack shares its bay.
+struct BasicBay { juce::Rectangle<int> display, control; };
+BasicBay basicBay(int width, int height, BasicKind kind)
+{
+    if (kind == BasicKind::none) return {};
+    const bool filter = kind == BasicKind::highPass;
+    const int dx = juce::jmax(0, width - 680);
+    const int dy = juce::jmax(0, height - 270);
+    const int growth = juce::jmin(124, dx / 4, dy);
+    const int controlWidth = 216 + growth;
+    const int controlHeight = juce::jmax(1, juce::jmin(210 + growth + dy / 4, height - 60, 356));
+    BasicBay bay;
+    bay.control = {width - controlWidth - 32 - juce::jmin(48, dx / 16), (height - controlHeight) / 2,
+                   controlWidth, controlHeight};
+    if (width < 640 || height < 230) return bay;
+    const int tighten = juce::jlimit(0, 8, (680 - width) / 5);
+    const int left = 174 + juce::jmin(132, dx / 5) - tighten;
+    const int pad = (filter ? 18 : 44) + juce::jmin(70, dy / 6);
+    bay.display = {left, pad, bay.control.getX() - 28 + tighten - left, height - 2 * pad};
+    // Centre the calibrated gain arc on a tall, narrow panel.
+    if (kind == BasicKind::trim)
+    {
+        const int meterHeight = juce::jmin(bay.display.getHeight(), 68 + bay.display.getWidth() * 3 / 5);
+        bay.display = bay.display.withSizeKeepingCentre(bay.display.getWidth(), meterHeight);
+    }
+    return bay;
+}
+
+// Basic machine faceplate, baked once at the display scale. One full-height machined plate
 // per kind (aluminium / champagne / bead-blasted pewter), dark engraved legends and glass behind the
 // slider's numeric text box. Dial and readout are the attached slider's layout in editor coordinates.
 void basicFascia(juce::Graphics& g, juce::Rectangle<int> plate, BasicKind kind, const juce::AudioParameterFloat* amount,
@@ -164,32 +196,29 @@ void basicFascia(juce::Graphics& g, juce::Rectangle<int> plate, BasicKind kind, 
     const auto ink = basicInk(kind), quiet = ink.withAlpha(.82f);
     const float ear = juce::jlimit(30.0f, 38.0f, float(plate.getWidth()) * .03f); // machineShell's mounting ear
     const auto text = plate.toFloat().reduced(ear + 18.0f, 0.0f);
-    const float x = text.getX(), right = text.getRight(), top = float(plate.getY());
-    const bool compact = plate.getHeight() <= 280;
-    const float seam = kind == BasicKind::highPass ? 232.f : float(dial.getX()) - 18.f;
-    const float headingWidth = compact ? juce::jmax(80.f,juce::jmin(kind == BasicKind::highPass ? 150.f : 242.f,seam-x-18.f)) : text.getWidth();
-    const juce::Font legend(juce::FontOptions(10.0f));
-    engrave(g, "YourRack", {x, top + 28.0f, 140.0f, 14.0f}, juce::Font(juce::FontOptions(11.0f)).boldened().withExtraKerningFactor(.32f),
-        ink, juce::Justification::centredLeft);
-    engrave(g, face.model, compact ? juce::Rectangle<float>(x,top+172.f,headingWidth,14.f)
-        : juce::Rectangle<float>(right-180.f,top+28.f,180.f,14.f),legend.boldened().withExtraKerningFactor(.22f),
-        ink,compact ? juce::Justification::centredLeft : juce::Justification::centredRight);
-    engrave(g, u(face.title), {x - 1.0f, top + 50.0f, headingWidth, 34.0f}, juce::Font(juce::FontOptions(26.0f)),
-        ink, juce::Justification::centredLeft);
-    engrave(g, u(face.operation), {x, top + 88.0f, compact ? headingWidth : text.getWidth() - 100.0f, 14.0f}, legend, quiet, juce::Justification::centredLeft);
-    engrave(g, "STEREO", {compact ? x : right - 100.f, top + (compact ? 126.f : 88.f), 100.0f, 14.0f}, juce::Font(juce::FontOptions(9.0f)).withExtraKerningFactor(.25f),
-        quiet, juce::Justification::centredRight);
-    // Cut line under the legends: shadowed upper wall, lit lower wall.
-    if (compact)
+    const auto bay = basicBay(plate.getWidth() + 20, plate.getHeight() + 20, kind);
+    const float x = text.getX();
+    const float span = (bay.display.isEmpty() ? bay.control.getX() : bay.display.getX()) - x - 12.f;
+    const float y = float(plate.getY() + juce::jmax(24, (plate.getHeight() - 182) / 2));
+    const bool roomy = span >= 143.f;
+    const float name = roomy ? 29.f : 24.f;
+    const auto label = [&](const juce::String& caption, float offset, float size, juce::Colour colour, float spacing = 0.f)
     {
-        g.setColour(juce::Colours::black.withAlpha(.22f)); g.fillRect(seam,top+60.f,1.f,float(plate.getHeight())-88.f);
-        g.setColour(juce::Colours::white.withAlpha(.40f)); g.fillRect(seam+1.f,top+60.f,1.f,float(plate.getHeight())-88.f);
-    }
-    else
-    {
-        g.setColour(juce::Colours::black.withAlpha(.22f)); g.fillRect(x,top+118.f,text.getWidth(),1.f);
-        g.setColour(juce::Colours::white.withAlpha(.40f)); g.fillRect(x,top+119.f,text.getWidth(),1.f);
-    }
+        engrave(g, caption, {x, y + offset, span, size + 9.f},
+                juce::Font(juce::FontOptions(size)).withExtraKerningFactor(spacing), colour, juce::Justification::centredLeft);
+    };
+    label("YourRack", 0.f, roomy ? 14.f : 12.f, quiet, .16f);
+    label(u(face.title), 26.f, name, ink);
+    label(u(face.operation), 69.f, roomy ? 14.f : 12.f, quiet);
+    label(u(kind == BasicKind::trim ? "0 dB 保持原音量" : kind == BasicKind::warmth ? "倍数越大，染色越浓" : "削弱截止点以下低频"),
+          94.f, roomy ? 14.f : 12.f, ink);
+    label(face.model, 151.f, roomy ? 13.f : 11.f, quiet, .13f);
+    const float seam = float(bay.control.getX() - 12);
+    const float inset = float(plate.getHeight()) * .14f;
+    const float edge = plate.getY() + inset;
+    g.setColour(juce::Colours::black.withAlpha(.22f)); g.fillRect(seam, edge, 1.f, plate.getHeight() - 2.f * inset);
+    g.setColour(juce::Colours::white.withAlpha(.40f)); g.fillRect(seam + 1.f, edge, 1.f, plate.getHeight() - 2.f * inset);
+    const juce::Font legend(juce::FontOptions(roomy ? 12.f : 10.f));
     if (!dial.isEmpty())
     {
         const auto bounds = dial.toFloat();
@@ -409,8 +438,8 @@ class BuiltinEditor::Knob final : public juce::Component
 {
 public:
     explicit Knob(juce::RangedAudioParameter& parameter, bool spectralLabels = false, bool colourLabels = false,
-                  BasicKind basicKind = BasicKind::none, bool compressorLabels = false, bool outputTrim = false)
-        : title(basicKind != BasicKind::none ? basicControl(basicKind)
+                  BasicKind basicKind = BasicKind::none, bool compressorLabels = false, bool outputTrim = false, bool stereoTrim = false)
+        : title(stereoTrim ? u("输出微调 / dB") : basicKind != BasicKind::none ? basicControl(basicKind)
               : spectralLabels ? spectralName(parameter.getParameterID(), shortName(parameter))
               : colourLabels ? colourName(parameter.getParameterID(), shortName(parameter))
               : compressorLabels ? compressorName(parameter.getParameterID(), shortName(parameter)) : shortName(parameter)),
@@ -422,8 +451,12 @@ public:
         if (basicKind == BasicKind::trim || meterId == "trim" || meterId == "makeupDb" || meterId == "gain"
             || outputTrim)
             hifi::installSignalMeter(slider);
-        slider.setComponentID(parameter.getParameterID()); slider.setTitle(spectralLabels ? title : parameter.getName(128));
-        slider.setTooltip(parameter.getName(128) + u(" · 双击恢复默认值"));
+        slider.setComponentID(parameter.getParameterID());
+        // Existing host automation and screen-reader macros address the
+        // parameter by name. Provide the local legend as its description.
+        slider.setTitle(spectralLabels ? title : parameter.getName(128));
+        if (basic != BasicKind::none) slider.setDescription(title);
+        slider.setTooltip((basic == BasicKind::none ? parameter.getName(128) : title) + u(" · 双击恢复默认值"));
         if (spectralLabels && (parameter.getParameterID() == "attack" || parameter.getParameterID() == "release"))
             slider.setTooltip(u("频谱削减包络的时间常数，按分析步长更新；不是整机延迟或精确的声音响应时间。短窗和标准窗的更新步长不同。 · 双击恢复默认值"));
         if (spectralLabels && parameter.getParameterID() == "lowHz")
@@ -437,6 +470,12 @@ public:
             if (id == "mix") slider.setTooltip(u("0–1，不是百分比。将去直流后的非线性残差叠加到延迟对齐的原声；不是普通干湿交叉淡化。0 保留原声、处理延迟与输出微调。 · 双击恢复默认值"));
             if (id == "trim") slider.setTooltip(u("本实例最后一级输出增益，可留出余量或应用电平补偿；它也影响染色比例为0时的原声。 · 双击恢复默认值"));
         }
+        if (meterId == "widthPercent" || stereoTrim || meterId == "ceilingDb" || meterId == "releaseMs")
+            slider.setTitle(title);
+        if (meterId == "widthPercent")
+            slider.setTooltip(u("100% 保持原宽度，向左收窄，向右加宽并自动预留电平余量。双击恢复 100%。"));
+        if (stereoTrim)
+            slider.setTooltip(u("在自动衰减之后微调输出，双击恢复 0 dB。"));
         if (parameter.getParameterID() == "ceilingDb")
             slider.setTooltip(u("本实例输出的采样峰值上限，不是 true peak。建议放在 MASTER 最后插槽；MASTER 增益、后级插件或原声对照仍可能绕过 / 抬高该上限。"));
         if (parameter.getParameterID() == "releaseMs")
@@ -474,6 +513,22 @@ public:
         addAndMakeVisible(slider);
         attachment = std::make_unique<juce::SliderParameterAttachment>(parameter, slider);
         configureParameterText(slider, parameter);
+        if (spectralLabels && meterId == "depth")
+        {
+            // The control remains normalized. Only the daily readout and
+            // its matching input parser use percent, including bare numbers.
+            slider.textFromValueFunction = [this, raw = slider.textFromValueFunction](double value)
+            {
+                if (!amountDial && raw) return raw(value);
+                return amountDial ? juce::String(value * 100., 1) + " %" : juce::String(value, 2);
+            };
+            slider.valueFromTextFunction = [this, raw = slider.valueFromTextFunction](const juce::String& text)
+            {
+                if (!amountDial && raw) return raw(text);
+                const auto parsed = parseControlText(text, "%", 0, 100);
+                return parsed ? *parsed * .01 : slider.getValue();
+            };
+        }
         if (basic == BasicKind::warmth)
             slider.setTooltip(slider.getTooltip() + u(" · 波形示例使用峰值为 −12 dBFS 的正弦波，显示驱动稳定后的输出。"));
         if (basic == BasicKind::trim)
@@ -485,6 +540,11 @@ public:
             {
                 if (auto* panel = findParentComponentOfClass<BuiltinEditor>())
                     panel->repaint(panel->basicDisplayBounds());
+            };
+        else if (compressorLabels || (colourLabels && meterId == "mix") || meterId == "widthPercent")
+            slider.onValueChange = [this]
+            {
+                if (auto* panel = findParentComponentOfClass<BuiltinEditor>()) panel->refreshDialTargets();
             };
         if (spectralRow) slider.setTooltip(slider.getTooltip().replace(u("双击旋钮"),u("双击推杆")));
         if (spectralPlate)
@@ -501,15 +561,21 @@ public:
     {
         if (basic != BasicKind::none)
         {
-            engrave(g, title, {0.0f, 3.0f, float(getWidth()), 25.0f}, juce::Font(juce::FontOptions(12.0f)).withExtraKerningFactor(.06f),
+            engrave(g, title, {0.0f, 3.0f, float(getWidth()), 25.0f}, juce::Font(juce::FontOptions(getHeight() >= 242 ? 16.f : 14.f)).withExtraKerningFactor(.04f),
                 basicInk(basic), juce::Justification::centred);
+            return;
+        }
+        if (amountDial)
+        {
+            engrave(g, u("抑制强度"), {0, 0, float(getWidth()), 25.f}, juce::Font(juce::FontOptions(17)),
+                    juce::Colour(0xff323b3b), juce::Justification::centred);
             return;
         }
         if (spectralPlate)
         {
             const int captionX = juce::jmax(4, spectralFaceInset - getX());
-            engrave(g, title, spectralRow ? juce::Rectangle<float>(float(captionX), 0, float(getWidth() - captionX - 4), 14)
-                : juce::Rectangle<float>(0, 3, float(getWidth()), 25), juce::Font(juce::FontOptions(12)),
+            engrave(g, title, spectralRow ? juce::Rectangle<float>(float(captionX), 0, float(getWidth() - captionX - 4), float(getHeight() - 26))
+                : juce::Rectangle<float>(0, 3, float(getWidth()), 25), juce::Font(juce::FontOptions(spectralRow && getHeight()<40 ? 10.f : 12.f)),
                 juce::Colour(0xff323b3b), spectralRow ? juce::Justification::centredLeft : juce::Justification::centred);
             return;
         }
@@ -522,7 +588,13 @@ public:
         {
             // Style and the original attached Label are created once. A drawer
             // resize must never replace a numeric editor containing a draft.
-            slider.setBounds(2, 14, getWidth() - 4, 26);
+            slider.setBounds(2, getHeight() - 26, getWidth() - 4, 26);
+            return;
+        }
+        // Resizing a basic machine must not replace an open numeric editor.
+        if (basic != BasicKind::none)
+        {
+            slider.setBounds(8, 29, getWidth() - 16, getHeight() - 33);
             return;
         }
         const int width = juce::jmax(1, getWidth() - 16);
@@ -540,6 +612,16 @@ public:
             if (spectralRow) dial = {};
         }
     }
+    bool editing() const { return slider.isMouseButtonDown() || isControlTextBeingEdited(slider); }
+    void showAmount(bool show)
+    {
+        if (amountDial == show) return;
+        amountDial = show;
+        slider.setTooltip(show ? u("抑制强度按百分比输入。双击恢复默认值。削减还受精细调音中的上限和选择性控制。")
+                               : u("削减深度，范围 0 到 1。双击恢复默认值。"));
+        slider.updateText();
+        repaint();
+    }
     void attachShelf(BuiltinEditor& panel)
     {
         // The attachment dispatches host edits on the message thread too.
@@ -552,7 +634,7 @@ public:
 private:
     juce::String title;
     BasicKind basic = BasicKind::none;
-    bool spectralPlate = false, spectralRow = false;
+    bool spectralPlate = false, spectralRow = false, amountDial = false;
     MeteredSlider slider;
     std::unique_ptr<juce::SliderParameterAttachment> attachment;
 };
@@ -857,7 +939,7 @@ BuiltinEditor::BuiltinEditor(juce::AudioProcessor& owner) : AudioProcessorEditor
         {
             if (ranged->getParameterID() == "swapChannels")
             {
-                fieldSwap.setComponentID("swapChannels");
+                fieldSwap.setComponentID("swapChannels"); fieldSwap.setButtonText(u("交换左右"));
                 fieldSwap.setTitle(u("交换左右声道"));
                 fieldSwap.setClickingTogglesState(true);
                 fieldSwap.setWantsKeyboardFocus(true);
@@ -886,7 +968,8 @@ BuiltinEditor::BuiltinEditor(juce::AudioProcessor& owner) : AudioProcessorEditor
             if (spectral && ranged->getParameterID().startsWith("protect")) continue;
             auto knob = std::make_unique<Knob>(*ranged, spectral, dynamic_cast<ColorProcessor*>(&owner) != nullptr, basicKindOf(owner), dynamic_cast<CompressorProcessor*>(&owner) != nullptr,
                 (dynamic_cast<StereoFieldProcessor*>(&owner) != nullptr || dynamic_cast<QShelfProcessor*>(&owner) != nullptr)
-                    && ranged->getParameterID() == "gainDb");
+                    && ranged->getParameterID() == "gainDb",
+            dynamic_cast<StereoFieldProcessor*>(&owner) != nullptr && ranged->getParameterID() == "gainDb");
             addAndMakeVisible(*knob); knobs.push_back(std::move(knob));
         }
     }
@@ -906,13 +989,17 @@ BuiltinEditor::BuiltinEditor(juce::AudioProcessor& owner) : AudioProcessorEditor
         spectralProtection = std::make_unique<ProtectionControl>(*this);
         addAndMakeVisible(*spectralProtection);
         spectralDetails.setComponentID("spectralDetails");
-        dryCompare.setButtonText(u("听原声 · 延迟对齐"));
+        dryCompare.setButtonText(u("听原声"));
         returnCompare.setButtonText(u("返回对照前"));
-        delta.setButtonText(u("听被移除的声音"));
+        delta.setButtonText(u("只听削减"));
         spectralDetails.setWantsKeyboardFocus(true);
         addAndMakeVisible(spectralDetails);
         spectralDetails.onClick = [this]
         {
+            if (std::any_of(knobs.begin(), knobs.end(), [](const auto& knob) { return knob->editing(); })) return;
+            // End the original host gestures before either graph can move.
+            spectralFocus->endDrag();
+            spectralProtection->endDrag();
             spectralAdvanced = !spectralAdvanced;
             refreshSpectralAdvanced();
             // Same physical chassis: the cache includes visible control wells.
@@ -1038,11 +1125,11 @@ BuiltinEditor::BuiltinEditor(juce::AudioProcessor& owner) : AudioProcessorEditor
         fieldMono.setComponentID("fieldMono"); fieldStereo.setComponentID("fieldStereo");
         fieldMono.setTooltip(u("宽度设为0%，左右声道取平均；反相信号会抵消。输出衰减保持不变，保存会话保留当前参数。"));
         fieldStereo.setTooltip(u("宽度恢复100%；输出衰减保持不变，不是整链原声对照。"));
-        fieldMono.onClick=[this]{writePlain(processor,"widthPercent",0);repaint();};
-        fieldStereo.onClick=[this]{writePlain(processor,"widthPercent",100);repaint();};
+        fieldMono.onClick = [this] { writePlain(processor, "widthPercent", 0); refreshDialTargets(); };
+        fieldStereo.onClick = [this] { writePlain(processor, "widthPercent", 100); refreshDialTargets(); };
         fieldLoad.setComponentID("fieldLoad"); fieldSave.setComponentID("fieldSave");
         fieldLoad.setTooltip(u("从 .stf 载入宽度、输出衰减和左右声道顺序。"));
-        fieldSave.setTooltip(u("将宽度、输出衰减和左右声道顺序导出为可用于设备 APO 的 .stf 文件。"));
+        fieldSave.setTooltip(u("将宽度、输出衰减和声道顺序保存为 .stf 文件。"));
         fieldLoad.onClick=[this]{chooseStereoProfile(false);}; fieldSave.onClick=[this]{chooseStereoProfile(true);};
     }
     if (auto* limiter = dynamic_cast<PeakLimiterProcessor*>(&owner))
@@ -1050,12 +1137,12 @@ BuiltinEditor::BuiltinEditor(juce::AudioProcessor& owner) : AudioProcessorEditor
         for (auto* button : {&limiterLoad, &limiterSave}) { addAndMakeVisible(button); button->setWantsKeyboardFocus(true); }
         limiterLoad.setComponentID("limiterLoad"); limiterSave.setComponentID("limiterSave");
         limiterLoad.setTooltip(u("载入 .lmp 峰值上限与释放时间，仅作用于本实例；前视和处理延迟不变。"));
-        limiterSave.setTooltip(u("保存本实例 .lmp 参数，可用于 AURA APO 配置准备；不应用系统设备。"));
+        limiterSave.setTooltip(u("将峰值上限和释放时间保存为 .lmp 文件。"));
         limiterLoad.onClick = [this] { chooseLimiterProfile(false); };
         limiterSave.onClick = [this] { chooseLimiterProfile(true); };
         addAndMakeVisible(peakClear); peakClear.setComponentID("peakHoldClear");
         peakClear.setWantsKeyboardFocus(true);
-        peakClear.setTooltip(u("从下一个音频块重新记录最大峰值；不复位限幅、前视或音频。停止处理时请求会等待下次处理。"));
+        peakClear.setTooltip(u("从下一块音频重新记录峰值。采用 8×64 FIR 估计，接近奈奎斯特频率时可能低估，未经完整 EBU 验证。"));
         peakClear.onClick = [this, limiter] { limiter->requestPeakHoldClear(); refreshPeakHold(); repaint(); };
     }
     if (auto* shelf = dynamic_cast<QShelfProcessor*>(&owner))
@@ -1094,11 +1181,12 @@ BuiltinEditor::BuiltinEditor(juce::AudioProcessor& owner) : AudioProcessorEditor
     }
     const bool highPassMachine = dynamic_cast<Builtin*>(&owner) != nullptr && basicKindOf(owner) == BasicKind::highPass;
     const bool basicMachine = basicKindOf(owner) != BasicKind::none;
-    setSize(basicMachine ? (highPassMachine ? 900 : 680) : spectral ? 1080 : knobs.size() <= 1 ? 470 : 860, basicMachine ? 270 : spectral ? 426 : dynamic_cast<ColorProcessor*>(&owner) ? 540
-        : dynamic_cast<CompressorProcessor*>(&owner) ? 418 : dynamic_cast<StereoFieldProcessor*>(&owner) ? 720 : dynamic_cast<QShelfProcessor*>(&owner) ? 670 : dynamic_cast<PeakLimiterProcessor*>(&owner) ? 560 : 450);
+    setSize(basicMachine ? (highPassMachine ? 900 : 680) : spectral ? 1080 : knobs.size() <= 1 ? 470 : 860, basicMachine ? 270 : spectral ? 426 : dynamic_cast<ColorProcessor*>(&owner) ? 434
+        : dynamic_cast<CompressorProcessor*>(&owner) ? 418 : supportsResponsiveOutputLayout() ? 396 : dynamic_cast<QShelfProcessor*>(&owner) ? 670 : 450);
+    if (supportsResponsiveOutputLayout()) refreshDialTargets();
     if (highPassMachine) observedHighPassRate = highPassRate();
     if (dynamic_cast<QShelfProcessor*>(&owner)) refreshShelfPresentation();
-    if (!basicMachine || highPassMachine) startTimerHz(15);
+    if (!basicMachine || highPassMachine) startTimerHz(spectral ? 60 : 15);
 }
 BuiltinEditor::~BuiltinEditor()
 {
@@ -1135,6 +1223,59 @@ void BuiltinEditor::setShelfPhaseAction(std::function<void(GraphicEqDesign::Phas
     shelfPhaseAction = std::move(action);
     shelfPhase.setEnabled(bool(shelfPhaseAction));
 }
+bool BuiltinEditor::supportsResponsiveBasicLayout() const noexcept
+{
+    return dynamic_cast<const Builtin*>(&processor) != nullptr;
+}
+bool BuiltinEditor::supportsResponsiveOutputLayout() const noexcept
+{
+    return dynamic_cast<const StereoFieldProcessor*>(&processor)
+        || dynamic_cast<const PeakLimiterProcessor*>(&processor);
+}
+
+namespace
+{
+// Both processors have two large controls and a central, read-only instrument.
+// The same rectangles drive hit targets, cached labels and live invalidation.
+struct OutputLayout
+{
+    using Box = juce::Rectangle<int>;
+    Box title, load, save, left, right, glass, upper, lower, actions, note;
+    explicit OutputLayout(Box bounds)
+    {
+        auto face = bounds.withSizeKeepingCentre(juce::jmin(1180, bounds.getWidth() - 48),
+                                                 juce::jmin(544, bounds.getHeight() - 36));
+        auto header = face.removeFromTop(34);
+        save = header.removeFromRight(108);
+        header.removeFromRight(8);
+        load = header.removeFromRight(108);
+        title = header.withTrimmedRight(12);
+        face.removeFromTop(10);
+        note = face.removeFromBottom(22);
+        face.removeFromBottom(8);
+        actions = face.removeFromBottom(34);
+        face.removeFromBottom(12);
+        const int side = juce::jlimit(144, 244, face.getWidth() * 23 / 100);
+        left = face.removeFromLeft(side);
+        right = face.removeFromRight(side);
+        left = left.withSizeKeepingCentre(side, juce::jmin(left.getHeight(), side + 60));
+        right = right.withSizeKeepingCentre(side, left.getHeight());
+        glass = face.reduced(10, 0);
+        lower = glass.reduced(16, 10);
+        upper = lower.removeFromTop(juce::jmax(52, lower.getHeight() * 32 / 100));
+    }
+};
+
+void fitOutputKeys(const OutputLayout& p, juce::Button& mono, juce::Button& stereo, juce::Button& swap)
+{
+    auto row = p.actions.withSizeKeepingCentre(juce::jmin(600, p.actions.getWidth()), 34);
+    swap.setBounds(row.removeFromRight(162));
+    row.removeFromRight(22);
+    mono.setBounds(row.removeFromLeft((row.getWidth() - 8) / 2));
+    stereo.setBounds(row.withTrimmedLeft(8));
+}
+}
+
 bool BuiltinEditor::supportsResponsiveColourLayout() const noexcept
 { return dynamic_cast<const ColorProcessor*>(&processor) != nullptr; }
 bool BuiltinEditor::supportsResponsiveCompressorLayout() const noexcept
@@ -1144,37 +1285,87 @@ bool BuiltinEditor::supportsResponsiveSpectralLayout() const noexcept
 BuiltinEditor::SpectralLayout BuiltinEditor::spectralLayout() const
 {
     SpectralLayout result;
-    const int inner = getWidth() - 48, right = juce::jlimit(300, 380, juce::roundToInt(inner * .29f));
-    const int left = inner - right - 16, screenX = 24 + left + 16;
-    result.title = {spectralFaceInset, 8, 270 - spectralFaceInset, 30}; result.start = {282, 10, 180, 28}; result.details = {474, 10, 160, 28};
-    result.compareA = {getWidth() - 320, 10, 44, 28}; result.compareB = {getWidth() - 268, 10, 44, 28};
-    result.copy = {getWidth() - 216, 10, 192, 28};
+    const int w = getWidth(), h = getHeight();
+    constexpr int precisionEdge = spectralFaceInset - 6;
+    const int edge = spectralAdvanced ? precisionEdge : spectralFaceInset;
+    const int end = w - edge, inner = end - edge;
+    const int shortfall = juce::jlimit(0, 66, 426 - h);
+    const int top = 48 - shortfall / 11;
+    const int last = h - 50;
+    const int keysY = spectralAdvanced ? 8 : 12;
+    result.details = {end - 142, keysY, 142, 30};
+    result.start = {end - 320, keysY, 168, 30};
+    result.copy = {end - 492, keysY, 154, 30};
+    result.compareB = {end - 542, keysY, 44, 30};
+    result.compareA = {end - 590, keysY, 44, 30};
+    result.title = {edge, keysY, inner - (spectralAdvanced ? 606 : 338), 30};
+
+    // Give the precision controls the same component and text-editor
+    // identities at every drawer size. Only their available travel changes.
+    const int right = juce::jlimit(284, 380, juce::roundToInt((w - 2 * precisionEdge) * .28f));
+    const int screenX = w - precisionEdge - right, left = screenX - precisionEdge - 8;
+    const int rowHeight = 40 - shortfall / 16;
+    const int rowY = last - rowHeight * 4;
     for (int i = 0; i < 3; ++i)
     {
-        const int x = 24 + i * left / 3, end = 24 + (i + 1) * left / 3;
-        result.controls[size_t(i)] = {x, 48, end - x, 150};
-        const int hintX = juce::jmax(spectralFaceInset, x + 8);
-        result.hints[size_t(i)] = {hintX, 210, end - hintX - 8, 36};
-        const int columnX = x + (i ? 1 : 0), columnEnd = end - (i < 2 ? 1 : 0);
-        const int groupX = juce::jmax(spectralFaceInset, columnX + 4);
-        result.groups[size_t(i)] = {groupX, 198, columnEnd - groupX - 4, 14};
+        const int x = precisionEdge + i * left / 3, next = precisionEdge + (i + 1) * left / 3;
+        result.controls[size_t(i)] = {x, top, next - x, rowY - top - 14};
+        const int col = x + 2, width = next - x - 4;
+        result.groups[size_t(i)] = {col + 4, rowY - 14, width - 8, 14};
         static constexpr int groups[3][4] = {{5, 6, 8, -1}, {3, 4, 7, 12}, {9, 10, 11, -1}};
         for (int row = 0; row < 4; ++row)
-            if (groups[i][row] >= 0) result.controls[size_t(groups[i][row])] = {columnX, 212 + row * 40, columnEnd - columnX, 40};
+            if (const int index = groups[i][row]; index >= 0)
+                result.controls[size_t(index)] = {col, rowY + row * rowHeight, width, rowHeight};
     }
-    result.summary = {spectralFaceInset, 266, left - 24, 72};
-    result.band = {screenX, 48, right, 56}; result.bandTitle = {screenX + 12, 52, right - 24, 16};
-    result.bandPlot = {float(screenX + 12), 73, float(right - 24), 3}; result.bandScope = {screenX + 12, 84, right - 24, 16};
-    result.reduction = {screenX, 112, right, 174}; result.reductionTitle = {screenX + 12, 116, 132, 14};
-    result.reductionMaximum = {screenX + right - 144, 116, 132, 14}; result.reductionStatus = {screenX + 12, 130, right - 24, 12};
-    result.reductionPlot = {float(screenX + 38), 148, float(right - 52), 104};
-    result.protectToggle = {screenX + 8, 264, 106, 22}; result.protectValue = {screenX + 122, 268, right - 130, 16};
-    result.focus = {screenX, 294, right, 82}; result.focusTitle = {screenX + 12, 298, right - 24, 14};
-    result.focusValue = {screenX + 12, 314, right - 24, 14}; result.focusPlot = {float(screenX + 38), 333, float(right - 52), 32};
-    result.note = {spectralFaceInset, getHeight() - 50, getWidth() - 2 * spectralFaceInset, 16};
-    result.dry = {spectralFaceInset, getHeight() - 34, 170, 28}; result.restore = {spectralFaceInset + 182, getHeight() - 34, 180, 28};
-    result.difference = {spectralFaceInset + 374, getHeight() - 34, 220, 28};
-    result.listening = {spectralFaceInset + 606, getHeight() - 34, getWidth() - 2 * spectralFaceInset - 606, 28};
+    if (spectralAdvanced)
+    {
+        const int bandHeight = 56 - shortfall / 11;
+        const int focusHeight = 82 - shortfall / 6;
+        const int focusY = last - focusHeight;
+        result.band = {screenX, top, right, bandHeight};
+        result.bandTitle = {screenX + 12, top + 4, right - 24, 16};
+        result.bandPlot = {float(screenX + 12), float(top + 25), float(right - 24), 3};
+        result.bandScope = {screenX + 12, top + bandHeight - 19, right - 24, 16};
+        result.focus = {screenX, focusY, right, focusHeight};
+        result.focusTitle = {screenX + 12, focusY + 4, right - 24, 14};
+        result.focusValue = {screenX + 12, focusY + 20, right - 24, 14};
+        result.focusPlot = {float(screenX + 38), float(focusY + 39), float(right - 52), float(focusHeight - 50)};
+        const int reductionY = result.band.getBottom() + 8;
+        result.reduction = {screenX, reductionY, right, focusY - 8 - reductionY};
+        result.dry = {edge, h - 35, 132, 28};
+        result.restore = {edge + 142, h - 35, 126, 28};
+        result.difference = {edge + 278, h - 35, 160, 28};
+        result.listening = {edge + 448, h - 35, inner - 448, 28};
+    }
+    else
+    {
+        const int dialWidth = juce::jlimit(238, 374, juce::roundToInt(.32f * inner));
+        const int y = 56, bottom = h - 75;
+        const int height = bottom - y;
+        const int dialHeight = juce::jmin(height, dialWidth + 42);
+        result.controls[0] = {end - dialWidth, y + (height - dialHeight) / 2, dialWidth, dialHeight};
+        result.reduction = {edge, y, inner - dialWidth - 22, height};
+        result.summary = {result.reduction.getRight() - 202, bottom - 31, 186, 22};
+        // These keys are mutually exclusive on the listening surface.
+        result.dry = result.restore = {edge, h - 51, 148, 34};
+        result.difference = {edge + 160, h - 51, 148, 34};
+        result.listening = {edge + 324, h - 51, inner - 324, 34};
+    }
+    const auto display = result.reduction;
+    const int x = display.getX(), y = display.getY(), width = display.getWidth(), bottom = display.getBottom();
+    const int padding = spectralAdvanced ? 12 : 18;
+    const int header = spectralAdvanced ? 36 : 55;
+    const int footer = spectralAdvanced ? 34 : 52;
+    const int half = (width - padding * 2) / 2;
+    result.reductionTitle = {x + padding, y + (spectralAdvanced ? 4 : 8), half, spectralAdvanced ? 14 : 22};
+    result.reductionMaximum = result.reductionTitle.translated(half, 0);
+    result.reductionStatus = {x + padding, result.reductionTitle.getBottom(), width - padding * 2, spectralAdvanced ? 12 : 18};
+    result.reductionPlot = {float(x + (spectralAdvanced ? 38 : 46)), float(y + header),
+        float(width - (spectralAdvanced ? 52 : 70)), float(display.getHeight() - header - footer)};
+    result.protectToggle = {x + 8, bottom - (spectralAdvanced ? 22 : 35), 106, spectralAdvanced ? 22 : 28};
+    result.protectValue = {x + 122, result.protectToggle.getCentreY() - 8, spectralAdvanced ? width - 130 : width - 328, 16};
+    result.note = {edge, last, inner, 15};
+    if (!spectralAdvanced) result.note = result.note.withY(h - 71).withHeight(17);
     return result;
 }
 BuiltinEditor::CompressorLayout BuiltinEditor::compressorLayout() const
@@ -1205,13 +1396,13 @@ BuiltinEditor::CompressorLayout BuiltinEditor::compressorLayout() const
 BuiltinEditor::ColourLayout BuiltinEditor::colourLayout() const
 {
     ColourLayout result;
-    result.title = {24, 12, getWidth() - 350, 32};
-    result.compareA = {getWidth() - 302, 12, 48, 32};
-    result.compareB = {getWidth() - 246, 12, 48, 32};
-    result.copy = {getWidth() - 190, 12, 166, 32};
-    result.qualityLabel = {24, 54, 64, 30}; result.quality = {94, 54, 154, 30};
+    result.title = {34, 18, getWidth() - 360, 32};
+    result.compareA = {getWidth() - 302, 18, 48, 32};
+    result.compareB = {getWidth() - 246, 18, 48, 32};
+    result.copy = {getWidth() - 190, 18, 166, 32};
+    result.qualityLabel = {34, 54, 60, 30}; result.quality = {98, 54, 154, 30};
     result.latency = {getWidth() / 2, 54, getWidth() / 2 - 24, 30};
-    result.controls = {24, 100, getWidth() - 48, 166};
+    result.controls = {24, 100, getWidth() - 48, juce::jlimit(166, 316, getHeight() - 246)};
     result.rms = {24, getHeight() - 136, getWidth() - 48, 64};
     result.measure = {34, result.rms.getY() + 8, 160, 30};
     result.apply = {204, result.rms.getY() + 8, 172, 30};
@@ -1220,11 +1411,33 @@ BuiltinEditor::ColourLayout BuiltinEditor::colourLayout() const
     result.dry = {24, getHeight() - 62, 160, 30};
     result.restore = {194, result.dry.getY(), 172, 30};
     result.mix = {382, result.dry.getY(), getWidth() - 406, 30};
-    result.note = {24, getHeight() - 26, getWidth() - 48, 16};
+    result.note = {36, getHeight() - 30, getWidth() - 72, 16};
     return result;
 }
 void BuiltinEditor::resized()
 {
+    if (supportsResponsiveOutputLayout())
+    {
+        const OutputLayout p(getLocalBounds());
+        if (knobs.size() == 2)
+        {
+            knobs[0]->setBounds(p.left);
+            knobs[1]->setBounds(p.right);
+        }
+        if (dynamic_cast<StereoFieldProcessor*>(&processor))
+        {
+            fieldLoad.setBounds(p.load);
+            fieldSave.setBounds(p.save);
+            fitOutputKeys(p, fieldMono, fieldStereo, fieldSwap);
+        }
+        else
+        {
+            limiterLoad.setBounds(p.load);
+            limiterSave.setBounds(p.save);
+            peakClear.setBounds(p.actions.withSizeKeepingCentre(142, 34));
+        }
+        return;
+    }
     if (supportsResponsiveCompressorLayout())
     {
         const auto layout = compressorLayout();
@@ -1253,35 +1466,29 @@ void BuiltinEditor::resized()
         spectralFocus->setBounds(layout.focus);
         spectralFocus->setVisible(spectralAdvanced);
         spectralDetails.setBounds(layout.details); spectralStart.setBounds(layout.start);
+        for (auto* key : {&toneA, &toneB, &toneCopy}) key->setVisible(spectralAdvanced);
+        if (!knobs.empty()) knobs.front()->showAmount(!spectralAdvanced);
         toneA.setBounds(layout.compareA); toneB.setBounds(layout.compareB); toneCopy.setBounds(layout.copy);
         for (size_t i = 0; i < knobs.size() && i < layout.controls.size(); ++i)
         {
-            knobs[i]->setVisible(i < 3 || spectralAdvanced);
+            knobs[i]->setVisible(i == 0 || spectralAdvanced);
             knobs[i]->setBounds(layout.controls[i]);
         }
         if (deltaAttachment) delta.setBounds(layout.difference);
         dryCompare.setBounds(layout.dry); returnCompare.setBounds(layout.restore);
+        refreshComparison();
         return;
     }
     const int columns = juce::jmin(spectral ? 6 : 4, juce::jmax(1, int(knobs.size())));
-    if (basicKindOf(processor) != BasicKind::none && getHeight() <= 300 && knobs.size()==1)
+    if (supportsResponsiveBasicLayout() && knobs.size() == 1)
     {
-        knobs.front()->setBounds(getWidth()-248,30,216,210);
+        knobs.front()->setBounds(basicBay(getWidth(), getHeight(), basicKindOf(processor)).control);
         return;
     }
     const int width = (getWidth() - 64) / columns;
     for (size_t i = 0; i < knobs.size(); ++i)
         knobs[i]->setBounds(32 + int(i % size_t(columns)) * width, 196 + int(i / size_t(columns)) * 174, width, 166);
     if (!highPassPlot().isEmpty() && !knobs.empty()) knobs.front()->setBounds(32, 196, juce::jmin(240, getWidth() - 64), 166);
-    if(dynamic_cast<StereoFieldProcessor*>(&processor)){
-        fieldMono.setBounds(50,408,170,32);fieldStereo.setBounds(236,408,185,32);
-        fieldSwap.setBounds(445,408,170,32);
-        fieldLoad.setBounds(480,54,130,32);fieldSave.setBounds(626,54,130,32);
-    }
-    if (dynamic_cast<PeakLimiterProcessor*>(&processor)) {
-        peakClear.setBounds(getWidth()-178, 386, 128, 32);
-        limiterLoad.setBounds(480, 54, 130, 32); limiterSave.setBounds(626, 54, 130, 32);
-    }
     if (deltaAttachment) delta.setBounds(getWidth() - 292, getHeight() - 77, 252, 32);
     if (restoreShelf.getParentComponent()) restoreShelf.setBounds(getWidth() - 226, 598, 176, 32);
     if (shelfPhase.getParentComponent()) shelfPhase.setBounds(50, 141, 215, 29);
@@ -1328,6 +1535,105 @@ void BuiltinEditor::refreshPeakHold()
         peakClear.setButtonText(pending ? u("等待处理") : u("清零峰值"));
     }
 }
+juce::String BuiltinEditor::colourDelayText() const
+{
+    const auto& colour = static_cast<const ColorProcessor&>(processor);
+    return colour.isPrepared() && colour.getSampleRate() > 0
+        ? juce::String(colour.getLatencySamples()) + u(" 帧 / ") + juce::String(colour.getLatencySamples() * 1000. / colour.getSampleRate(), 2) + " ms"
+        : u("准备后显示");
+}
+BuiltinEditor::LampReading BuiltinEditor::colourMixReading() const
+{
+    const auto mix = plain(processor, "mix");
+    const auto text = mix != 0 ? u("当前染色比例 ") + juce::String(mix * 100.f, 1) + "%"
+        : comparisonReturn ? u("染色已关 · 可恢复至 ") + juce::String(comparisonMix * 100.f, 1) + "%"
+                           : u("染色已关 · 调高染色比例即可开启");
+    return {text, mix == 0};
+}
+juce::String BuiltinEditor::limiterDelayText() const
+{
+    const auto* limiter = static_cast<const PeakLimiterProcessor*>(&processor);
+    const auto rate = limiter->preparedSampleRate();
+    const auto frames = limiter->getLatencySamples();
+    return rate > 0 ? juce::String(frames) + u(" 帧 / ")
+        + juce::String(frames * 1000. / rate, 2) + " ms" : u("准备后显示 · 3 ms");
+}
+float BuiltinEditor::limiterReductionDb() const
+{
+    const auto& limiter = static_cast<const PeakLimiterProcessor&>(processor);
+    return limiter.isPrepared() && limiter.hasOutputPeakObservation() ? limiter.gainReductionDb() : -1.f;
+}
+BuiltinEditor::LampReading BuiltinEditor::limiterPeakReading() const
+{
+    const auto* limiter = static_cast<const PeakLimiterProcessor*>(&processor);
+    const auto peak = limiter->estimatedOutputPeak();
+    const auto reading = !limiter->hasOutputPeakObservation() ? u("等待处理") : !std::isfinite(peak) ? u("无有效读数")
+        : peak > 0 ? juce::String(20 * std::log10(peak), 2) + " dBFS" : u("−∞ dBFS");
+    return {reading, peak > 1};
+}
+BuiltinEditor::StereoReading BuiltinEditor::stereoReading() const
+{
+    const auto* field = static_cast<StereoFieldProcessor*>(&processor);
+    const bool observed = fieldObservation.frames != 0;
+    const bool fresh = observed && field->isPrepared()
+        && juce::Time::getMillisecondCounterHiRes() - fieldUpdatedAt <= 1000.;
+    return {observed, fresh, fieldObservation.validSignal, fieldObservation.validCorrelation,
+            fieldObservation.leftRms, fieldObservation.rightRms, fieldObservation.correlation};
+}
+
+void BuiltinEditor::refreshDialTargets()
+{
+    // SliderParameterAttachment calls on the message thread during a drag,
+    // including changes from automation, numeric entry and double-click.
+    if (const auto* compressor = dynamic_cast<const CompressorProcessor*>(&processor))
+    {
+        if (compressorCurve.changed(compressor->settings()))
+        {
+            const auto layout = compressorLayout();
+            repaint(layout.detector.expanded(2));
+            repaint(layout.plot);
+        }
+    }
+    else if (supportsResponsiveColourLayout())
+    {
+        if (colourMix.changed(colourMixReading())) repaint(colourLayout().mix);
+    }
+    else if (const auto* field = dynamic_cast<const StereoFieldProcessor*>(&processor))
+    {
+        const auto percent = field->settings().widthPercent;
+        if (stereoWidth.changed(percent))
+        {
+            fieldMono.setToggleState(percent == 0, juce::dontSendNotification);
+            fieldStereo.setToggleState(percent == 100, juce::dontSendNotification);
+            repaint(OutputLayout(getLocalBounds()).upper);
+        }
+    }
+}
+void BuiltinEditor::refreshPanelReadings()
+{
+    if (panelSkin.changed(hifi::currentSkin())) repaint();
+    refreshDialTargets();
+    if (supportsResponsiveCompressorLayout())
+    {
+        if (compressorValue.changed(compressorReductionText())) repaint(compressorLayout().reductionValue.expanded(2));
+    }
+    else if (supportsResponsiveColourLayout())
+    {
+        if (colourDelay.changed(colourDelayText())) repaint(colourLayout().latency);
+        if (colourMatch.changed(matchNote)) repaint(colourLayout().match.expanded(2));
+    }
+    else if (dynamic_cast<const PeakLimiterProcessor*>(&processor))
+    {
+        const OutputLayout p(getLocalBounds());
+        if (limiterDelay.changed(limiterDelayText())) repaint(p.note);
+        if (limiterReduction.changed(limiterReductionDb())) repaint(p.upper);
+        if (limiterPeak.changed(limiterPeakReading())) repaint(p.lower);
+    }
+    else if (dynamic_cast<const StereoFieldProcessor*>(&processor))
+    {
+        if (stereoOutput.changed(stereoReading())) repaint(OutputLayout(getLocalBounds()).lower);
+    }
+}
 void BuiltinEditor::timerCallback()
 {
     if (auto* basic = dynamic_cast<Builtin*>(&processor))
@@ -1356,11 +1662,16 @@ void BuiltinEditor::timerCallback()
         delta.setColour(juce::TextButton::buttonColourId, colour);
     refreshLevelMatch(); refreshSpectralDisplay(); refreshComparison(); refreshToneComparison();
     if (spectralProtection) spectralProtection->refresh();
-    refreshSpectralAdvanced();
-    refreshSpectralStart();
     refreshStereoObservation();
-    if (!spectral) { repaint(); return; }
+    if (!spectral) { refreshPanelReadings(); return; }
     const auto current = spectralPaintState(spectralObservation(), spectralNow());
+    // Audio observations can arrive much more often than a tuning edit.
+    // Rebuild descriptive text only when the displayed parameters change.
+    if (!observedSpectralPaint || observedSpectralPaint->parameters != current.parameters)
+    {
+        refreshSpectralAdvanced();
+        refreshSpectralStart();
+    }
     const auto damage = observedSpectralPaint ? spectralPaintDamage(*observedSpectralPaint, current) : spectralFull;
     if (!observedSpectralPaint || observedSpectralPaint->skin != current.skin || observedSpectralPaint->scale != current.scale
         || observedSpectralPaint->bounds != current.bounds || observedSpectralPaint->advanced != current.advanced)
@@ -1417,55 +1728,182 @@ void BuiltinEditor::refreshStereoObservation()
         fieldUpdatedAt = juce::Time::getMillisecondCounterHiRes();
     fieldObservation = value;
 }
-void BuiltinEditor::paintStereoObservation(juce::Graphics& g)
+namespace
 {
-    const auto* field = static_cast<StereoFieldProcessor*>(&processor);
-    const bool observed = fieldObservation.frames != 0;
-    const bool fresh = observed && field->isPrepared()
-        && juce::Time::getMillisecondCounterHiRes() - fieldUpdatedAt <= 1000.;
-    const auto ink = fresh ? hifi::accent : hifi::muted;
-    const auto warning = juce::Colour(0xffe59480);
-    hifi::inset(g, {32, 468, getWidth()-64, 166});
-    hifi::label(g, "OUTPUT / L-R CORRELATION / 300 ms", {50,478,500,18},10,hifi::accent);
-    hifi::label(g, !observed ? u("等待音频窗口") : !fresh ? u("保留读数 / 暂无新窗口")
-        : !fieldObservation.validSignal ? u("无有效信号读数") : u("最近完整窗口"), {560,478,244,18},10,hifi::muted);
-    const float x=50, y=508, width=610;
-    const juce::Rectangle<float> track{x,y,width,14};
-    g.setColour(hifi::base);g.fillRoundedRectangle(track,4);
-    g.setColour(warning.withAlpha(.16f));g.fillRoundedRectangle(track.withWidth(width*.5f),4);
-    for (int tick=0;tick<=20;++tick) {
-        const float tx=x+width*float(tick)/20;
-        g.setColour(hifi::muted.withAlpha(tick%5==0?.5f:.2f));
-        g.drawLine(tx,y+2,tx,y+12,tick%5==0?1.f:.5f);
+void displayPair(juce::Graphics& g, juce::Rectangle<int> row, const juce::String& title,
+                 const juce::String& value, juce::Colour colour, float size = 15.f)
+{
+    const int cut = row.getWidth() * 43 / 100;
+    hifi::screenLabel(g, title, row.withWidth(cut), 12, hifi::muted);
+    hifi::screenText(g, value, row.withTrimmedLeft(cut), size, colour, juce::Justification::centredRight);
+}
+
+void drawLevelStrip(juce::Graphics& g, juce::Rectangle<float> strip, float amount, bool live)
+{
+    amount = juce::jlimit(0.f, 1.f, amount);
+    g.setColour(juce::Colour(0xff353532));
+    g.fillRoundedRectangle(strip, 2);
+    if (amount > 0)
+    {
+        if (live)
+        {
+            juce::ColourGradient levels(juce::Colour(0xff5fc7ad), strip.getX(), 0,
+                                        juce::Colour(0xffed836c), strip.getRight(), 0, false);
+            levels.addColour(.68, juce::Colour(0xffb1dd8d));
+            levels.addColour(.87, juce::Colour(0xffe8c579));
+            g.setGradientFill(levels);
+        }
+        else g.setColour(hifi::muted);
+        g.fillRoundedRectangle(strip.withWidth(amount * strip.getWidth()), 2);
     }
-    if (observed && fieldObservation.validCorrelation) {
-        const float markerX=x+width*float((fieldObservation.correlation+1)*.5);
-        g.setColour(fresh && fieldObservation.correlation<0 ? warning : ink);
-        g.fillRoundedRectangle(markerX-2,y-3,4,20,1);
+}
+}
+
+void BuiltinEditor::paintOutput(juce::Graphics& g)
+{
+    if (getWidth() <= 0 || getHeight() <= 0) return;
+    const auto* field = dynamic_cast<StereoFieldProcessor*>(&processor);
+    const OutputLayout p(getLocalBounds());
+    fascia.paint(g, getLocalBounds(), true, [&](juce::Graphics& bg)
+    {
+        bg.fillAll(hifi::base);
+        hifi::controlFascia(bg, getLocalBounds().reduced(10), false, float(p.glass.getY() - 16));
+        hifi::label(bg, u(field ? "立体声声场" : "峰值限幅"), p.title, 22);
+        hifi::label(bg, field ? "M / S" : "SAMPLE PEAK", p.title.withTrimmedLeft(136), 11, hifi::muted);
+        hifi::inset(bg, p.glass);
+        const auto rule = p.lower.withHeight(1);
+        bg.setColour(hifi::muted.withAlpha(.23f));
+        bg.fillRect(rule);
+    });
+    const auto mint = juce::Colour(0xff92dacc), amber = juce::Colour(0xffecc28d);
+    if (field)
+    {
+        if (g.clipRegionIntersects(p.upper))
+        {
+            const auto percent = field->settings().widthPercent;
+            stereoWidth.painted(percent);
+            const double trim = -20. * std::log10(std::max(1., double(percent) / 100.));
+            const auto mode = u(percent == 0 ? "单声道" : percent < 100 ? "收窄" : percent == 100 ? "原始宽度" : "加宽");
+            displayPair(g, p.upper.withHeight(24), mode,
+                u("自动衰减  ") + juce::String(trim == 0 ? 0. : trim, 2) + " dB", hifi::ink, 12);
+            // Motion is decorative. The gain value above always follows the current parameter.
+            const auto spread = hifi::controlPose(*this, false, false, percent / 200.f, p.upper).position;
+            const float centre = float(p.upper.getCentreX());
+            const float span = p.upper.getWidth() * .5f - 9.f;
+            const float y = float(p.upper.getCentreY()) + 10.f;
+            for (const auto side : {-1.f, 1.f})
+            {
+                const auto colour = side < 0 ? mint : amber;
+                const float edge = centre + side * span * juce::jlimit(0.f, 1.f, spread);
+                g.setColour(colour.withAlpha(.14f));
+                g.drawLine(centre, y, centre + span * side, y, 4);
+                g.setColour(colour.withAlpha(.50f));
+                g.drawLine(centre, y, edge, y, 4);
+                g.setColour(hifi::ink.withAlpha(.48f));
+                const float origin = centre + span * side * .5f;
+                g.drawLine(origin, y - 6, origin, y + 6);
+                g.setColour(colour);
+                g.fillRoundedRectangle(edge - 2.5f, y - 7.f, 5.f, 14.f, 2);
+            }
+        }
+        if (g.clipRegionIntersects(p.lower)) paintStereoObservation(g);
+        if (g.clipRegionIntersects(p.note))
+            hifi::screenText(g, fieldProfileNotice.isNotEmpty() ? fieldProfileNotice
+                : u("加宽时自动衰减。合成单声道时，反相的部分会抵消。"),
+                p.note, 12, hifi::muted, juce::Justification::centred);
     }
-    hifi::label(g,"-1 / ANTI",{50,527,150,17},9,hifi::muted);
-    hifi::label(g,"0",{348,527,30,17},9,hifi::muted);
-    hifi::label(g,"+1 / IN PHASE",{570,527,125,17},9,hifi::muted);
-    const auto correlation = !observed || !fieldObservation.validCorrelation ? u("—")
-        : (fieldObservation.correlation>=0?"+":"")+juce::String(fieldObservation.correlation,2);
-    hifi::screenLabel(g,correlation,{692,505,112,28},22,fresh && fieldObservation.correlation<0?warning:ink);
-    const auto rmsText=[&](double value) {
-        return !observed || !fieldObservation.validSignal ? u("—")
-            : value>0 ? juce::String(20*std::log10(value),1)+" dBFS RMS" : u("−∞ dBFS RMS");
-    };
-    for (int channel=0;channel<2;++channel) {
-        const int left=50+channel*380;
-        const double rms=channel==0?fieldObservation.leftRms:fieldObservation.rightRms;
-        hifi::label(g,channel==0?"L":"R",{left,553,30,22},12,hifi::muted);
-        hifi::screenLabel(g,rmsText(rms),{left+35,553,300,22},14,ink);
-        const juce::Rectangle<float> level{float(left),583,330,6};
-        g.setColour(hifi::base);g.fillRoundedRectangle(level,3);
-        if(observed && fieldObservation.validSignal && rms>0) {
-            const auto amount=float(std::clamp((20*std::log10(rms)+60)/60,0.,1.));
-            g.setColour(fresh && rms>1?warning:ink);g.fillRoundedRectangle(level.withWidth(level.getWidth()*amount),3);
+    else
+    {
+        if (g.clipRegionIntersects(p.upper))
+        {
+            const float reduction = limiterReductionDb();
+            limiterReduction.painted(reduction);
+            displayPair(g, p.upper.withHeight(25), u("增益削减"),
+                reduction < 0 ? u("等待音频") : juce::String(reduction, 2) + " dB", amber, 17);
+            const auto strip = p.upper.toFloat().withHeight(7).withCentre(
+                {float(p.upper.getCentreX()), float(p.upper.getCentreY()) + 10.f});
+            g.setColour(amber.withAlpha(.14f));
+            g.fillRoundedRectangle(strip, 2);
+            if (reduction > 0)
+            {
+                const float span = strip.getWidth() * juce::jmin(1.f, reduction / 24.f);
+                g.setColour(amber);
+                g.fillRoundedRectangle(strip.withLeft(strip.getRight() - span), 2);
+            }
+            g.setColour(juce::Colour(0xff181816));
+            for (int i = 1; i < 24; ++i)
+            {
+                const float x = strip.getX() + strip.getWidth() * (i / 24.f);
+                g.drawLine(x, strip.getY(), x, strip.getBottom(), i % 6 == 0 ? 2.f : 1.f);
+            }
+        }
+        if (g.clipRegionIntersects(p.lower))
+        {
+            const auto peak = limiterPeakReading();
+            limiterPeak.painted(peak);
+            const auto light = peak.emphatic ? juce::Colour(0xfff4997b) : mint;
+            const auto centre = p.lower.withSizeKeepingCentre(p.lower.getWidth(), 106);
+            hifi::screenText(g, u("最高输出峰值 · 估计"), centre.withHeight(20),
+                             13, hifi::muted, juce::Justification::centred);
+            hifi::screenText(g, peak.text, centre.withTrimmedTop(22).withHeight(46),
+                             27, light, juce::Justification::centred);
+            hifi::screenText(g, peak.emphatic ? u("采样间峰值可能超过 0 dBFS") : u("仅限制采样峰值，采样间仍可能过载"),
+                             centre.withTrimmedTop(78), 11, peak.emphatic ? light : hifi::muted, juce::Justification::centred);
+        }
+        if (g.clipRegionIntersects(p.note))
+        {
+            const auto delay = limiterDelayText();
+            limiterDelay.painted(delay);
+            hifi::screenText(g, limiterProfileNotice.isNotEmpty() ? limiterProfileNotice
+                : u("左右联动    ·    前瞻延迟  ") + delay + u("    ·    后级增益仍可能过载"),
+                p.note, 12, hifi::muted, juce::Justification::centred);
         }
     }
-    hifi::label(g,u("本实例输出，含 DC · 任一声道 ≤ −120 dBFS RMS 时不提供相关度 · 负值提示相消风险"),{50,606,740,17},10,hifi::muted);
+}
+
+void BuiltinEditor::paintStereoObservation(juce::Graphics& g)
+{
+    const auto reading = stereoReading();
+    stereoOutput.painted(reading);
+    const auto ink = reading.fresh ? hifi::accent : hifi::muted;
+    const auto warning = juce::Colour(0xffe59480);
+    const auto state = !reading.observed ? u("等待音频") : !reading.fresh ? u("上次相关度")
+        : !reading.validSignal ? u("信号异常") : !reading.validCorrelation ? u("信号过低") : u("左右相关度");
+    const auto rho = !reading.observed || !reading.validCorrelation ? u("—")
+        : (reading.correlation >= 0 ? "+" : "") + juce::String(reading.correlation, 2);
+    const auto light = reading.fresh && reading.validCorrelation && reading.correlation < 0 ? warning : ink;
+    const auto area = OutputLayout(getLocalBounds()).lower.reduced(0, 4);
+    displayPair(g, area.withHeight(24), state, rho, light, 17);
+    const auto rail = area.toFloat().reduced(3, 0).withTrimmedTop(31).withHeight(7);
+    g.setColour(warning.withAlpha(.20f));
+    g.fillRoundedRectangle(rail.withWidth(rail.getWidth() * .5f), 2);
+    g.setColour(juce::Colour(0xff92dacc).withAlpha(.20f));
+    g.fillRoundedRectangle(rail.withLeft(rail.getCentreX()), 2);
+    g.setColour(hifi::muted);
+    g.drawLine(rail.getCentreX(), rail.getY(), rail.getCentreX(), rail.getBottom());
+    if (reading.observed && reading.validCorrelation)
+    {
+        const auto x = rail.getCentreX() + float(reading.correlation) * rail.getWidth() * .5f;
+        g.setColour(light);
+        g.fillRoundedRectangle(x - 2, rail.getY() - 3, 4, 13, 1);
+    }
+    const auto scale = area.withTrimmedTop(42).withHeight(16);
+    hifi::screenLabel(g, u("−1  反相"), scale, 11, hifi::muted);
+    hifi::screenText(g, u("同相  +1"), scale, 11, hifi::muted, juce::Justification::centredRight);
+    hifi::screenText(g, "0", scale, 11, hifi::muted, juce::Justification::centred);
+    const int rowHeight = juce::jmin(38, (area.getHeight() - 60) / 2);
+    for (int i = 0; i < 2; ++i)
+    {
+        auto row = area.withTrimmedTop(area.getHeight() - (2 - i) * rowHeight).withHeight(rowHeight);
+        const auto rms = i == 0 ? reading.left : reading.right;
+        const bool valid = reading.observed && reading.validSignal;
+        const double db = valid && rms > 0 ? 20 * std::log10(rms) : -100.;
+        hifi::screenLabel(g, i == 0 ? "L" : "R", row.removeFromLeft(20), 12, hifi::muted);
+        const auto text = !valid ? u("—") : rms > 0 ? juce::String(db, 1) + " dBFS RMS" : u("−∞ dBFS RMS");
+        hifi::screenText(g, text, row.removeFromRight(115), 11,
+            reading.fresh && rms > 1 ? warning : ink, juce::Justification::centredRight);
+        drawLevelStrip(g, row.withSizeKeepingCentre(row.getWidth(), 6).toFloat(), float((db + 60.) / 60.), reading.fresh);
+    }
 }
 void BuiltinEditor::refreshComparison()
 {
@@ -1476,6 +1914,13 @@ void BuiltinEditor::refreshComparison()
     if (!zeroMix || comparisonGeneration != comparisonChanges.load(std::memory_order_relaxed)) comparisonReturn = false;
     dryCompare.setEnabled(!zeroMix || removed);
     returnCompare.setEnabled(comparisonReturn);
+    if (spectral)
+    {
+        dryCompare.setVisible(spectralAdvanced || !comparisonReturn);
+        returnCompare.setVisible(spectralAdvanced || comparisonReturn);
+        const auto back = spectralAdvanced ? u("返回对照前") : comparisonDelta != 0 ? u("返回削减监听") : u("返回处理");
+        if (returnCompare.getButtonText() != back) returnCompare.setButtonText(back);
+    }
 }
 void BuiltinEditor::refreshToneComparison()
 {
@@ -1508,7 +1953,7 @@ void BuiltinEditor::refreshSpectralAdvanced()
         auto* ranged = dynamic_cast<juce::RangedAudioParameter*>(parameter);
         if (!ranged || dynamic_cast<juce::AudioParameterBool*>(parameter)) continue;
         const auto id = ranged->getParameterID();
-        if (id == "depth" || id == "maxCut" || id == "selectivity") continue;
+        if (id == "depth") continue;
         changed |= std::abs(ranged->getValue() - ranged->getDefaultValue()) > 1e-6f;
         detail += "\n" + spectralName(id, ranged->getName(40)) + ": " + ranged->getText(ranged->getValue(), 40);
     }
@@ -1572,7 +2017,7 @@ bool BuiltinEditor::applySpectralStart(int setting)
 void BuiltinEditor::refreshSpectralStart()
 {
     if (!spectral) return;
-    spectralStart.setButtonText(u("起点 · ") + spectralStartName(processor, currentSpectralStart()));
+    spectralStart.setButtonText(u("预设 · ") + spectralStartName(processor, currentSpectralStart()) + u("  ▾"));
     spectralStart.setTooltip(u("选择起点或保存／载入我的 .asr 调音参数，旋钮仍可手调；不会自动测量或校正。起点保留保护区、立体声联动、Mix、Delta、分析窗口和延迟；参数文件包含保护区和联动，须匹配当前分析窗口。菜单取消不改声音。"));
 }
 void BuiltinEditor::showSpectralStartMenu()
@@ -1732,7 +2177,7 @@ juce::RectangleList<int> BuiltinEditor::spectralDamageRegions(unsigned damage) c
     if (damage & spectralFull) { result.add(getLocalBounds()); return result; }
     const auto layout = spectralLayout();
     const auto add = [&](juce::Rectangle<int> area) { result.add(area.expanded(4).getIntersection(getLocalBounds())); };
-    if (damage & spectralBand) add(layout.band);
+    if ((damage & spectralBand) && !layout.band.isEmpty()) add(layout.band);
     if (damage & spectralReduction) add(layout.reduction);
     if (damage & spectralFocusRegion) add(layout.focus);
     return result;
@@ -1752,7 +2197,7 @@ void BuiltinEditor::paintSpectral(juce::Graphics& g)
         : effect.mode() == SpectralProcessor::AnalysisMode::shortWindow ? u("共振抑制 · 短窗") : u("共振抑制");
     if (g.clipRegionIntersects(layout.title.expanded(2)))
         engrave(g, title, layout.title.toFloat(), juce::Font(juce::FontOptions(22)), juce::Colour(0xff323b3b), juce::Justification::centredLeft);
-    if (g.clipRegionIntersects(layout.band.expanded(4)))
+    if (spectralAdvanced && g.clipRegionIntersects(layout.band.expanded(4)))
     {
         hifi::lacquerGlass(g, layout.band.toFloat(), 4);
         const auto observation = effect.reductionDisplay(); const double rate = observation.sampleRate;
@@ -1779,36 +2224,90 @@ void BuiltinEditor::paintSpectral(juce::Graphics& g)
             + " · " + juce::String(effect.getLatencySamples()*1000./rate,2) + " ms"
             : u("停止时显示参数 · 运行后显示实际频点与延迟"), layout.bandScope, 9, hifi::muted);
     }
-    paintSpectralGroups(g); paintSpectralDisplay(g);
+    if (spectralAdvanced) paintSpectralGroups(g);
+    paintSpectralDisplay(g);
     const auto note = spectralProfileNotice.isNotEmpty() ? spectralProfileNotice
         : effect.mode() == SpectralProcessor::AnalysisMode::bassLong
-            ? u("低频长窗 · 较长延迟与计算突发，建议增大缓冲 · 视频或对话可能不同步")
-            : u("Focus 调整检测敏感度，不是音频 EQ");
-    if (g.clipRegionIntersects(layout.note.expanded(2)))
+            ? u("低频长窗有较长延迟，视频或对话可能不同步")
+            : spectralAdvanced ? u("局部关注只改变检测敏感度") : juce::String();
+    if (note.isNotEmpty() && g.clipRegionIntersects(layout.note.expanded(2)))
         engrave(g, note, layout.note.toFloat(), juce::Font(juce::FontOptions(11)), juce::Colour(0xff323b3b), juce::Justification::centredLeft);
     if (g.clipRegionIntersects(layout.listening.expanded(4)))
     {
         const float mix = plain(processor, "mix");
         const bool removed = plain(processor, "delta") != 0;
         hifi::lacquerGlass(g, layout.listening.toFloat(), 3);
-        const auto caption = removed ? u("监听移除信号") : mix == 0 ? u("监听原声 · 延迟对齐")
+        const auto caption = removed ? u("只听削减部分")
+            : mix == 0 ? (!comparisonReturn && !spectralAdvanced ? u("原声 · 在精细调音中调整混合比例") : u("原声 · 延迟已对齐"))
             : u("处理后 · 混合 ") + juce::String(100.f * mix, 1) + "%";
-        hifi::screenLabel(g, caption, layout.listening.reduced(6,2), 11, mix == 0 || removed ? hifi::accent : hifi::muted);
+        hifi::screenLabel(g, caption, layout.listening.reduced(12, 2), spectralAdvanced ? 12 : 14,
+                          removed ? hifi::copper : hifi::accent);
     }
 }
 void BuiltinEditor::paintSpectralDisplay(juce::Graphics& g)
 {
     const auto layout = spectralLayout();
     if (!g.clipRegionIntersects(layout.reduction.expanded(4))) return;
-    const auto value = static_cast<SpectralProcessor&>(processor).reductionDisplay();
+    const auto& effect = static_cast<SpectralProcessor&>(processor);
+    const auto value = effect.reductionDisplay();
     const bool available = value.sampleRate > 0 && value.frames > 0;
     const bool current = available && spectralNow() - spectralUpdatedAt < 500;
-    hifi::lacquerGlass(g, layout.reduction.toFloat(), 4);
-    hifi::screenLabel(g, u("湿声削减 / dB"), layout.reductionTitle, 11, hifi::accent);
-    const auto& effect = static_cast<SpectralProcessor&>(processor);
-    hifi::screenLabel(g, available ? u("峰值保持 ") + juce::String(effect.maximumObservedCutDb(), 1) + " dB" : u("峰值保持 —"),
-        layout.reductionMaximum, 11, available ? hifi::accent : hifi::muted);
-    auto status = available ? u("暂无新处理帧 · 保留最近读数") : u("等待实际处理帧");
+    const auto plot = layout.reductionPlot;
+    const double top = value.sampleRate > 0 ? std::min(20000., double(value.sampleRate) * .5) : 20000.;
+    const auto glass = layout.reduction.expanded(4);
+    {
+        juce::Graphics::ScopedSaveState screenState(g);
+        g.setOrigin(glass.getPosition());
+        reductionGrid.paint(g, glass.withZeroOrigin(), {top, spectralAdvanced}, [&](juce::Graphics& ink)
+        {
+            juce::Graphics::ScopedSaveState gridState(ink);
+            ink.setOrigin(-glass.getX(), -glass.getY());
+            hifi::lacquerGlass(ink, layout.reduction.toFloat(), 4);
+                for (int cut : {0, 3, 6, 9, 12})
+                {
+                    const float y = plot.getY() + plot.getHeight() * float(cut) / 12;
+                    hifi::screenLine(ink, plot.getX(), float(int(y)), plot.getRight(), float(int(y)), hifi::muted.withAlpha(.16f));
+                    hifi::screenLabel(ink, juce::String(-cut), {int(plot.getX()) - 33, int(y) - 5, 26, 11}, spectralAdvanced ? 9 : 11, hifi::muted);
+                }
+                for (const auto& tick : spectralFrequencyTicks(plot, top))
+                    if (tick.text)
+                    {
+                        hifi::screenLine(ink, float(tick.x), plot.getY(), float(tick.x), plot.getBottom(), hifi::muted.withAlpha(.12f));
+                        hifi::screenText(ink, tick.text, tick.label.translated(0, 1), spectralAdvanced ? 9 : 11, hifi::muted, juce::Justification::centred);
+                    }
+        });
+    }
+    const float low = plain(processor, "lowHz"), high = plain(processor, "highHz");
+    const float limit = plain(processor, "maxCut");
+    if (!spectralAdvanced)
+    {
+        // This faint region marks the requested band, never a simulated spectrum.
+        if (low < high && top > 20)
+        {
+            const auto x = [&](double hz) { return plot.getX() + plot.getWidth()
+                * float(std::log(juce::jlimit(20., top, hz) / 20.) / std::log(top / 20.)); };
+            const float start = x(low), end = x(high);
+            if (end > start)
+            {
+                g.setColour(hifi::accent.withAlpha(.045f));
+                g.fillRect(start, plot.getY(), end - start, plot.getHeight());
+                const float y = plot.getY() + plot.getHeight() * juce::jlimit(0.f, 12.f, limit) / 12;
+                g.setColour(hifi::copper.withAlpha(.44f));
+                for (float mark = start; mark < end; mark += 9.f)
+                    g.fillRect(mark, y, juce::jmin(4.f, end - mark), 1.f);
+            }
+        }
+        hifi::screenText(g, low < high ? u("处理 ") + juce::String(low, 0) + "–" + juce::String(high, 0) + " Hz"
+            : u("频带无效 · 核对高低限"), layout.summary, 12,
+            low < high ? hifi::muted : juce::Colour(0xffe59480), juce::Justification::centredRight);
+    }
+    hifi::screenText(g, u("混合前削减 / dB"), layout.reductionTitle, spectralAdvanced ? 11 : 15,
+                     hifi::accent, juce::Justification::centredLeft);
+    const auto maxLabel = available ? u("峰值保持 ") + juce::String(effect.maximumObservedCutDb(), 1)
+                                    : u("削减上限 ") + juce::String(limit, 1);
+    hifi::screenText(g, maxLabel + " dB", layout.reductionMaximum, spectralAdvanced ? 11 : 13,
+                     available ? hifi::accent : hifi::copper, juce::Justification::centredRight);
+    auto status = available ? u("已停止更新 · 保留最近读数") : u("等待音频");
     if (current)
     {
         // Use the same pre-Mix band observations as the trace. The peak hold
@@ -1821,21 +2320,8 @@ void BuiltinEditor::paintSpectralDisplay(juce::Graphics& g)
         else if (plain(processor, "mix") == 0 && plain(processor, "delta") == 0)
             status += u(" · 原声试听");
     }
-    hifi::screenLabel(g, status, layout.reductionStatus, 10, current ? hifi::accent : hifi::muted);
-    const auto plot = layout.reductionPlot;
-    const double top = value.sampleRate > 0 ? std::min(20000., double(value.sampleRate) * .5) : 20000.;
-    for (int cut : {0, 3, 6, 9, 12})
-    {
-        const float y = plot.getY() + plot.getHeight() * float(cut) / 12;
-        hifi::screenLine(g, plot.getX(), float(int(y)), plot.getRight(), float(int(y)), hifi::muted.withAlpha(.16f));
-        hifi::screenLabel(g, juce::String(-cut), {int(plot.getX()) - 33, int(y) - 5, 26, 11}, 9, hifi::muted);
-    }
-    for (const auto& tick : spectralFrequencyTicks(plot, top))
-        if (tick.text)
-        {
-            hifi::screenLine(g, float(tick.x), plot.getY(), float(tick.x), plot.getBottom(), hifi::muted.withAlpha(.12f));
-            hifi::screenText(g, tick.text, tick.label.translated(0, 1), 9, hifi::muted, juce::Justification::centred);
-        }
+    hifi::screenText(g, status, layout.reductionStatus, spectralAdvanced ? 10 : 13, current ? hifi::accent : hifi::muted,
+                     juce::Justification::centredLeft);
     if (available)
     {
         juce::Path curve;
@@ -1852,38 +2338,22 @@ void BuiltinEditor::paintSpectralDisplay(juce::Graphics& g)
     }
     const float protectedLow=plain(processor,"protectLowHz"), protectedHigh=plain(processor,"protectHighHz");
     const bool protectedBand=plain(processor,"protectEnabled")!=0, valid=protectedLow<protectedHigh;
-    hifi::screenLabel(g,valid?juce::String(protectedLow,0)+"–"+juce::String(protectedHigh,0)+" Hz"
-        :u("低限须小于高限"),layout.protectValue,10,!valid?juce::Colour(0xffe59480):protectedBand?hifi::accent:hifi::muted);
+    if (spectralAdvanced || protectedBand || !valid)
+        hifi::screenText(g, valid ? juce::String(protectedLow, 0) + "–" + juce::String(protectedHigh, 0) + " Hz"
+            : u("低限须小于高限"), layout.protectValue, spectralAdvanced ? 10 : 12,
+            !valid ? juce::Colour(0xffe59480) : protectedBand ? hifi::accent : hifi::muted, juce::Justification::centredLeft);
 }
 void BuiltinEditor::paintSpectralGroups(juce::Graphics& g)
 {
-    const juce::Colour ink(0xff323b3b);
     const auto layout = spectralLayout();
-    bool intersects = !spectralAdvanced && g.clipRegionIntersects(layout.summary.expanded(2));
-    for (const auto& area : spectralAdvanced ? layout.groups : layout.hints)
-        intersects |= g.clipRegionIntersects(area.expanded(2));
-    if (!intersects) return;
-    auto legend = [&](const juce::String& text, juce::Rectangle<int> box, float size)
-    { if (g.clipRegionIntersects(box.expanded(2)))
-        engrave(g, text, box.toFloat(), juce::Font(juce::FontOptions(size)), ink, juce::Justification::centredLeft); };
-    if (!spectralAdvanced)
-    {
-        const char* hints[] = {"越大，共振削减越强", "任何频点最多压低这么多", "越高，只处理更突出的尖峰"};
-        for (int i = 0; i < 3; ++i)
-            legend(u(hints[i]), layout.hints[size_t(i)], 11);
-        legend(u("处理范围 ") + juce::String(plain(processor,"lowHz"),0) + "–" + juce::String(plain(processor,"highHz"),0) + " Hz",
-            layout.summary.withHeight(20), 13);
-        legend(u("起音 ") + juce::String(plain(processor,"attack"),0) + u(" ms · 释放 ") + juce::String(plain(processor,"release"),0)
-            + u(" ms · 联动 ") + juce::String(plain(processor,"stereoLink"),0) + "%", layout.summary.withY(layout.summary.getY()+24).withHeight(20), 12);
-        legend(u("精细调音可调整范围、响应与局部敏感度；当前设置一直保留。"),
-            layout.summary.withY(layout.summary.getY()+48).withHeight(20), 11);
-        return;
-    }
-    const char* titles[] = {"范围 · RANGE", "响应与联动 · RESPONSE", "局部关注 · FOCUS"};
+    const juce::Colour ink(0xff323b3b);
+    const char* titles[] = {"范围", "响应与联动", "局部关注"};
     for (size_t i = 0; i < layout.groups.size(); ++i)
     {
-        legend(u(titles[i]), layout.groups[i], 11);
-        const auto line = layout.groups[i]; g.setColour(ink.withAlpha(.16f));
+        const auto line = layout.groups[i];
+        if (!g.clipRegionIntersects(line.expanded(2))) continue;
+        engrave(g, u(titles[i]), line.toFloat(), juce::Font(juce::FontOptions(11)), ink, juce::Justification::centredLeft);
+        g.setColour(ink.withAlpha(.16f));
         g.drawHorizontalLine(line.getBottom()-1, float(line.getX()), float(line.getRight()));
     }
 }
@@ -1962,17 +2432,7 @@ juce::Point<float> BuiltinEditor::shelfPoint() const
 }
 juce::Rectangle<int> BuiltinEditor::basicDisplayBounds() const
 {
-    const auto kind = basicKindOf(processor);
-    if (kind == BasicKind::warmth || kind == BasicKind::trim)
-    {
-        // Leave both the engraved name and the dial's full hit area clear.
-        if (getHeight() > 300 || getHeight() < 230 || getWidth() < 654) return {};
-        return {174, 44, getWidth() - 450, getHeight() - 88};
-    }
-    const auto plot = highPassPlot();
-    if (plot.isEmpty()) return {};
-    return juce::Rectangle<float>(plot.getX() - 6.f, plot.getY() - 26.f, plot.getWidth() + 12.f,
-        getHeight() <= 300 ? plot.getHeight() + 68.f : 260.f).getSmallestIntegerContainer();
+    return basicBay(getWidth(), getHeight(), basicKindOf(processor)).display;
 }
 BuiltinEditor::TrimReadout BuiltinEditor::trimReadout() const
 {
@@ -1993,7 +2453,7 @@ void BuiltinEditor::paintTrimScale(juce::Graphics& g, bool fixedLayer) const
     const auto glass = screen.reduced(15, 9);
     auto footer = screen.reduced(15, 9).removeFromBottom(juce::jmin(42, screen.getHeight() / 4));
     const juce::Point<float> pivot(float(screen.getCentreX()), float(footer.getY() - 13));
-    const float radius = juce::jmin(float(screen.getWidth()) * .39f, pivot.y - float(screen.getY() + 18));
+    const float radius = juce::jmin(float(screen.getWidth()) * .43f, pivot.y - float(screen.getY() + 18));
     const auto point = [&](float index, float r)
     {
         const auto angle = (index - 3.f) * step;
@@ -2119,13 +2579,9 @@ juce::Rectangle<float> BuiltinEditor::highPassPlot() const
 {
     const auto* basic = dynamic_cast<Builtin*>(&processor);
     if (!basic || !basic->amount || basicKindOf(processor) != BasicKind::highPass) return {};
-    if (getHeight() <= 300)
-    {
-        const float right = float(getWidth()) - 280.f;
-        return right - 252.f < 120.f ? juce::Rectangle<float>() : juce::Rectangle<float>(252.f,40.f,right-252.f,172.f);
-    }
-    const float left = 296.0f, right = float(getWidth()) - 52.0f;
-    return right - left < 120.0f ? juce::Rectangle<float>() : juce::Rectangle<float>(left, 168.0f, right - left, 172.0f);
+    const auto display = basicDisplayBounds();
+    if (display.isEmpty()) return {};
+    return display.reduced(10, 0).withTrimmedTop(30).withTrimmedBottom(46).toFloat();
 }
 static double highPassTargetDb(double hz, double cutoff, double sampleRate)
 {
@@ -2181,17 +2637,26 @@ void BuiltinEditor::paintHighPassResponse(juce::Graphics& g)
     g.setColour(copper.withAlpha(.20f)); g.fillEllipse(juce::Rectangle<float>(20.0f, 20.0f).withCentre(handle));
     g.setColour(copper); g.fillEllipse(juce::Rectangle<float>(8.0f, 8.0f).withCentre(handle));
     g.restoreState();
+    const auto plot = area.toNearestInt();
+    const auto grey = juce::Colour(0xffbcc8ca);
+    const bool wide = plot.getWidth() >= 306;
     for (const double db : {-12.0, -24.0, -36.0, -48.0})
-        hifi::screenLabel(g, juce::String(int(db)), {int(area.getRight()) - 28, int(yAt(db)) - 12, 26, 11}, 8, hifi::muted);
-    hifi::screenLabel(g, u("目标响应 / TARGET"), {int(area.getX()) + 6, int(area.getY()) - 20, 140, 13}, 9, hifi::muted);
-    hifi::screenLabel(g, "0 dB", {int(area.getRight()) - 38, int(area.getY()) + 3, 36, 11}, 8, hifi::muted);
+        hifi::screenText(g, juce::String(int(db)), {plot.getRight() - 38, int(yAt(db)) - 18, 35, 18}, 12.f,
+                         grey, juce::Justification::centredRight);
+    const auto header = plot.withHeight(21).translated(0, -25);
+    hifi::screenText(g, u("目标频响"), header.withWidth(82), 14.f, hifi::ink);
+    const auto khz = juce::String((rate > 0 ? rate : 48000.) / 1000., 3).trimCharactersAtEnd("0").trimCharactersAtEnd(".");
+    hifi::screenText(g, khz + (rate > 0 ? u(" kHz") : u(" kHz 预览")), header.withTrimmedLeft(77),
+                     wide ? 14.f : 12.f, rate > 0 ? grey : copper, juce::Justification::centredRight);
     for (const double hz : {100.0, 1000.0, 10000.0})
-        if (hz < top) hifi::screenLabel(g, hz < 1000 ? juce::String(int(hz)) : juce::String(int(hz / 1000)) + "k", {int(xAt(hz)) - 15, int(area.getBottom()) + 4, 34, 13}, 8, hifi::muted);
-    const double fs = rate > 0 ? rate : 48000.0;
-    const auto khz = juce::String(fs / 1000.0, 3).trimCharactersAtEnd("0").trimCharactersAtEnd(".");
-    hifi::screenLabel(g, juce::String(int(std::lround(cutoff))) + u(" Hz · ") + juce::String(highPassTargetDb(cutoff, cutoff, rate), 1) + u(" dB · ")
-            + khz + (rate > 0 ? u(" kHz") : u(" kHz 预览 · 未准备")),
-        {int(area.getX()), int(area.getBottom()) + 22, int(area.getWidth()), 14}, 9, rate > 0 ? hifi::muted : copper);
+        if (hz < top)
+            hifi::screenText(g, hz < 1000 ? juce::String(int(hz)) : juce::String(int(hz / 1000)) + "k",
+                             {juce::jlimit(plot.getX(), plot.getRight() - 36, int(xAt(hz)) - 18), plot.getBottom() + 1, 36, 17},
+                             12.f, grey, juce::Justification::centred);
+    const auto row = plot.withY(plot.getBottom() + 18).withHeight(22);
+    hifi::screenText(g, juce::String(int(std::lround(cutoff))) + u(" Hz · ")
+        + juce::String(highPassTargetDb(cutoff, cutoff, rate), 1) + u(" dB"), row, 14.f, copper);
+    if (wide) hifi::screenText(g, u("左右拖动橙点"), row, 13.f, grey, juce::Justification::centredRight);
 }
 void BuiltinEditor::endShelfDrag()
 {
@@ -2333,11 +2798,9 @@ void BuiltinEditor::paintColour(juce::Graphics& g)
     g.fillAll(hifi::base);
     if (getWidth() <= 0 || getHeight() <= 0) return;
     const auto layout = colourLayout();
-    if (!fascia.isValid() || fascia.getWidth() != getWidth() * 2 || fascia.getHeight() != getHeight() * 2)
+    fascia.paint(g, getLocalBounds(), true, [&](juce::Graphics& surface)
     {
-        fascia = juce::Image(juce::Image::ARGB, getWidth() * 2, getHeight() * 2, true);
-        juce::Graphics surface(fascia); surface.addTransform(juce::AffineTransform::scale(2.f));
-        hifi::controlFascia(surface, getLocalBounds().reduced(10), true);
+        hifi::controlFascia(surface, getLocalBounds().reduced(10), true, 76.f);
         std::vector<ColourColumn> columns;
         for (auto& knob : knobs)
         {
@@ -2346,26 +2809,22 @@ void BuiltinEditor::paintColour(juce::Graphics& g)
             columns.push_back({id == "knob:drive" || id == "knob:bias" ? 1 : 2, knob->getBounds(), dial, readout});
         }
         colourFascia(surface, getLocalBounds().reduced(10), columns, layout.rms, layout.dry.getY());
-    }
-    g.drawImage(fascia, getLocalBounds().toFloat());
-    auto& colour = static_cast<ColorProcessor&>(processor);
+    });
     hifi::label(g, u("谐波染色"), layout.title, 24);
     hifi::label(g, u("过采样"), layout.qualityLabel, 12, hifi::muted);
     hifi::inset(g, layout.latency);
-    const auto delay = colour.isPrepared() && colour.getSampleRate() > 0
-        ? juce::String(colour.getLatencySamples()) + u(" 帧 / ") + juce::String(colour.getLatencySamples() * 1000. / colour.getSampleRate(), 2) + " ms"
-        : u("准备后显示");
-    hifi::screenLabel(g, u("本机报告延迟：") + delay, layout.latency.reduced(8, 0), 12, hifi::muted);
+    const auto delay = colourDelayText();
+    if (g.clipRegionIntersects(layout.latency)) colourDelay.painted(delay);
+    hifi::screenLabel(g, u("处理延迟  ") + delay, layout.latency.reduced(8, 0), 12, hifi::muted);
     hifi::inset(g, layout.rms);
+    if (g.clipRegionIntersects(layout.match)) colourMatch.painted(matchNote);
     hifi::screenLabel(g, matchNote, layout.match, 11, hifi::muted);
-    hifi::label(g, u("仅本机当前窗口 · RMS 电平对齐，非感知响度 · 应用后重新测量"), layout.matchScope, 10, hifi::muted);
+    hifi::label(g, u("按当前片段匹配 RMS，应用后可重新测量。"), layout.matchScope, 10, hifi::muted);
     hifi::inset(g, layout.mix);
-    const auto mix = plain(processor, "mix");
-    hifi::screenLabel(g, mix != 0 ? u("当前染色比例 ") + juce::String(mix * 100.f, 1) + "%"
-        : comparisonReturn ? u("染色已关 · 可恢复至 ") + juce::String(comparisonMix * 100.f, 1) + "%"
-                           : u("染色已关 · 调高染色比例即可开启"),
-        layout.mix.reduced(8, 0), 13, mix == 0 ? hifi::accent : hifi::muted);
-    hifi::label(g, u("关闭染色后，输出微调仍生效，处理延迟保持不变。"), layout.note, 10, hifi::muted);
+    const auto mix = colourMixReading();
+    if (g.clipRegionIntersects(layout.mix)) colourMix.painted(mix);
+    hifi::screenLabel(g, mix.text, layout.mix.reduced(8, 0), 13, mix.emphatic ? hifi::accent : hifi::muted);
+    hifi::label(g, u("关闭染色时保留输出微调与处理延迟。"), layout.note, 10, hifi::muted);
 }
 juce::String BuiltinEditor::compressorReductionText() const
 {
@@ -2377,23 +2836,29 @@ void BuiltinEditor::paintCompressor(juce::Graphics& g)
 {
     g.fillAll(hifi::base);
     if (getWidth() <= 0 || getHeight() <= 0) return;
-    if (!fascia.isValid() || fascia.getWidth() != getWidth() * 2 || fascia.getHeight() != getHeight() * 2)
+    fascia.paint(g, getLocalBounds(), true, [&](juce::Graphics& surface)
     {
-        fascia = juce::Image(juce::Image::ARGB, getWidth() * 2, getHeight() * 2, true);
-        juce::Graphics surface(fascia); surface.addTransform(juce::AffineTransform::scale(2.f));
         hifi::controlFascia(surface, getLocalBounds().reduced(10), false);
-    }
-    g.drawImage(fascia, getLocalBounds().toFloat());
+    });
     const auto layout = compressorLayout();
     const auto& compressor = static_cast<const CompressorProcessor&>(processor);
     const auto settings = compressor.settings();
     hifi::label(g, u("立体声压缩 · COMPRESSOR"), layout.title, 22);
     hifi::inset(g, layout.reduction);
     hifi::screenLabel(g, u("增益削减 GR · 上块湿声最大值"), layout.reductionTitle, 11, hifi::muted);
-    hifi::screenLabel(g, compressorReductionText(), layout.reductionValue, 22, hifi::accent);
+    if (g.clipRegionIntersects(layout.reductionValue.expanded(2)))
+    {
+        const auto value = compressorReductionText();
+        compressorValue.painted(value);
+        hifi::screenLabel(g, value, layout.reductionValue, 22, hifi::accent);
+    }
+    if (g.clipRegionIntersects(layout.detector.expanded(2)) || g.clipRegionIntersects(layout.plot))
+        compressorCurve.painted(settings);
     hifi::screenLabel(g, settings.detectorHighpassHz > 0
         ? u("检测高通 ") + juce::String(juce::roundToInt(settings.detectorHighpassHz)) + u(" Hz · 左右峰值联动")
         : u("全频检测 · 左右峰值联动"), layout.detector, 11, hifi::muted);
+    hifi::label(g, u("左右峰值联动 · 无前瞻 · 手动补偿仅作用于湿声"), layout.note, 11, hifi::muted);
+    if (!g.clipRegionIntersects(layout.plot)) return;
     hifi::inset(g, layout.plot);
     hifi::screenLabel(g, settings.detectorHighpassHz > 0 ? u("检测支路目标 / dBFS") : u("静态输入 → 输出 / dBFS"),
         layout.plotTitle, 11, hifi::accent);
@@ -2424,10 +2889,11 @@ void BuiltinEditor::paintCompressor(juce::Graphics& g)
     }
     hifi::screenLabel(g, settings.detectorHighpassHz > 0 ? u("含混合/补偿 · 非节目频响") : u("横轴输入 · 纵轴输出 · dBFS"),
         layout.plotScope, 11, hifi::muted);
-    hifi::label(g, u("左右峰值联动 · 无前瞻 · 手动补偿仅作用于湿声"), layout.note, 11, hifi::muted);
 }
 void BuiltinEditor::paint(juce::Graphics& g)
 {
+    panelSkin.painted(hifi::currentSkin());
+    if (supportsResponsiveOutputLayout()) { paintOutput(g); return; }
     if (supportsResponsiveCompressorLayout()) { paintCompressor(g); return; }
     if (supportsResponsiveColourLayout()) { paintColour(g); return; }
     g.fillAll(hifi::base);
@@ -2435,15 +2901,8 @@ void BuiltinEditor::paint(juce::Graphics& g)
     const auto basicKind = basicKindOf(processor);
     const auto* shelf = dynamic_cast<QShelfProcessor*>(&processor);
     if (shelf && observedShelfSkin != hifi::currentSkin()) observedShelfSkin.reset();
-    if ((basicKind != BasicKind::none || shelf) && fasciaSkin != hifi::currentSkin())
+    fascia.paint(g, getLocalBounds(), true, [&](juce::Graphics& surface)
     {
-        fasciaSkin = hifi::currentSkin();
-        fascia = {};
-    }
-    if (!fascia.isValid() || fascia.getWidth() != getWidth() * 2 || fascia.getHeight() != getHeight() * 2)
-    {
-        fascia = juce::Image(juce::Image::ARGB, getWidth() * 2, getHeight() * 2, true);
-        juce::Graphics surface(fascia); surface.addTransform(juce::AffineTransform::scale(2));
         if (spectral)
         {
             std::vector<std::pair<juce::Rectangle<int>, juce::Rectangle<int>>> controls;
@@ -2452,7 +2911,7 @@ void BuiltinEditor::paint(juce::Graphics& g)
                 juce::Rectangle<int> dial, readout; knob->faceGeometry(dial, readout);
                 controls.push_back({dial, readout});
             }
-            spectralFascia(surface, getLocalBounds().withTrimmedTop(10).withTrimmedBottom(10), controls);
+            spectralFascia(surface, getLocalBounds().reduced(0, 2), controls);
         }
         else if (auto* basic = dynamic_cast<Builtin*>(&processor))
         {
@@ -2465,8 +2924,7 @@ void BuiltinEditor::paint(juce::Graphics& g)
         else
             hifi::controlFascia(surface, getLocalBounds().reduced(10),
                 dynamic_cast<ColorProcessor*>(&processor) != nullptr || processor.getName() == "Warmth");
-    }
-    g.drawImage(fascia, getLocalBounds().toFloat());
+    });
     if (basicKind != BasicKind::none)
     {
         if (basicKind == BasicKind::trim) paintTrimScale(g, false);
@@ -2517,36 +2975,6 @@ void BuiltinEditor::paint(juce::Graphics& g)
             hifi::screenLabel(g, text, shelfTransitionBounds(), 16, hifi::accent);
         }
     }
-    else if (auto* field=dynamic_cast<StereoFieldProcessor*>(&processor))
-    {
-        const auto settings=field->settings();const double w=settings.widthPercent/100.;
-        hifi::label(g,"MID / SIDE WIDTH",{50,120,320,18},10,hifi::muted);
-        hifi::screenLabel(g,juce::String(settings.widthPercent,1)+" %",{50,144,320,24},18,hifi::accent);
-        hifi::label(g,"AUTOMATIC HEADROOM / TARGET",{445,120,360,18},10,hifi::muted);
-        hifi::screenLabel(g,juce::String(-20*std::log10(std::max(1.,w)),2)+" dB",{445,144,360,24},18,hifi::accent);
-        hifi::inset(g,{32,374,getWidth()-64,80});
-        hifi::label(g,u("声道"),{50,383,740,18},10,hifi::accent);
-        paintStereoObservation(g);
-    }
-    else if (auto* limiter = dynamic_cast<PeakLimiterProcessor*>(&processor))
-    {
-        hifi::label(g, "STEREO LINK", {50, 120, 210, 18}, 10, hifi::muted);
-        hifi::label(g, "SAMPLE PEAK", {50, 144, 210, 24}, 16, hifi::accent);
-        hifi::label(g, "LOOKAHEAD / PDC", {300, 120, 240, 18}, 10, hifi::muted);
-        const auto rate = limiter->preparedSampleRate();
-        hifi::screenLabel(g, rate > 0 ? juce::String(limiter->getLatencySamples()) + u(" 帧 / ")
-            + juce::String(limiter->getLatencySamples() * 1000. / rate, 2) + " ms" : u("准备后显示 · 3 ms"), {300, 144, 240, 24}, 16);
-        hifi::label(g, "GAIN REDUCTION / LAST BLOCK", {590, 120, 240, 18}, 9, hifi::muted);
-        hifi::screenLabel(g, rate > 0 ? juce::String(limiter->gainReductionDb(), 2) + " dB" : u("尚未处理"), {590, 144, 240, 24}, 18, hifi::accent);
-        hifi::inset(g, {32, 378, getWidth() - 64, 92});
-        hifi::label(g, "OUTPUT PEAK HOLD / 8x64 FIR ESTIMATE", {50, 386, 720, 18}, 10, hifi::muted);
-        const auto peak = limiter->estimatedOutputPeak();
-        const auto reading = !limiter->hasOutputPeakObservation() ? u("等待处理") : !std::isfinite(peak) ? u("无有效读数")
-            : peak > 0 ? juce::String(20 * std::log10(peak), 2) + " dBFS" : u("−∞ dBFS");
-        hifi::screenLabel(g, reading, {50, 407, 230, 25}, 20, peak > 1 ? juce::Colour(0xffe59480) : hifi::accent);
-        hifi::label(g, u("本实例输出 · 峰值保持 · 不增加音频延迟"), {280, 410, 370, 22}, 11, hifi::muted);
-        hifi::label(g, u("8x64 FIR 估计，近 Nyquist 仍可能低估；未通过完整 EBU 测试；不约束采样间峰值或后级输出。"), {50, 444, 720, 18}, 11, hifi::muted);
-    }
     else
     {
         hifi::label(g, "SIGNAL PROCESSOR", {50, 120, 220, 18}, 10, hifi::muted);
@@ -2558,12 +2986,8 @@ void BuiltinEditor::paint(juce::Graphics& g)
             hifi::label(g, delay, {getWidth() / 2, 144, 290, 24}, 16);
         }
     }
-    const juce::String note = dynamic_cast<StereoFieldProcessor*>(&processor) ? (fieldProfileNotice.isNotEmpty() ? fieldProfileNotice
-            : u("加宽自动衰减 · 20 ms 系数平滑 · 0% 单声道会抵消反相内容 · 不增加延迟"))
-        : dynamic_cast<PeakLimiterProcessor*>(&processor) ? (limiterProfileNotice.isNotEmpty() ? limiterProfileNotice : u("立体声联动采样峰值 · 非 true peak · 放在最终输出前；后级增益仍可能过载"))
-        : dynamic_cast<CompressorProcessor*>(&processor) ? u("起音 / 释放为 63.2% 时间常数 · 无前瞻，峰值可能通过 · 手动补偿可能过载")
-        : dynamic_cast<QShelfProcessor*>(&processor) ? u("Q 可产生共振与过冲 · 非自动校正 · 频率上限 0.45Fs · 提升前留出电平余量")
-        : u("真实参数控制 · 双击恢复参数默认值");
+    const auto note = shelf ? u("高 Q 可能产生共振和过冲，提升前请留出电平余量。")
+                            : u("双击旋钮恢复默认值");
     hifi::label(g, note, {32, getHeight() - 77, getWidth() - 64, 29}, 11, hifi::muted);
     hifi::label(g, "NATIVE AUDIO / AURA", {getWidth() - 198, getHeight() - 37, 165, 16}, 9, hifi::muted);
 }
@@ -2599,7 +3023,7 @@ void BuiltinEditor::chooseStereoProfile(bool saving)
     if (fieldChooser) return;
     fieldLoad.setEnabled(false); fieldSave.setEnabled(false);
     fieldChooser = std::make_unique<juce::FileChooser>(saving ? u("保存立体声参数") : u("载入立体声参数"),
-        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("AURA-stereo-field.stf"), "*.stf", true, false, this);
+        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("YourRack-stereo-field.stf"), "*.stf", true, false, this);
     juce::Component::SafePointer<BuiltinEditor> safe(this);
     const int chooserFlags = juce::FileBrowserComponent::canSelectFiles | (saving
         ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting : juce::FileBrowserComponent::openMode);
@@ -2645,7 +3069,7 @@ void BuiltinEditor::chooseLimiterProfile(bool saving)
     if (limiterChooser) return;
     limiterLoad.setEnabled(false); limiterSave.setEnabled(false);
     limiterChooser = std::make_unique<juce::FileChooser>(saving ? u("保存限幅参数") : u("载入限幅参数"),
-        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("AURA-peak-limiter.lmp"), "*.lmp", true, false, this);
+        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("YourRack-peak-limiter.lmp"), "*.lmp", true, false, this);
     juce::Component::SafePointer<BuiltinEditor> safe(this);
     const int chooserFlags = juce::FileBrowserComponent::canSelectFiles | (saving
         ? juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting : juce::FileBrowserComponent::openMode);

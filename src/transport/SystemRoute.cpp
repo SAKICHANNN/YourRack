@@ -1272,6 +1272,7 @@ juce::var SystemRoute::status() const
     set("graphCandidateDeadlineMisses", juce::int64(audio.graphCandidateDeadlineMisses));
     set("graphCandidateLateDropped", juce::int64(audio.graphCandidateLateDropped));
     set("stoppedOnActiveDeadline", audio.stoppedOnActiveDeadline);
+    set("sharedWriteDeferrals", juce::int64(audio.sharedWriteDeferrals));
     set("discontinuities", juce::int64(audio.discontinuities)); set("timestampErrors", juce::int64(audio.timestampErrors));
     if (!configuration.audio.asioCaptureInput)
     {

@@ -490,6 +490,15 @@ int main(int argc, char** argv)
         bounded &= large.writable(queued) <= 8448 - queued && large.writable(queued) <= 4096
             && (queued >= large.queue ? !large.writable(queued) : large.writable(queued) > 0);
     check("384 kHz shared writes fit both the available device space and one worker reserve", bounded);
+    check("the suggested shared reserve covers a catch-up write and the next endpoint period",
+        aura::sharedCatchUpReserveQuanta(3840, 8448) == 31
+        && aura::sharedCatchUpReserveQuanta(3840, 8448) * aura::transport::frames == large.burst + 3840
+        && aura::sharedCatchUpReserveQuanta(4096, 8704) == aura::transport::maximumReservedQuanta);
+    check("a single-write queue or invalid request has no extra catch-up recommendation",
+        !aura::sharedCatchUpReserveQuanta(480, 1056)
+        && !aura::sharedCatchUpReserveQuanta(3840, 7936)
+        && !aura::sharedCatchUpReserveQuanta(480, 8448)
+        && !aura::sharedCatchUpReserveQuanta(0, 0));
     uint32_t occupancy = large.queue;
     for (int wake = 0; wake < 48; ++wake)
     {

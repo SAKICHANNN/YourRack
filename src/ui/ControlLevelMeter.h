@@ -193,6 +193,8 @@ public:
                         cached.addTransform(juce::AffineTransform::scale(key.scale));
                         if (key.separateVerticalFader)
                             hifi::LookAndFeel::drawVerticalFaderTrack(cached, key.sliderBounds, *this);
+                        else if (key.separatePanelDial)
+                            hifi::LookAndFeel::drawPanelDialBody(cached, key.sliderBounds, key.enabled);
                         else if (key.separateMasterDial)
                             hifi::drawAnalogMasterDial(cached, key.sliderBounds.toFloat(), 0,
                                 key.rotaryStart, key.rotaryEnd, *this, hifi::MasterDialLayer::scale);
@@ -205,11 +207,20 @@ public:
         }
         if (background.isValid())
         {
-            g.drawImage(background, getLocalBounds().toFloat());
+            if (key.separatePanelDial)
+            {
+                // Keep the same layer order on moving and stationary frames.
+                // Draw at the original raster scale, including fractional DPI.
+                hifi::LookAndFeel::drawPanelDial(g, key.sliderBounds, float(valueToProportionOfLength(getValue())),
+                                                 key.rotaryStart, key.rotaryEnd, *this, background, key.scale);
+            }
+            else g.drawImage(background, getLocalBounds().toFloat());
             if (key.separateVerticalFader)
             {
                 const auto centreX = key.sliderBounds.toFloat().getCentreX();
-                hifi::LookAndFeel::drawVerticalFaderCap(g, centreX, getPositionOfValue(getValue()), *this);
+                // splitsVerticalFader admits only this exact theme.
+                auto& theme = static_cast<hifi::LookAndFeel&>(getLookAndFeel());
+                theme.drawVerticalFaderCap(g, centreX, getPositionOfValue(getValue()), *this);
             }
             else if (key.separateMasterDial)
             {
@@ -315,11 +326,17 @@ private:
         return isRotary() && getComponentID() == "monitor-master-gain"
             && typeid(theme) == typeid(hifi::LookAndFeel);
     }
+    bool splitsPanelDial(const juce::LookAndFeel& theme) const
+    {
+        return isRotary() && getComponentID() != "monitor-master-gain" && !bool(getProperties()["auraNodeTrimDial"])
+            && typeid(theme) == typeid(hifi::LookAndFeel);
+    }
     void repaintInteraction()
     {
         // Known split instruments draw their pointer and focus outside the scale cache.
         const auto& theme = getLookAndFeel();
-        if (!splitsVerticalFader(theme, bool(getProperties()["auraGainFader"])) && !splitsMasterDial(theme)) cacheDirty = true;
+        if (!splitsVerticalFader(theme, bool(getProperties()["auraGainFader"]))
+            && !splitsMasterDial(theme) && !splitsPanelDial(theme)) cacheDirty = true;
         repaint();
     }
     static bool primaryButton(juce::ModifierKeys mods) noexcept
@@ -377,7 +394,7 @@ private:
         double value = 0, minimum = 0, maximum = 0, interval = 0, skew = 1;
         double low = 0, high = 0;
         bool nodeDial=false, gainFader=false, scaleOnMetal=false, masterDial=false, separateVerticalFader=false;
-        bool separateMasterDial = false;
+        bool separateMasterDial = false, separatePanelDial = false, gainScaleRight = false;
         bool hovered = false, down = false, focused = false, focusedSelf = false, enabled = false, symmetric = false;
         std::array<juce::uint32, 7> colours{};
         bool operator==(const CacheKey&) const = default;
@@ -574,10 +591,12 @@ private:
         key.scaleOnMetal=bool(getProperties()["auraGainScaleOnMetal"]);
         // Derived themes may override drawLinearSlider with different geometry.
         key.separateVerticalFader = splitsVerticalFader(*key.theme, key.gainFader);
+        key.gainScaleRight = key.separateVerticalFader && bool(getProperties()["auraGainScaleRight"]);
         key.separateMasterDial = splitsMasterDial(*key.theme);
+        key.separatePanelDial = splitsPanelDial(*key.theme);
         const auto scale = g.getInternalContext().getPhysicalPixelScaleFactor();
         key.scale = std::isfinite(scale) && scale > 0 ? scale : 1.0f;
-        if (!key.separateVerticalFader && !key.separateMasterDial)
+        if (!key.separateVerticalFader && !key.separateMasterDial && !key.separatePanelDial)
         {
             key.value = getValue();
             key.hovered = isMouseOverOrDragging(); key.down = isMouseButtonDown();

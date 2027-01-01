@@ -134,6 +134,7 @@ juce::var SystemControlView::programmeReadoutChecks(const juce::File& evidence)
     view.session = selected;
     {
         ProgrammeReadout screen;
+        screen.setVisible(true); // JUCE hit testing excludes hidden roots.
         screen.onSearch = [](uint64_t) {};
         screen.onDraftSearch = [] {};
         ProgrammeReadout::Data stopped;
@@ -171,8 +172,28 @@ juce::var SystemControlView::programmeReadoutChecks(const juce::File& evidence)
                 && screen.actionCaption() == juce::String::fromUTF8("调节效果");
         }
         check("locating a saved control leaves the name, bypass marker and main editing key separate", separate);
+        auto editable = stopped;
+        editable.rows.front().orderedOutput = true;
+        editable.appendAtOutput = true;
+        screen.onSavedAppend = [] {};
+        screen.update(editable);
+        screen.setAppendAvailable(true);
+        const juce::Component::SafePointer<juce::Component> appendSaved(screen.findChildWithID("programme-append-saved"));
+        const juce::Component::SafePointer<juce::Component> findSaved(screen.findChildWithID("programme-find"));
+        bool distinct = true;
+        for (const int width : {330, 380, 410, 510, 610, 948})
+        {
+            screen.setSize(width, 86);
+            distinct &= appendSaved && findSaved && appendSaved->getX() == width - 130
+                && findSaved->getX() >= 148 && findSaved->getRight() < appendSaved->getX()
+                && screen.getComponentAt(appendSaved->getBounds().getCentre()) == appendSaved.getComponent()
+                && screen.getComponentAt(findSaved->getBounds().getCentre()) == findSaved.getComponent()
+                && screen.getComponentAt(65, 53) == &screen;
+        }
+        check("edit, find a fader and append remain distinct without replacing keys on resize", distinct);
         stopped.rows.front().machines.push_back({"Second", false});
         screen.update(stopped);
+        check("an unverified path immediately drops the saved append key", !appendSaved);
         check("a second slot withdraws the unique saved destination", !screen.findChildWithID("programme-find")
             && !screen.data().draftSearch);
         auto serial = stopped;
@@ -226,7 +247,7 @@ juce::var SystemControlView::programmeReadoutChecks(const juce::File& evidence)
         {
             ProgrammeReadout::Row bank;
             bank.name = i < 2 ? "Glass" : name;
-            bank.savedChannel = i + 1;
+            bank.channelNumber = i + 1;
             bank.muted = i == 1;
             bank.machines.push_back(row.machines[size_t(i)]);
             if (!i) bank.machines.push_back(row.machines.back());
@@ -360,6 +381,239 @@ juce::var SystemControlView::programmeReadoutChecks(const juce::File& evidence)
         const auto dispatch=[]
         {const auto until=GetTickCount64()+30;MSG message{};while(GetTickCount64()<until)
             {if(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){if(message.message!=WM_QUIT){TranslateMessage(&message);DispatchMessageW(&message);}}else Sleep(1);}};
+        {
+            ProgrammeReadout::Data rack;
+            rack.source = ProgrammeReadout::Source::saved;
+            rack.draftSearch = true;
+            rack.rows.emplace_back().orderedOutput = true;
+            rack.title = juce::String::fromUTF8("夜间聆听");
+            rack.status = juce::String::fromUTF8("已保存");
+            rack.appendAtOutput = true;
+            auto& devices = rack.rows.front().machines;
+            const char* names[]{"均衡器", "温暖", "声场", "温暖", "动态", "声场", "温暖"};
+            for (int i = 0; i < 7; ++i)
+                devices.push_back({juce::String::fromUTF8(names[i]), i == 1, {}, "id-" + juce::String(i), "Warmth"});
+            juce::String opened;
+            int changes = 0;
+            ProgrammeReadout home;
+            home.setSimpleStart(true);
+            home.setSize(658, 86);
+            home.onDraftSearch = [&] { ++changes; };
+            home.onSavedAppend = [&] { ++changes; };
+            home.onSavedEffect = [&](juce::String id) { opened = id; };
+            home.setAppendAvailable(true);
+            home.update(rack);
+            home.addToDesktop(juce::ComponentPeer::windowIsTemporary);
+            home.setVisible(true);
+            auto* rail = home.findChildWithID("programme-shelf");
+            const auto window = [&] {
+                return rail ? dynamic_cast<juce::Viewport*>(rail->findChildWithID("programme-window")) : nullptr;
+            };
+            auto* pane = window();
+            auto* strip = pane ? pane->getViewedComponent() : nullptr;
+            auto* first = strip ? strip->findChildWithID("programme-saved-0") : nullptr;
+            juce::Component::SafePointer<juce::Component> last(strip ? strip->findChildWithID("programme-saved-6") : nullptr);
+            auto* lookup = home.findChildWithID("programme-find");
+            auto* add = home.findChildWithID("programme-append-saved");
+            bool separateKeys = first && last && lookup && add && home.isShowing();
+            if (separateKeys)
+            {
+                const auto picture = [&](juce::String file = {}) {
+                    if (file.isEmpty()) file = "saved-shelf-" + juce::String(home.getWidth()) + ".png";
+                    auto stream = evidence.getChildFile(file).createOutputStream();
+                    auto screenImage = home.createComponentSnapshot(home.getLocalBounds(), true, 1.75f);
+                    juce::Image image(juce::Image::RGB, screenImage.getWidth(), screenImage.getHeight(), true);
+                    {
+                        juce::Graphics g(image);
+                        g.fillAll(juce::Colour(0xff0b0c0c));
+                        g.drawImageAt(screenImage, 0, 0);
+                    }
+                    return stream && juce::PNGImageFormat().writeImageToStream(image, *stream);
+                };
+                const auto eventAt = [](juce::Component* item, float x, juce::ModifierKeys mods = {}, bool drag = false, float downX = 88.f) {
+                    const auto now = juce::Time::getCurrentTime();
+                    return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), {x, 16}, mods,
+                        0, 0, 0, 0, 0, item, item, now, {downX, 16}, now, 1, drag);
+                };
+                const auto hit = [&](juce::Component* item) {
+                    return home.getComponentAt(home.getLocalPoint(item, item->getLocalBounds().getCentre())) == item;
+                };
+                const auto fixed = lookup->getBounds();
+                const auto addBounds = add->getBounds();
+                const int pitch = first->getWidth() + 8;
+                const juce::MouseWheelDetails notch{0, -.2f, false, false, false};
+                first->mouseWheelMove(eventAt(first, 60), notch);
+                const bool started = pane->getViewPositionX() > 0;
+                for (int i = 0; i < 12 && pane->getViewPositionX() != pitch; ++i) dispatch();
+                check("wheel on a machine advances one insert; Find and Add stay put",
+                    started && pane->getViewPositionX() == pitch && !hit(first) && hit(lookup) && hit(add)
+                    && fixed == lookup->getBounds() && addBounds == add->getBounds() && picture());
+                auto* second = strip->findChildWithID("programme-saved-1");
+                if (!second) second = first;
+                const auto down = eventAt(second, 88, juce::ModifierKeys::leftButtonModifier);
+                const auto move = eventAt(second, 8, juce::ModifierKeys::leftButtonModifier, true);
+                const auto up = eventAt(second, 8, {}, true);
+                second->mouseDown(down); rail->mouseDown(down);
+                second->mouseDrag(move); rail->mouseDrag(move);
+                const bool followed = pane->getViewPositionX() == pitch + 80;
+                second->mouseUp(up); rail->mouseUp(up);
+                for (int i = 0; i < 12 && pane->getViewPositionX() != 2 * pitch; ++i) dispatch();
+                check("drag follows the hand then docks without editing or changing the chain",
+                    followed && pane->getViewPositionX() == 2 * pitch && opened.isEmpty() && !changes);
+                first->keyPressed(juce::KeyPress(juce::KeyPress::endKey));
+                const bool atLast = hit(last) && last->hasKeyboardFocus(false)
+                    && pane->getViewArea().getRight() == strip->getWidth();
+                last->keyPressed(juce::KeyPress(juce::KeyPress::spaceKey));
+                dispatch();
+                check("End and Space reveal and edit the last duplicate by identity", atLast && opened == "id-6");
+                int capacity = 0;
+                for (const int width : {330, 465, 470, 534, 538, 662, 802})
+                {
+                    home.setSize(width, 86);
+                    separateKeys &= last && hit(last) && hit(add) && hit(lookup)
+                        && last->getWidth() >= 106 && rail->getRight() < lookup->getX() && lookup->getRight() < add->getX();
+                    const int slots = (pane->getViewWidth() + 8) / (last->getWidth() + 8);
+                    separateKeys &= slots >= capacity;
+                    capacity = slots;
+                    if (width == 330) separateKeys &= picture();
+                }
+                home.setSize(948, 86);
+                separateKeys &= !home.findChildWithID("programme-shelf") && !lookup->isVisible()
+                    && last && last->getParentComponent() == &home && last->hasKeyboardFocus(false)
+                    && hit(last) && hit(add) && picture();
+                home.setSize(658, 86);
+                rail = home.findChildWithID("programme-shelf");
+                separateKeys &= rail && last && last->hasKeyboardFocus(false) && hit(last);
+                auto draft = rack;
+                draft.source = ProgrammeReadout::Source::draft;
+                home.update(draft);
+                home.update(rack);
+                rail = home.findChildWithID("programme-shelf");
+                pane = window();
+                strip = pane ? pane->getViewedComponent() : nullptr;
+                last = strip ? strip->findChildWithID("programme-saved-6") : nullptr;
+                check("returning from a draft resumes on the machine just edited", last && hit(last));
+                opened.clear();
+                if (last) last->keyPressed(juce::KeyPress(juce::KeyPress::spaceKey));
+                std::swap(devices[3], devices[6]);
+                home.update(rack);
+                dispatch();
+                check("reorder discards a queued press even on a visually identical last insert",
+                    !last && opened.isEmpty() && !changes);
+                if (auto* append = home.findChildWithID("programme-append-saved"))
+                    append->keyPressed(juce::KeyPress(juce::KeyPress::spaceKey));
+                dispatch();
+                home.update(draft);
+                devices.push_back({devices[3].name, false, {}, "id-7", "Warmth"});
+                home.update(rack);
+                rail = home.findChildWithID("programme-shelf");
+                pane = window();
+                strip = pane ? pane->getViewedComponent() : nullptr;
+                auto* tail = strip ? strip->findChildWithID("programme-saved-7") : nullptr;
+                check("a confirmed append reveals its new slot without opening it", changes == 1 && tail && hit(tail) && opened.isEmpty());
+                const auto behind = [&] {
+                    rail = home.findChildWithID("programme-shelf");
+                    pane = window();
+                    strip = pane ? pane->getViewedComponent() : nullptr;
+                    return strip != nullptr;
+                };
+                if (auto* append = home.findChildWithID("programme-append-saved"))
+                    append->keyPressed(juce::KeyPress(juce::KeyPress::spaceKey));
+                dispatch();
+                home.update(draft);
+                for (auto& device : devices) device.savedInstance = "other-" + device.savedInstance;
+                home.update(rack);
+                check("changing presets during Add never scrolls an unrelated chain to its tail",
+                    behind() && !pane->getViewPositionX() && changes == 2);
+
+                int toggles = 0, edits = 0;
+                ProgrammeReadout::Target switched, editedTarget;
+                rack.source = ProgrammeReadout::Source::live;
+                rack.chooseLiveEffect = true;
+                rack.effectEpoch = 17;
+                rack.lastEffect = {0, 7};
+                rack.status = juce::String::fromUTF8("运行中");
+                rack.rows.front().routed = true;
+                for (int i = 0; i < int(devices.size()); ++i) devices[size_t(i)].target = {0, i};
+                home.onSearch = [&](uint64_t epoch) { if (epoch == 17) ++changes; };
+                home.onEffect = [&](uint64_t epoch, ProgrammeReadout::Target target) {
+                    if (epoch == 17) { ++edits; editedTarget = target; }
+                };
+                home.onBypass = [&](uint64_t epoch, ProgrammeReadout::Target target, bool bypass) {
+                    if (epoch == 17 && bypass) { ++toggles; switched = target; }
+                };
+                home.update(rack);
+                const bool running = behind();
+                const auto contact = [&](juce::String id) {
+                    return dynamic_cast<ProgrammeButton*>(strip ? strip->findChildWithID("programme-" + id) : nullptr);
+                };
+                auto* machine7 = contact("effect-0-6");
+                auto* machine8 = contact("effect-0-7");
+                auto* power7 = contact("power-0-6");
+                auto* power8 = contact("power-0-7");
+                auto* findLive = home.findChildWithID("programme-find");
+                auto* addLive = home.findChildWithID("programme-append-output");
+                const bool controls = running && machine7 && machine8 && power7 && power8 && findLive && addLive;
+                check("long serial playback resumes with last editor and full adjacent switch", controls
+                    && hit(machine8) && hit(power8) && hit(addLive) && hit(findLive)
+                    && machine8->getRight() == power8->getX() && power8->getRight() == pane->getViewArea().getRight());
+                if (controls)
+                {
+                    check("live slot strip render", picture("shelf-playing.png"));
+                    power7->grabKeyboardFocus();
+                    pane->setViewPosition(0, 0);
+                    const bool outside = !hit(power7);
+                    power7->keyPressed(juce::KeyPress(juce::KeyPress::spaceKey));
+                    dispatch();
+                    check("Space on a scrolled-away switch first brings the full machine back without sound changes",
+                        outside && hit(power7) && hit(machine7) && !toggles);
+                    power8->keyPressed(juce::KeyPress(juce::KeyPress::endKey));
+                    machine8->grabKeyboardFocus();
+                    machine8->keyPressed(juce::KeyPress(juce::KeyPress::leftKey));
+                    const bool sameRole = machine7->hasKeyboardFocus(false);
+                    machine7->keyPressed(juce::KeyPress(juce::KeyPress::spaceKey));
+                    dispatch();
+                    const auto press = eventAt(power7, 14, juce::ModifierKeys::leftButtonModifier, false, 14);
+                    const auto drag = eventAt(power7, 106, juce::ModifierKeys::leftButtonModifier, true, 14);
+                    const auto release = eventAt(power7, 14, {}, true, 14);
+                    const int offset = pane->getViewPositionX();
+                    power7->mouseDown(press); rail->mouseDown(press);
+                    power7->mouseDrag(drag); rail->mouseDrag(drag);
+                    const bool moved = pane->getViewPositionX() < offset;
+                    power7->mouseUp(release); rail->mouseUp(release);
+                    dispatch();
+                    check("name navigation edits the right duplicate and dragging the lamp never bypasses it",
+                        sameRole && edits == 1 && editedTarget == devices[6].target && moved && !toggles);
+                    power7->keyPressed(juce::KeyPress(juce::KeyPress::endKey));
+                    const bool pairVisible = power8->hasKeyboardFocus(false) && hit(power8) && hit(machine8);
+                    power8->keyPressed(juce::KeyPress(juce::KeyPress::spaceKey));
+                    dispatch();
+                    const bool requested = toggles == 1 && switched == devices[7].target && power8->getToggleState();
+                    devices[7].bypassed = true;
+                    home.update(rack);
+                    check("acknowledgement changes only the paired lamp and keeps the shelf in position",
+                        pairVisible && requested && power8 == contact("power-0-7") && !power8->getToggleState()
+                        && power7->getToggleState() && hit(machine8) && hit(power8));
+                    home.setPowerContext(true, false);
+                    check("reference mode blocks the live switches", !power8->isEnabled() && !power7->isEnabled());
+                    home.setPowerContext(false, false);
+                    home.setSize(1100, 86);
+                    const bool wide = !home.findChildWithID("programme-shelf")
+                        && home.findChildWithID("programme-power-0-7") == power8 && hit(power8) && hit(machine8);
+                    home.setSize(335, 86);
+                    const bool narrow = behind() && power8 == contact("power-0-7") && hit(machine8) && hit(power8);
+                    if (narrow) power7->triggerClick();
+                    ++rack.effectEpoch;
+                    home.update(rack);
+                    dispatch();
+                    check("one- and eight-key widths reuse contacts but a new graph drops queued switching",
+                        wide && narrow && toggles == 1 && edits == 1);
+                }
+            }
+            check("saved chains fit whole keys, retain focus across reparenting, and always expose Add", separateKeys);
+            home.setVisible(false);
+            home.removeFromDesktop();
+        }
         ProgrammeReadout entry;entry.setSize(360,86);entry.setVisible(true);entry.update(many);
         int activations=0;entry.onClick=[&]{++activations;};
         const auto completeText=entry.getText(),description=entry.getDescription();
@@ -539,8 +793,43 @@ juce::var SystemControlView::programmeReadoutChecks(const juce::File& evidence)
                     }
                 }
                 check("four direct effect keys fit by compacting only the add caption before falling back to More", narrow && direct);
+                // The last editor jumps from fourth to second while the
+                // third one disappears. Only the surviving pair may act.
+                auto previousOpen = std::move(entry.onEffect);
+                auto previousToggle = std::move(entry.onBypass);
+                four.reference = false;
+                entry.update(four);
+                int opened = 0, toggled = 0;
+                const auto lastTarget = four.lastEffect;
+                entry.onEffect = [&](uint64_t epoch, ProgrammeReadout::Target t)
+                { opened += epoch == four.effectEpoch && t == lastTarget ? 1 : 100; };
+                entry.onBypass = [&](uint64_t epoch, ProgrammeReadout::Target t, bool bypass)
+                { toggled += epoch == four.effectEpoch && t == lastTarget && !bypass ? 1 : 100; };
+                const auto keyAt = [&](const char* id)
+                { return juce::Component::SafePointer<ProgrammeButton>(dynamic_cast<ProgrammeButton*>(entry.findChildWithID(id))); };
+                auto recentName = keyAt("programme-effect-2-1"), recentSwitch = keyAt("programme-power-2-1");
+                auto hidden = keyAt("programme-effect-2-0"), add = keyAt("programme-append-output");
+                const bool complete = recentName && recentSwitch && recentSwitch->isEnabled() && hidden && add;
+                if (complete) { hidden->triggerClick(); recentName->keyPressed(juce::KeyPress(juce::KeyPress::spaceKey)); }
+                entry.setSize(554, 86);
+                dispatch();
+                check("resizing follows the resumed processor and cancels a queued hit on the hidden neighbour",
+                      complete && !hidden && opened == 1 && recentName && recentSwitch && add
+                      && recentName->getRight() == recentSwitch->getX() && entry.findChildWithID("programme-effects-more")
+                      && entry.getComponentAt(recentName->getBounds().getCentre()) == recentName.getComponent());
+                if (recentSwitch) recentSwitch->triggerClick();
+                entry.setSize(682, 86);
+                dispatch();
+                check("a moving live power key keeps its target and waits for the worker lamp",
+                      toggled == 1 && opened == 1 && recentName && recentSwitch && !recentSwitch->getToggleState()
+                      && recentName->getRight() == recentSwitch->getX() && add
+                      && !entry.findChildWithID("programme-effects-more") && entry.findChildWithID("programme-effect-2-0"));
+                entry.onEffect = std::move(previousOpen);
+                entry.onBypass = std::move(previousToggle);
                 entry.setSize(760, 86);
                 entry.update(keys);
+                check("a replacement inventory retires retained controls even at the same slot address",
+                      !recentName && !recentSwitch && !add);
             }
             entry.setAppendAvailable(true);
             if (auto* plus = dynamic_cast<ProgrammeButton*>(entry.findChildWithID("programme-append-output")))

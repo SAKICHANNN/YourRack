@@ -54,18 +54,19 @@ inline juce::var spectralEditorLayoutChecks(const juce::File& directory)
             && panel->supportsResponsiveSpectralLayout() && !panel->supportsResponsiveCompressorLayout()
             && panel->getWidth()==1080 && panel->getHeight()==426);
         if (!panel) continue;
-        panel->stopTimer(); std::array<juce::Component*,13> originals{};
+        panel->stopTimer(); panel->setVisible(true); std::array<juce::Component*,13> originals{};
         for (size_t i=0;i<ids.size();++i) originals[i]=find(find,*panel,ids[i]);
         juce::MemoryBlock before,after; effect.getStateInformation(before); const auto latency=effect.getLatencySamples();
         bool fits=true, rendered=true, readableAxis=true; int smallestTravel=99999;
         for (int advanced=0;advanced<2;++advanced)
         {
-            if (advanced) { panel->spectralDetails.onClick(); fits &= !panel->fascia.isValid(); }
+            if (advanced) { panel->spectralDetails.onClick(); fits &= !panel->fascia.cachedImage().isValid(); }
             const juce::Point<int> size = mode==SpectralProcessor::AnalysisMode::standard ? juce::Point<int>{1080,426} : juce::Point<int>{1187,426};
             fits &= NativeEditorViewport::fitOwnedEditor(*panel,size,12) && panel->getWidth()==size.x && panel->getHeight()==size.y;
             const auto layout=panel->spectralLayout();
             for (const auto plot : {layout.reductionPlot, layout.focusPlot})
             {
+                if (plot.isEmpty()) { readableAxis &= !advanced && plot == layout.focusPlot; continue; }
                 const auto ticks = panel->spectralFrequencyTicks(plot, 20000);
                 readableAxis &= ticks.front().x == juce::roundToInt(plot.getX()) && ticks.back().x == juce::roundToInt(plot.getRight());
                 for (size_t i = 1; i < ticks.size(); ++i)
@@ -74,8 +75,14 @@ inline juce::var spectralEditorLayoutChecks(const juce::File& directory)
                 const auto atLowRate = panel->spectralFrequencyTicks(plot, 4000);
                 readableAxis &= atLowRate[2].text && !atLowRate[3].text && !atLowRate[4].text;
             }
-            const std::array<juce::Rectangle<int>,11> fixed{layout.title,layout.start,layout.details,layout.compareA,layout.compareB,
-                layout.copy,layout.band,layout.reduction,layout.dry,layout.restore,layout.difference};
+            std::vector<juce::Rectangle<int>> fixed{layout.title,layout.start,layout.details,layout.reduction,
+                layout.dry,layout.difference,layout.listening};
+            if (advanced) fixed.insert(fixed.end(),{layout.compareA,layout.compareB,layout.copy,layout.band,layout.restore,layout.focus});
+            else fits &= layout.dry == layout.restore && layout.reduction.contains(layout.summary)
+                && !layout.summary.intersects(layout.protectValue) && !layout.summary.intersects(layout.protectToggle);
+            fits &= panel->toneA.isVisible() == bool(advanced) && panel->toneB.isVisible() == bool(advanced)
+                && panel->toneCopy.isVisible() == bool(advanced) && panel->dryCompare.isVisible()
+                && panel->returnCompare.isVisible() == bool(advanced);
             for (size_t i=0;i<fixed.size();++i)
             {
                 fits &= panel->getLocalBounds().contains(fixed[i]);
@@ -83,9 +90,10 @@ inline juce::var spectralEditorLayoutChecks(const juce::File& directory)
             }
             auto* focus=find(find,*panel,"spectralFocusPlot"); auto* protection=find(find,*panel,"spectralProtectionPlot");
             fits &= focus && protection && focus->getBounds()==layout.focus && focus->isVisible()==bool(advanced)
-                && protection->getBounds()==layout.reductionPlot.toNearestInt() && layout.reductionPlot.getHeight()==104
-                && layout.focusPlot.getHeight()==32 && layout.focus.getHeight()==82
-                && layout.focus.toFloat().contains(layout.focusPlot) && layout.reduction.toFloat().contains(layout.reductionPlot)
+                && protection->getBounds()==layout.reductionPlot.toNearestInt() && layout.reduction.toFloat().contains(layout.reductionPlot)
+                && (advanced ? layout.reductionPlot.getHeight()==104 && layout.focusPlot.getHeight()==32
+                    && layout.focus.getHeight()==82 && layout.focus.toFloat().contains(layout.focusPlot)
+                    : layout.reductionPlot.getHeight()>160 && layout.focus.isEmpty() && layout.band.isEmpty())
                 && !layout.protectToggle.intersects(layout.protectValue) && !layout.protectToggle.toFloat().intersects(layout.reductionPlot)
                 && !layout.focus.intersects(layout.note) && !layout.note.intersects(layout.dry)
                 && panel->getLocalBounds().contains(layout.note) && panel->getLocalBounds().contains(layout.listening)
@@ -95,7 +103,7 @@ inline juce::var spectralEditorLayoutChecks(const juce::File& directory)
                 auto* slider=dynamic_cast<juce::Slider*>(find(find,*panel,ids[i])); juce::Label* label=nullptr;
                 if (slider) for (auto* child:slider->getChildren()) if(auto* candidate=dynamic_cast<juce::Label*>(child)) label=candidate;
                 if (!slider || !label) { fits=false;continue; }
-                auto* control=slider->getParentComponent(); const bool visible=i<3 || advanced;
+                auto* control=slider->getParentComponent(); const bool visible=i==0 || advanced;
                 const auto face=slider->getLookAndFeel().getSliderLayout(*slider);
                 const int travel=slider->isHorizontal() ? juce::roundToInt(std::abs(slider->getPositionOfValue(slider->getMaximum())-slider->getPositionOfValue(slider->getMinimum()))) : 0;
                 fits &= originals[i]==slider && control->getBounds()==layout.controls[i] && control->isVisible()==visible
@@ -107,12 +115,41 @@ inline juce::var spectralEditorLayoutChecks(const juce::File& directory)
                     fits &= panel->getLocalBounds().contains(panel->getLocalArea(label,label->getLocalBounds()))
                         && !control->getBounds().intersects(layout.note) && !control->getBounds().intersects(layout.reduction)
                         && !control->getBounds().intersects(layout.band) && !control->getBounds().intersects(layout.focus);
-                    for (size_t j=i+1;j<ids.size();++j) if(j<3 || advanced) fits &= !control->getBounds().intersects(layout.controls[j]);
+                    for (size_t j=i+1;j<ids.size();++j) if(j==0 || advanced) fits &= !control->getBounds().intersects(layout.controls[j]);
                 }
             }
             auto* receipt=new juce::DynamicObject();receipt->setProperty("mode",int(mode));receipt->setProperty("advanced",bool(advanced));
             receipt->setProperty("width",size.x);receipt->setProperty("height",size.y);receipt->setProperty("minimumThumbTravel",smallestTravel);geometry.add(juce::var(receipt));
             rendered &= panel->screenshot(directory.getChildFile("spectral-"+juce::String(int(mode))+(advanced?"-advanced.png":"-front.png"))).isEmpty();
+            bool compact = true;
+            for (auto deskSize : {juce::Point<int>{920,360}, {960,390}, {1040,410}})
+            {
+                compact &= NativeEditorViewport::fitOwnedEditor(*panel,deskSize,12) && panel->getWidth()==deskSize.x && panel->getHeight()==deskSize.y;
+                const auto mini=panel->spectralLayout();
+                compact &= !mini.title.intersects(advanced ? mini.compareA : mini.start)
+                    && !mini.protectToggle.intersects(mini.protectValue) && !mini.protectValue.intersects(mini.summary)
+                    && !mini.protectToggle.toFloat().intersects(mini.reductionPlot)
+                    && !mini.reduction.intersects(mini.listening) && !mini.note.intersects(mini.listening)
+                    && !mini.reduction.intersects(mini.focus) && !mini.reduction.intersects(mini.band)
+                    && (advanced ? mini.focusPlot.getHeight()>=20 && mini.reductionPlot.getHeight()>=50 : mini.reductionPlot.getHeight()>120);
+                for (size_t i=0; i<ids.size(); ++i)
+                {
+                    auto* slider=dynamic_cast<juce::Slider*>(originals[i]);
+                    if (!slider || slider->getParentComponent()->isVisible()!=(i==0||advanced)) { compact=false; continue; }
+                    if (i && !advanced) continue;
+                    const auto box=slider->getLookAndFeel().getSliderLayout(*slider);
+                    const auto dial=panel->getLocalArea(slider,box.sliderBounds);
+                    const auto readout=panel->getLocalArea(slider,box.textBoxBounds);
+                    auto* hit=panel->getComponentAt(dial.getCentre());
+                    compact &= dial.getWidth()>=30 && dial.getHeight()>=14 && !dial.intersects(readout)
+                        && panel->getLocalBounds().contains(readout) && panel->getLocalBounds().contains(dial)
+                        && !mini.note.intersects(readout) && !mini.reduction.intersects(dial) && (hit==slider || slider->isParentOf(hit));
+                }
+                if (deskSize.x==920 && mode==SpectralProcessor::AnalysisMode::standard)
+                    rendered &= panel->screenshot(directory.getChildFile(advanced?"spectral-compact-advanced.png":"spectral-compact-front.png")).isEmpty();
+            }
+            check(prefix+(advanced?"compact advanced controls have individual pointer targets":"compact depth dial and listening strip fit without scrolling"),compact);
+            NativeEditorViewport::fitOwnedEditor(*panel,size,12);
         }
         effect.getStateInformation(after);
         check(prefix+"frequency labels stay separated and centered on their actual ticks", readableAxis);
@@ -256,16 +293,20 @@ inline juce::var spectralEditorLayoutChecks(const juce::File& directory)
         juce::Viewport viewport;viewport.setScrollBarsShown(true,true);viewport.setScrollBarThickness(12);viewport.setViewedComponent(panel,false);
         viewport.setBounds(0,0,1187,426);NativeEditorViewport::fitOwnedEditor(*panel,{1187,426},12);
         const bool ordinary=!viewport.getHorizontalScrollBar().isVisible() && !viewport.getVerticalScrollBar().isVisible();
-        viewport.setBounds(0,0,1000,400);NativeEditorViewport::fitOwnedEditor(*panel,{1000,400},12);
-        check("ordinary shallow drawers need no scrollbar while undersized drawers retain native access",ordinary
-            && panel->getWidth()>=1080 && panel->getHeight()>=426 && viewport.getHorizontalScrollBar().isVisible() && viewport.getVerticalScrollBar().isVisible());
+        viewport.setBounds(0,0,920,360); NativeEditorViewport::fitOwnedEditor(*panel,{920,360},12);
+        const bool compact=!viewport.getHorizontalScrollBar().isVisible() && !viewport.getVerticalScrollBar().isVisible();
+        viewport.setBounds(0,0,800,320); NativeEditorViewport::fitOwnedEditor(*panel,{800,320},12);
+        check("ordinary and compact drawers need no scrollbar while undersized drawers retain native access",ordinary && compact
+            && panel->getWidth()>=920 && panel->getHeight()>=360 && viewport.getHorizontalScrollBar().isVisible() && viewport.getVerticalScrollBar().isVisible());
         viewport.setViewedComponent(nullptr,false);
     }
-    PeakLimiterProcessor limiter;BuiltinEditor fixedLimiter(limiter);fixedLimiter.stopTimer();const auto limiterBounds=fixedLimiter.getBounds();
+    PeakLimiterProcessor limiter;BuiltinEditor outputPanel(limiter);outputPanel.stopTimer();
     Builtin warmth("Warmth");BuiltinEditor fixedWarmth(warmth);fixedWarmth.stopTimer();const auto warmthBounds=fixedWarmth.getBounds();
     juce::Component vendor;vendor.setSize(1379,811);const auto vendorBounds=vendor.getBounds();
-    check("limiter simple Warmth and vendor editors remain outside the Spectral responsive contract",!fixedLimiter.supportsResponsiveSpectralLayout()
-        && !NativeEditorViewport::fitOwnedEditor(fixedLimiter,{1187,426},12) && fixedLimiter.getBounds()==limiterBounds
+    check("the limiter owns an independent output layout without admitting simple Warmth or vendor editors",
+        !outputPanel.supportsResponsiveSpectralLayout() && outputPanel.supportsResponsiveOutputLayout()
+        && NativeEditorViewport::fitOwnedEditor(outputPanel, {1187, 426}, 12)
+        && outputPanel.getWidth() == 1187 && outputPanel.getHeight() == 426
         && !NativeEditorViewport::fitOwnedEditor(fixedWarmth,{1187,426},12) && fixedWarmth.getBounds()==warmthBounds
         && !NativeEditorViewport::fitOwnedEditor(vendor,{1187,426},12) && vendor.getBounds()==vendorBounds);
     auto* result=new juce::DynamicObject();result->setProperty("checks",checks);result->setProperty("count",checks.size());result->setProperty("failed",failed);

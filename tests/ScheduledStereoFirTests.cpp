@@ -109,6 +109,44 @@ bool processWatched(Scheduled& core, const Stereo& x, Stereo& y, std::size_t fir
                  y[0].data() + first, y[1].data() + first, count);
     allocation::watch = false; return !allocation::adds && !allocation::removes;
 }
+void realTailBoundaries()
+{
+    // A full partition of constant or alternating samples puts energy at
+    // both ends of the stored spectrum. Compare an odd and an even tap
+    // directly across multiple history wraps, including the partial tail.
+    constexpr auto first = Scheduled::headSamples;
+    constexpr auto last = first + 4097;
+    constexpr auto frames = last + Scheduled::latencySamples + 17777;
+    std::vector<float> impulse(last + 1);
+    impulse[first] = .625f;
+    impulse[last] = -.25f;
+    Scheduled core;
+    bool good = core.prepare(impulse), isolated = true, noAlloc = true;
+    double maximum = 0;
+    for (std::size_t active = 0; active < 2; ++active)
+    {
+        core.reset();
+        Stereo x, y;
+        for (auto& channel : x) channel.resize(frames);
+        for (auto& channel : y) channel.resize(frames);
+        for (std::size_t i = 0; i < frames; ++i)
+            x[active][i] = active && (i & 1) ? -.5f : .5f;
+        for (std::size_t offset = 0; offset < frames; offset += 317)
+            noAlloc &= processWatched(core, x, y, offset, std::min<std::size_t>(317, frames - offset), true);
+        for (std::size_t i = 0; i < frames; ++i)
+        {
+            double expected = 0;
+            for (auto tap : {first, last})
+                if (i >= tap + Scheduled::latencySamples)
+                    expected += double(impulse[tap]) * x[active][i - tap - Scheduled::latencySamples];
+            good &= std::isfinite(y[active][i]);
+            isolated &= y[1 - active][i] == 0;
+            maximum = std::max(maximum, std::abs(double(y[active][i]) - expected));
+        }
+    }
+    check("real FIR tail retains DC and Nyquist at the exact sample delay", good && maximum <= 1e-6, maximum);
+    check("real FIR tail keeps the silent channel exactly zero across reset", isolated && noAlloc);
+}
 void stationary(std::size_t length, bool dense, bool inplace)
 {
     const auto h = impulse(length, 1, dense);
@@ -313,6 +351,7 @@ int main()
     std::cout.precision(17);
     std::cout << "{\"scope\":\"Scheduled full stereo FIR numerical and allocation contracts; no endpoint or guaranteed realtime qualification\",\"cases\":[\n";
     for (auto length : {std::size_t(8193), std::size_t(10240), std::size_t(32769)}) for (bool inplace : {false, true}) stationary(length, false, inplace);
+    realTailBoundaries();
     stationary(131071, true, true); stationary(131072, true, false);
     for (auto request : {std::size_t(0), std::size_t(255), std::size_t(10017), std::size_t(20000)}) transitions(10241, false, request, 960, true);
     transitions(131071, true, 20017, 7680, true); transitions(131072, true, 1, 1, false);

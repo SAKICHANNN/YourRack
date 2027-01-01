@@ -53,6 +53,33 @@ inline juce::var parametricEqEditorLayoutChecks(const juce::File& directory)
         for (auto* p : effect.getParameters()) originalParameters.push_back(p);
         juce::MemoryBlock before; effect.getStateInformation(before); const auto latency = effect.getLatencySamples();
         const bool originalCaptured = before.getSize() > 0 && effect.stateSaveSucceeded();
+        bool overview = !panel->detailed && !panel->compareA.isVisible() && panel->preamp.isRotary();
+        const auto frontPlot = panel->plot();
+        for (const auto size : {juce::Point<int>{740,360},juce::Point<int>{780,360},juce::Point<int>{900,360},juce::Point<int>{980,420},juce::Point<int>{1187,420},juce::Point<int>{1100,538}})
+        {
+            panel->setSize(size.x,size.y);
+            juce::RectangleList<int> tiles;
+            for (int i = 0; i < 5; ++i)
+            {
+                auto* dial=slider("band"+juce::String(i+1)+"Gain");
+                auto* hz=slider("band"+juce::String(i+1)+"Hz");
+                const auto box=dial ? panel->getLocalArea(dial,dial->getLocalBounds()) : juce::Rectangle<int>{};
+                auto* hit=panel->getComponentAt(box.getCentre());
+                overview &= dial && dial->getParentComponent()->isVisible() && dial->isVisible() && hz && !hz->isVisible()
+                    && (hit==dial || dial->isParentOf(hit)) && !box.isEmpty() && !tiles.intersectsRectangle(box)
+                    && !box.intersects(panel->preamp.getBounds()) && panel->bandBounds().contains(box)
+                    && !panel->bandSelectors[size_t(i)].isVisible() && !panel->responseScreenBounds().intersects(box);
+                tiles.add(box);
+            }
+            if (size.x == 740)
+                overview &= panel->screenshot(directory.getChildFile(panel->linear?"peq-linear-small.png":"peq-minimum-small.png")).isEmpty();
+            overview &= panel->getComponentAt(panel->detailView.getBounds().getCentre())==&panel->detailView
+                && panel->preamp.isVisible() && panel->headroom.isVisible() && panel->actions.isVisible();
+        }
+        panel->setSize(980,420);
+        panel->detailView.onClick();
+        check(label+"five directly operable gains in the taller overview open precision without a new processor",
+            overview && panel->detailed && frontPlot.getHeight()>panel->plot().getHeight());
         bool selections = true, fitting = true;
         for (int band = 0; band < 5; ++band)
         {
@@ -85,7 +112,7 @@ inline juce::var parametricEqEditorLayoutChecks(const juce::File& directory)
             stableGeometry &= panel->plot().getHeight() >= 98 && bounds.contains(panel->responseScreenBounds())
                 && bounds.contains(panel->bandBounds()) && !panel->responseScreenBounds().intersects(panel->bandBounds());
             std::vector<juce::Component*> top{&panel->preamp,&panel->headroom,&panel->actions,&panel->compareA,
-                &panel->compareB,&panel->copyTuningButton,&panel->undoEq,&panel->redoEq};
+                &panel->compareB,&panel->copyTuningButton,&panel->undoEq,&panel->redoEq,&panel->detailView};
             for (auto& button : panel->bandSelectors) top.push_back(&button);
             for (size_t i=0;i<top.size();++i)
             {
@@ -175,9 +202,40 @@ inline juce::var parametricEqEditorLayoutChecks(const juce::File& directory)
         juce::Viewport viewport;viewport.setScrollBarsShown(true,true);viewport.setScrollBarThickness(12);viewport.setBounds(0,0,1187,420);
         viewport.setViewedComponent(panel,false);const bool fit=NativeEditorViewport::fitOwnedEditor(*panel,{1187,420},12);
         const bool complete=fit && !viewport.getHorizontalScrollBar().isVisible() && !viewport.getVerticalScrollBar().isVisible();
-        viewport.setBounds(0,0,900,360);NativeEditorViewport::fitOwnedEditor(*panel,{900,360},12);
+        bool smallWindow = true;
+        for (const auto size : {juce::Point<int>{900,360},juce::Point<int>{780,360},juce::Point<int>{740,360}})
+        {
+            viewport.setBounds(0,0,size.x,size.y);
+            smallWindow &= NativeEditorViewport::fitOwnedEditor(*panel,size,12)
+                && panel->getWidth()==size.x && panel->getHeight()==size.y && panel->plot().getHeight()>=66
+                && !viewport.getHorizontalScrollBar().isVisible() && !viewport.getVerticalScrollBar().isVisible()
+                && !panel->preamp.getBounds().intersects(panel->headroom.getBounds())
+                && !panel->preamp.getBounds().intersects(panel->bandSelectors.back().getBounds())
+                && !panel->compareA.getBounds().intersects(panel->phaseInformation.getBounds())
+                && panel->bandBounds().contains(panel->getLocalArea(hz,hz->getLocalBounds()))
+                && panel->bandBounds().contains(panel->getLocalArea(gain,gain->getLocalBounds()));
+        }
+        check(label+"the compact rack fits the complete precision row",smallWindow
+            && panel->screenshot(directory.getChildFile(panel->linear?"peq-linear-small-detail.png":"peq-minimum-small-detail.png")).isEmpty());
+        const auto prior=effect.settings(); const auto undos=panel->undoStates.size();
+        panel->detailView.onClick();
+        auto* bass=slider("band1Gain");
+        if (bass)
+        {
+            const juce::Slider::ScopedDragNotification gesture(*bass);
+            bass->setValue(3.,juce::sendNotificationSync);
+            panel->detailView.onClick();
+            check(label+"an active gain stays on its original face and selects the matching curve point",
+                !panel->detailed && panel->selectedBand==0 && effect.settings().bands[0].gainDb==3.f);
+        }
+        panel->detailView.onClick();
+        const bool carried=panel->detailed && panel->selectedBand==0 && bass && bass==slider("band1Gain")
+            && panel->undoStates.size()==undos+1 && bass->getValue()==3.;
+        panel->undoEq.onClick();
+        check(label+"the same gain gesture undoes from the detail row",carried && effect.settings()==prior);
+        viewport.setBounds(0,0,720,324);NativeEditorViewport::fitOwnedEditor(*panel,{720,324},12);
         check(label + "ordinary drawers fit the complete owned EQ while smaller ones retain native scrolling", complete
-            && panel->getWidth()>=980 && panel->getHeight()>=420 && viewport.getHorizontalScrollBar().isVisible() && viewport.getVerticalScrollBar().isVisible());
+            && panel->getWidth()>=740 && panel->getHeight()>=360 && viewport.getHorizontalScrollBar().isVisible() && viewport.getVerticalScrollBar().isVisible());
         viewport.setViewedComponent(nullptr,false);
     }
     auto* result=new juce::DynamicObject;result->setProperty("checks",checks);result->setProperty("count",checks.size());result->setProperty("failed",failed);

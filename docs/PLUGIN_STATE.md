@@ -1,6 +1,6 @@
 # Checked JUCE source changes
 
-The Windows host uses JUCE 8.0.15 at [91ad83a](https://github.com/juce-framework/JUCE/tree/91ad83ae34a81e0833b1a2b0866f54846370ae53). [The patch script](../scripts/patch-juce-state.py) is the source of the changes. Run it only against a dedicated copy of this revision.
+The Windows host uses JUCE 8.0.15 at [91ad83a](https://github.com/juce-framework/JUCE/tree/91ad83ae34a81e0833b1a2b0866f54846370ae53). [The patch script](https://github.com/SAKICHANNN/YourRack/blob/main/scripts/patch-juce-state.py) is the source of the changes. Run it only against a dedicated copy of this revision.
 
 | Area | What changes |
 | --- | --- |

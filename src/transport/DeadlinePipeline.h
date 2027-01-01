@@ -54,6 +54,19 @@ public:
     }
 private:
     friend class GraphHandoff;
+    // Render owner only. The producer can add output after this snapshot,
+    // but only this consumer can remove it. Never pop or advance a sequence
+    // here. Normal submission still verifies each packet, flag and sample.
+    uint32_t availableFrames() const noexcept
+    {
+        const uint64_t published = next - first;
+        const auto priming = published < delay ? delay - uint32_t(published) : 0u;
+        const auto read = acquire(shared->output.read);
+        const auto ready = acquire(shared->output.write) - read;
+        // A malformed ring must go through the existing fault path.
+        if (ready > capacity) return UINT32_MAX;
+        return (priming + ready) * frames;
+    }
     // GraphHandoff owns this already validated snapshot through both submits.
     // Only its header is reused here; the worker sees a separate ring copy.
     bool processValidatedInput(Packet& input, float* const output[2]) noexcept

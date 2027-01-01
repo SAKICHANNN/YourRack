@@ -10,7 +10,10 @@
 #include "ChassisGlass.h"
 #include "MachineDrawer.h"
 #include "StarterEffects.h"
+#include "ListeningBanks.h"
 #include "StarterEffectSymbol.h"
+#include "ListeningStart.h"
+#include "RackDropDisplay.h"
 #include "ListeningControlSearch.h"
 #include <algorithm>
 #include <map>
@@ -88,6 +91,8 @@ public:
     // 116px console frame + 128px fader surroundings + 20px value field
     // + two 12px thumb margins + 180px actual fader travel.
     static constexpr int minimumMixerHeight = 468;
+    static constexpr int minimumNodeBody = 136;
+    static constexpr int minimumNodeHeight = minimumNodeBody + 54; // toolbar and chassis
     static constexpr int mixerApronAllowance = 64;
     static constexpr int mixerWiringControlsHeight = 34;
     static constexpr int mixerStripWidth = 104;
@@ -122,6 +127,7 @@ public:
         MachineSymbol symbol = MachineSymbol::module;
         bool meterSubscale = false; // Instantaneous signal only, independent of the ladder envelope.
         bool draft = false; // Local editing state, independent of meter availability or bypass.
+        bool quietMaster = false;
         bool operator==(const Endpoint&) const = default;
         bool sameControls(const Endpoint& other) const
         {
@@ -177,6 +183,8 @@ public:
         std::function<void(const juce::String&)> addInsert;
         std::function<void(const juce::String&, int)> addInsertAtSocket;
         std::function<void(const char*, std::optional<MachineOpeningPointer>)> addStarterEffect;
+        std::function<void(const juce::String&, const ListeningStart::Option&)> addListening;
+        std::function<void(const juce::String&, const char*, std::optional<MachineOpeningPointer>)> addChannelStarter;
         std::function<void()> openRackDraft;
         std::function<void(const juce::String&, const juce::String&)> searchInsert;
         std::function<bool()> searchInsertReady;
@@ -257,7 +265,17 @@ public:
             if (!wheelValid) { wheelPosition = wheelTarget = axisPosition(); wheelValid = true; lastWheelPosition = axisPosition(); }
             lastWheelAt = now;
             wheelExtent = axisExtent();
-            wheelTarget = juce::jlimit(0., double(wheelExtent), (detent ? wheelTarget : wheelPosition) - distance);
+            // A burst can queue several detents before the next display frame.
+            // Keep the full same-direction distance. If subtracting one detent
+            // would STILL move the wrong way, discard only the unseen backlog.
+            const auto here = double(axisPosition());
+            auto next = (detent ? wheelTarget : wheelPosition) - distance;
+            if (detent && isTimerRunning() && (next - here) * distance > 0.)
+                next = here - distance;
+            next = juce::jlimit(0., double(wheelExtent), next);
+            if (animate && detent && isTimerRunning() && next == wheelTarget
+                && isShowing() && isEnabled() && !juce::Component::getCurrentlyModalComponent()) return true;
+            wheelTarget = next;
             if (animate && detent && isShowing() && isEnabled() && !juce::Component::getCurrentlyModalComponent()
                 && std::abs(wheelTarget - axisPosition()) > .5)
             {
@@ -364,6 +382,72 @@ public:
         double wheelAdvancedAt = 0, wheelVBlankReceivedAt = 0;
         bool wheelVBlankReceived = false, wheelVBlankDispatching = false, wheelVBlankDetachQueued = false;
     };
+    // A cold bank can expose many identical mute, solo and rack keys in
+    // one paint. Keep only the resting ink, never the button or its state.
+    // Hover, focus and intermediate press frames use the real control.
+    struct StripButtonFaces
+    {
+        struct Key
+        {
+            juce::Rectangle<int> box;
+            juce::String caption;
+            juce::Colour fill, text;
+            juce::Point<float> phase;
+            hifi::Skin skin;
+            int backend;
+            float scale;
+            bool rack, enabled, latched;
+            bool operator==(const Key&) const = default;
+        };
+        struct Stamp { Key key{}; juce::Image image; };
+        std::array<Stamp, 12> stamps;
+        size_t next = 0;
+        template <typename Draw>
+        bool paint(juce::Graphics& g, juce::TextButton& button, bool rack, Draw&& draw)
+        {
+            if (button.hasKeyboardFocus(false) || button.getAlpha() != 1.f || button.isTransformed()
+                || button.getConnectedEdgeFlags() || button.getProperties().contains("auraButtonRole")
+                || !dynamic_cast<hifi::LookAndFeel*>(&button.getLookAndFeel())) return false;
+            auto& context = g.getInternalContext();
+            const float scale = context.getPhysicalPixelScaleFactor();
+            if (context.isVectorDevice() || !std::isfinite(scale) || scale < 1.f || scale > 2.f) return false;
+            const auto box = button.getLocalBounds();
+            // A 25-unit rack key is 37.5 pixels tall at 150%. Paint the
+            // engraved face on the parent's actual pixel grid rather than
+            // rescaling a rounded texture through the text a second time.
+            const auto at = button.getPosition().toFloat() * scale;
+            const auto phase = rack ? at - at.roundToInt().toFloat() : juce::Point<float>{};
+            const auto pixels = rack ? (box.toFloat() * scale).translated(phase.x, phase.y).getSmallestIntegerContainer()
+                                     : box * scale;
+            const auto offset = phase - pixels.getPosition().toFloat();
+            if (pixels.isEmpty() || pixels.getWidth() > 240 || pixels.getHeight() > 64) return false;
+            const auto type = context.getPreferredImageTypeForTemporaryImages();
+            if (!type) return false;
+            const bool on = button.getToggleState();
+            const Key key {box, button.getButtonText(),
+                button.findColour(on ? juce::TextButton::buttonOnColourId : juce::TextButton::buttonColourId),
+                button.findColour(on ? juce::TextButton::textColourOnId : juce::TextButton::textColourOffId),
+                phase, hifi::currentSkin(), type->getTypeID(), scale, rack, button.isEnabled(), on};
+            auto hit = std::find_if(stamps.begin(), stamps.end(), [&](const auto& s) { return s.image.isValid() && s.key == key; });
+            if (hit == stamps.end())
+            {
+                juce::Image image(juce::Image::ARGB, pixels.getWidth(), pixels.getHeight(), true, *type);
+                if (!image.isValid()) return false;
+                {
+                    juce::Graphics target(image);
+                    target.addTransform(juce::AffineTransform::scale(scale).translated(offset));
+                    draw(target);
+                }
+                hit = stamps.begin() + (next++ % stamps.size());
+                *hit = {key, std::move(image)};
+            }
+            g.setOpacity(1.f);
+            const auto transform = rack ? juce::AffineTransform::translation(-offset).scaled(1.f / scale)
+                : juce::AffineTransform::scale(float(box.getWidth()) / pixels.getWidth(), float(box.getHeight()) / pixels.getHeight());
+            g.drawImageTransformed(hit->image, transform);
+            return true;
+        }
+    } stripButtons;
     struct Card final : public juce::Component
     {
         // Lives in the unscaled viewport layer but dies with this machine.
@@ -470,16 +554,24 @@ public:
             }
             void paintButton(juce::Graphics& g, bool over, bool down) override
             {
+                const auto touch = hifi::controlPose(*this, over, down);
+                if (!over && !down && touch.light == 0.f && touch.press == 0.f
+                    && owner.cabinet.stripButtons.paint(g, *this, true, [this](juce::Graphics& target)
+                       { draw(target, 0.f, 0.f); })) return;
+                draw(g, touch.light, touch.press);
+            }
+            void draw(juce::Graphics& g, float over, float down)
+            {
                 const auto glass = getLocalBounds().toFloat().reduced(1.5f);
                 hifi::lacquerGlass(g, glass, 3.f);
                 const bool active = getToggleState();
                 const auto accent = active ? hifi::copper : hifi::ink;
-                if (active || over || down)
+                if (active || over > 0.f || down > 0.f)
                 {
-                    g.setColour(accent.withAlpha(down ? .30f : active ? .17f : .09f));
+                    g.setColour(accent.withAlpha(juce::jmax(active ? .17f : .09f * over, .30f * down)));
                     g.fillRoundedRectangle(glass.reduced(1.f), 2.f);
                 }
-                g.setColour(hasKeyboardFocus(false) ? hifi::accent : accent.withAlpha(active || over ? .82f : .25f));
+                g.setColour(hasKeyboardFocus(false) ? hifi::accent : accent.withAlpha(active ? .82f : .25f + .57f * over));
                 g.drawRoundedRectangle(glass, 3.f, hasKeyboardFocus(false) ? 1.6f : 1.f);
                 auto text = getLocalBounds().reduced(6, 1);
                 const auto pilot = text.removeFromLeft(12).toFloat().getCentre();
@@ -575,6 +667,7 @@ public:
                 pointerRelease=MachineOpeningPointer::from(event);
                 juce::TextButton::mouseUp(event);
             }
+            StripButtonFaces* stripButtons = nullptr;
             bool screenGlyph = false, screenActive = false, effectSwitch = false;
             bool previewNavigation = false, selectedInsert = false, draftSwitch = false;
             bool screenMultiline = false;
@@ -588,6 +681,14 @@ public:
             }
             void paintEffectSwitch(juce::Graphics& g, juce::Colour colour)
             {
+                const float target = getToggleState() ? 0.f : 1.f;
+                const auto thumb = hifi::controlPose(*this, false, false, target).position;
+                // Never store a transitional position in the shared static faces.
+                if (thumb != target)
+                {
+                    hifi::effectSwitchFace(g, getLocalBounds(), !getToggleState(), draftSwitch, colour.getFloatAlpha(), thumb);
+                    return;
+                }
                 auto& context = g.getInternalContext();
                 const auto scale = context.getPhysicalPixelScaleFactor();
                 if (context.isVectorDevice() || !std::isfinite(scale) || scale < 1.f || scale > 2.f)
@@ -638,7 +739,18 @@ public:
             }
             void paintButton(juce::Graphics& g, bool over, bool down) override
             {
-                if (!screenGlyph) { juce::TextButton::paintButton(g,over,down); return; }
+                if (!screenGlyph)
+                {
+                    if (stripButtons && !over && !down)
+                    {
+                        const auto touch = hifi::controlPose(*this, false, false);
+                        if (touch.light == 0.f && touch.press == 0.f
+                            && stripButtons->paint(g, *this, false, [this](juce::Graphics& target)
+                               { juce::TextButton::paintButton(target, false, false); })) return;
+                    }
+                    juce::TextButton::paintButton(g, over, down);
+                    return;
+                }
                 // A drawer locks the controls underneath, but its shield still
                 // routes Open and Close. Only those keys retain full contrast.
                 const auto colour = (screenActive ? hifi::copper : hifi::ink).withMultipliedAlpha(isEnabled() || previewNavigation ? 1.f : .4f);
@@ -659,7 +771,9 @@ public:
                 if (effectSwitch) paintEffectSwitch(g, colour);
                 else if (screenSubtitle.isNotEmpty())
                 {
-                    auto text = getLocalBounds().reduced(12, 5).withTrimmedRight(14);
+                    const auto touch = hifi::controlPose(*this, over, down);
+                    const int travel = juce::roundToInt(3.f * touch.light);
+                    auto text = getLocalBounds().reduced(12, 5).withTrimmedRight(14).translated(travel, juce::roundToInt(touch.press));
                     if (text.getWidth() >= 186)
                     {
                         paintStarterSymbol(g, text.removeFromLeft(34), starterID, isEnabled());
@@ -669,7 +783,7 @@ public:
                     text = text.withSizeKeepingCentre(text.getWidth(), roomy ? 44 : 36);
                     hifi::screenText(g, getButtonText(), text.removeFromTop(roomy ? 23 : 18), roomy ? 17.f : 15.f, colour);
                     hifi::screenText(g, screenSubtitle, text, roomy ? 13.f : 12.f, hifi::muted.withMultipliedAlpha(isEnabled() ? 1.f : .55f));
-                    hifi::screenText(g, juce::String::fromUTF8("›"), getLocalBounds().withTrimmedRight(5).removeFromRight(16),
+                    hifi::screenText(g, juce::String::fromUTF8("›"), getLocalBounds().withTrimmedRight(5 - travel).removeFromRight(16),
                         16.f, hifi::copper.withMultipliedAlpha(isEnabled() ? 1.f : .4f), juce::Justification::centred);
                 }
                 else if (screenMultiline)
@@ -1105,8 +1219,7 @@ public:
                     cabinet.actions.sidechain(state.id, !state.externalSidechain);
             };
             // The published channel state drives the switch lamps.
-            mute.setBufferedToImage(true);
-            audition.setBufferedToImage(true);
+            mute.stripButtons = audition.stripButtons = &cabinet.stripButtons;
             audition.setClickingTogglesState(false);
             mute.setClickingTogglesState(false); solo.setClickingTogglesState(true);
             bypass.setButtonText(juce::String::fromUTF8("旁通")); mute.setButtonText("M"); solo.setButtonText("S");
@@ -1120,7 +1233,7 @@ public:
             { return refreshStripLights(getLocalArea(&gain, area)); };
             deliverGainMeter();
             gain.setRange(-60, 18, .1); gain.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 78, 24);
-            gain.setTextValueSuffix(" dB"); gain.setDoubleClickReturnValue(true, 0); configureGainText(gain);
+            gain.setTextValueSuffix(" dB"); configureGainText(gain);
             gain.setColour(juce::Slider::textBoxBackgroundColourId,juce::Colour(0xff181918));
             gain.setColour(juce::Slider::textBoxTextColourId,hifi::ink);
             gain.setColour(juce::Slider::textBoxOutlineColourId,hifi::muted.withAlpha(.45f));
@@ -1674,7 +1787,9 @@ public:
             nameplate.setEditable(false, state.slot < 0 && state.renamable && bool(cabinet.actions.rename), false);
             if (!nameplate.isBeingEdited()) nameplate.setText(state.editName.isEmpty() ? state.name : state.editName,juce::dontSendNotification);
             if (lamp.getParentComponent() != this) { addAndMakeVisible(lamp); lamp.addMouseListener(this, false); }
-            lamp.setComponentID(prefix + "-route"); lamp.setText(state.status, juce::dontSendNotification); lamp.setTooltip(state.detail);
+            lamp.setComponentID(prefix + "-route"); lamp.setText(state.status, juce::dontSendNotification);
+            lamp.setTooltip(!state.draft && state.muteAvailable && state.slot < 0
+                ? state.detail + juce::String::fromUTF8("\n电平显示最近处理块的数字峰值，不代表实际声压。") : state.detail);
             lamp.setColour(juce::Label::textColourId, state.statusTone == 2 ? juce::Colour(0xffd97e62)
                 : state.statusTone == 1 ? hifi::copper : state.statusTone == 3 ? hifi::muted : hifi::ink);
             gain.setComponentID(prefix + "-gain"); pan.setComponentID(prefix + "-pan");
@@ -1709,8 +1824,10 @@ public:
             sidechain.setToggleState(state.externalSidechain, juce::dontSendNotification);
             sidechain.setTooltip(juce::String::fromUTF8("SC：外部侧链输入开关。支持带单声道／立体声检测端的 VST3／CLAP；检测信号接底部 SC，主声音接 IN。单声道检测端接收 (L+R)/2，两侧相位相反时会抵消。插件内还需选择外部输入；关闭前先拔除 SC 电线。仅在停止后的声音编辑中修改。"));
             handle.setEnabled(state.confirmed);
+            const bool quiet = state.kind == PatchGraph::Kind::sink && state.quietMaster;
+            setMasterReset(gain, quiet);
             gain.setTooltip(juce::String::fromUTF8(state.kind == PatchGraph::Kind::source ? "处理声入口增益；原声对照保留未改输入。" : state.kind == PatchGraph::Kind::sink ? "最终输出增益；位于机器和原声对照汇合之后。" : "这台机器输出的真实增益；分出的每根线都使用此输出。")
-                + juce::String::fromUTF8(" Ctrl+滚轮微调。"));
+                + juce::String::fromUTF8(quiet ? " 双击回到 −30 dB，Ctrl+滚轮微调。" : " 双击回到 0 dB，Ctrl+滚轮微调。"));
             pan.setTooltip(juce::String::fromUTF8("左右平衡：C归中，L25/R25表示偏左/右25%；不是角度。拖动实时调整，双击旋钮归中；数值框支持 L25 / R25 / CENTER 或 -1至1，无效输入保留当前值。Ctrl+滚轮微调。"));
             syncSliderValues();
             mute.setToggleState(state.mute, juce::dontSendNotification); solo.setToggleState(state.solo, juce::dontSendNotification);
@@ -1771,7 +1888,7 @@ public:
                 };
                 addChildComponent(*rackKey);
             }
-            const auto owner = face == Face::output ? juce::String::fromUTF8("主输出") : state.name;
+            const auto owner = deskFaceName();
             const auto count = juce::String(int(strip->inserts.size()));
             const auto text = strip->complex ? juce::String::fromUTF8("效果架")
                 : strip->inserts.empty() ? juce::String::fromUTF8("空效果架") : juce::String::fromUTF8("效果架 · ") + count;
@@ -1960,12 +2077,15 @@ public:
             // face itself owns structure shortcuts; the ear delegates explicitly.
             return hasKeyboardFocus(false) && cabinet.cardKey(state.id, key);
         }
+        bool shortTerminal() const noexcept { return !contextTerminalCompact && getHeight() < 352; }
+        int shortJackY() const noexcept { return getHeight() - juce::jmax(36, getHeight() / 4); }
         juce::Point<float> socket(bool output, int channel, int port) const
         {
             juce::ignoreUnused(channel);
             if (face == Face::terminal)
                 return {state.kind == PatchGraph::Kind::source ? float(getWidth() - 16) : 16.f,
                     (contextTerminalCompact ? juce::jmax(14.f, juce::jmin(float(getHeight() - 34), float(getHeight()) * .5f))
+                        : shortTerminal() ? float(shortJackY())
                         : float(juce::jmin(getHeight() - 80, juce::jmax(208, getHeight() / 2)))) + float(port) * 29.f};
             if (output) return {float(getWidth() - 34), float(getHeight() - 18)};
             if (state.inputPorts > 1) return {34.f + float(port) * 29.f, float(getHeight() - 18)};
@@ -2286,6 +2406,10 @@ public:
         void resized() override
         {
             if (getWidth() <= 0 || getHeight() <= 0) return;
+            // A desk strip's signal meter lives on the left, including the
+            // compact version. Keep the gain legend on the opposite shoulder.
+            gain.getProperties().set("auraGainScaleRight", !cabinet.machineEditingContext
+                && (face == Face::input || face == Face::strip || face == Face::output));
             if (rackKey || face == Face::strip || face == Face::output) layoutRackKey();
             if (cabinet.machineEditingContext || face != Face::terminal || contextTerminalCompact)
                 if (connectOutput) connectOutput->setVisible(false);
@@ -2306,14 +2430,25 @@ public:
                 gain.getProperties().set("auraGainScaleOnMetal", true);
                 gain.getProperties().set("auraNodeTrimDial", true);
                 gain.setMouseDragSensitivity(390);
-                gain.setFaceStyle(juce::Slider::RotaryHorizontalVerticalDrag, juce::Slider::TextBoxBelow, 76, 20);
+                const bool sideReadout = getHeight() < 186;
+                gain.setFaceStyle(juce::Slider::RotaryHorizontalVerticalDrag,
+                    sideReadout ? juce::Slider::TextBoxRight : juce::Slider::TextBoxBelow, sideReadout ? 66 : 76, 20);
                 const bool compact = getHeight() < 440;
-                gain.setBounds((getWidth() - 100) / 2, compact ? 70 : 78, 100, 88);
+                const bool low = shortTerminal();
+                const int dialTop = low ? (getHeight() < 250 ? 28 : 56) : compact ? 70 : 78;
+                const int dialHeight = low ? juce::jmin(88, shortJackY() - dialTop - 44) : 88;
+                const int dialWidth = sideReadout ? 106 : 100;
+                gain.setBounds((getWidth() - dialWidth) / 2, dialTop, dialWidth, dialHeight);
                 constexpr int muteWidth = 88;
-                mute.setBounds((getWidth() - muteWidth) / 2, compact ? 164 : 176, muteWidth, 24);
+                mute.setBounds((getWidth() - muteWidth) / 2, low ? gain.getBottom() + 3 : compact ? 164 : 176, muteWidth, low ? 22 : 24);
                 mute.setButtonText(juce::String::fromUTF8(state.confirmed && state.mute ? "取消静音" : "静音"));
                 lamp.setFont(juce::Font(juce::FontOptions(10)));
-                lamp.setBounds(12, int(socket(false, 0, 0).y) + 37, getWidth() - 24, 28);
+                if (low)
+                {
+                    const auto meter = terminalMeterBox();
+                    lamp.setBounds(meter.getX(), meter.getBottom() + 3, meter.getWidth(), 21);
+                }
+                else lamp.setBounds(12, int(socket(false, 0, 0).y) + 37, getWidth() - 24, 28);
                 if (connectOutput) layoutOutputConnection();
                 else lamp.setVisible(state.status.isNotEmpty());
                 return;
@@ -2575,7 +2710,7 @@ public:
             if (state.kind == PatchGraph::Kind::mixer && nodeUnusedInputs > 0)
                 hifi::label(g, juce::String::fromUTF8("空闲输入 ") + juce::String(nodeUnusedInputs) + " / " + juce::String(state.inputPorts),
                     {getWidth()-151,8,116,13}, 8, dark);
-            hifi::screenText(g, state.name, {36, 23, getWidth() - 72, 18}, 14.f, hifi::ink);
+            hifi::screenText(g, deskFaceName(), {36, 23, getWidth() - 72, 18}, 14.f, hifi::ink);
             if (lamp.isVisible()) hifi::lacquerGlass(g, lamp.getBounds().toFloat(), 2);
             if (gain.isVisible())
             {
@@ -2638,9 +2773,11 @@ public:
         decltype(Actions::rename) renameAction;
         juce::Rectangle<int> terminalTitleBox() const
         { return contextTerminalCompact ? juce::Rectangle<int>(state.kind == PatchGraph::Kind::source ? 18 : 40, 8, getWidth() - 58, 18)
+            : shortTerminal() ? juce::Rectangle<int>(18, 7, getWidth() - 36, 19)
                                         : juce::Rectangle<int>(20, 24, getWidth() - 40, 23); }
         juce::Rectangle<int> terminalMeterBox() const
         { return contextTerminalCompact ? juce::Rectangle<int>(state.kind == PatchGraph::Kind::source ? 18 : 40, getHeight() - 17, getWidth() - 58, 10)
+            : shortTerminal() ? juce::Rectangle<int>(state.kind == PatchGraph::Kind::source ? 14 : 36, shortJackY() - 10, getWidth() - 50, 18)
                                         : juce::Rectangle<int>(20, getHeight() - 72, getWidth() - 40, 20); }
         void paintTerminal(juce::Graphics& g)
         {
@@ -2664,11 +2801,11 @@ public:
             const auto title = terminalTitleBox();
             hifi::lacquerGlass(g, title.toFloat(), 2);
             hifi::screenText(g, input ? "INPUT" : "OUTPUT", title.reduced(3, 0), contextTerminalCompact ? 11.f : 14.f, hifi::ink, juce::Justification::centred);
-            if (!contextTerminalCompact)
-                hifi::label(g, juce::String::fromUTF8(input ? "输入电平" : "总输出"), {16, getHeight() < 440 ? 53 : 59, getWidth() - 32, 13}, 10, dark);
+            if (!contextTerminalCompact && getHeight() >= 250)
+                hifi::label(g, juce::String::fromUTF8(input ? "输入电平" : "总输出"), {16, shortTerminal() ? 34 : getHeight() < 440 ? 53 : 59, getWidth() - 32, 13}, 10, dark);
             const auto jack = socket(!input, 0, 0);
             g.setColour(juce::Colour(0xff4a4c44)); g.fillRect(int(jack.x) - 13, int(jack.y) - 15, 26, 32);
-            if (!contextTerminalCompact) hifi::label(g, "ST", {int(jack.x) - 10, int(jack.y) - 32, 24, 12}, 9, dark);
+            if (!contextTerminalCompact && !shortTerminal()) hifi::label(g, "ST", {int(jack.x) - 10, int(jack.y) - 32, 24, 12}, 9, dark);
             if (cabinet.machineEditingContext && !contextTerminalCompact)
                 paintPreviewGainScale(g, {28, previewSettings.getBottom() + 12, getWidth() - 56, 20}, false);
             if (lamp.isVisible()) hifi::lacquerGlass(g, lamp.getBounds().toFloat(), 2);
@@ -2681,10 +2818,19 @@ public:
             if (cabinet.selectedId == state.id)
             { g.setColour(hifi::copper); g.fillRect(input ? getWidth() - 3 : 0, 19, 3, 30); }
         }
+        static juce::String faderCaption(const juce::String& original, int lane)
+        {
+            // Rename, serialization and all routing comparisons retain the
+            // real identifier and label. Translate only the factory spelling.
+            if (lane >= 0 && original == "CHANNEL " + juce::String(lane + 1))
+                return juce::String::fromUTF8("通道 ") + juce::String(lane + 1);
+            return original;
+        }
         juce::String deskFaceName() const
         {
             // Opening a machine changes which controls are interactive, not
             // the identity of the two fixed ends of a simple rack.
+            if (state.kind == PatchGraph::Kind::mixer) return faderCaption(state.name, state.lane);
             if (cabinet.hasSimpleMixerPresentation() || cabinet.usesRackLabels())
             {
                 if (face == Face::input) return juce::String::fromUTF8("输入");
@@ -2695,10 +2841,7 @@ public:
         void paintStripLegend(juce::Graphics& g, int routeY)
         {
             const auto* projected = cabinet.projection.strip(state.id);
-            const auto source = face == Face::input ? juce::String::fromUTF8("处理前音量")
-                : face == Face::output ? juce::String::fromUTF8("总音量")
-                : projected && projected->input == "INPUT" ? juce::String::fromUTF8("来自系统输入")
-                : projected ? juce::String::fromUTF8(projected->bus ? "总线 · 来自 " : "来自 ") + projected->input : juce::String();
+
             const juce::Rectangle<int> routeLine(8, routeY, getWidth() - 16, 13);
             const juce::Rectangle<int> detailLine(8, routeLine.getBottom(), getWidth() - 16, 12);
             if (mixerRouteDestination == juce::String::fromUTF8("自定义接线"))
@@ -2715,7 +2858,14 @@ public:
             }
             else if (mixerRouteCaption.isNotEmpty())
                 hifi::screenLabel(g, mixerRouteCaption, routeLine, 11, hifi::accent);
-            else hifi::label(g, source, routeLine, 12, hifi::muted);
+            else
+            {
+                const auto source = face == Face::input ? juce::String::fromUTF8("处理前音量")
+                    : face == Face::output ? juce::String::fromUTF8("总音量")
+                    : projected && projected->input == "INPUT" ? juce::String::fromUTF8("来自系统输入")
+                    : projected ? juce::String::fromUTF8(projected->bus ? "总线 · 来自 " : "来自 ") + cabinet.stripInputCaption(*projected) : juce::String();
+                hifi::label(g, source, routeLine, 12, hifi::muted);
+            }
             const bool guidedMuted = cabinet.usesRackLabels() && state.muteAvailable && state.mute
                 && (face == Face::strip || face == Face::output);
             if (guidedMuted)
@@ -2776,14 +2926,30 @@ public:
             else cabinet.paintStripSurface(g, getLocalBounds(), face == Face::input ? hifi::StripRole::input
                 : face == Face::strip ? hifi::StripRole::channel : hifi::StripRole::master,
                 cabinet.deskChannelId == state.id);
-            if (row ? cabinet.selectedId == state.id : cabinet.deskChannelId == state.id)
+            if (row && cabinet.selectedId == state.id)
             {
                 const bool lifted=cabinet.insertDrag.active && cabinet.insertDrag.moved && cabinet.insertDrag.id==state.id;
-                if (row && lifted)
+                if (lifted)
                 { g.setColour(juce::Colours::black.withAlpha(.12f)); g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(1),3); }
                 g.setColour(hifi::copper.withAlpha(lifted ? 1.f : .7f));
-                if (row) g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(1.5f), 3, 1.2f);
-                else g.fillRect(2, 1, getWidth() - 4, 3);
+                g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(1.5f), 3, 1.2f);
+            }
+            if (!row && g.clipRegionIntersects({0, 0, getWidth(), 5}))
+            {
+                // The name window and routed owner switch at once. Only
+                // the strip's pilot light travels, never its hit target.
+                const bool selected = cabinet.deskChannelId == state.id;
+                const auto target = selected ? 1.f : 0.f;
+                const auto position = cabinet.reduceCameraMotion || !cabinet.hasSimpleMixerPresentation()
+                    || cabinet.machineEditingContext ? target
+                    : hifi::controlPose(*this, false, false, target, {0, 0, getWidth(), 5}).position;
+                if (position > 0.f)
+                {
+                    const auto full = float(juce::jmax(0, getWidth() - 4));
+                    const auto width = full * position;
+                    g.setColour(hifi::copper.withAlpha((selected ? .70f : .35f) * position));
+                    g.fillRect(2.f + (full - width) * .5f, 1.f, width, 3.f);
+                }
             }
             const auto nameBox = deskNameBox();
             // The glass stays within its expanded box, and screenText clips
@@ -2968,6 +3134,7 @@ public:
         // ancestor chassis/text behind this surface during camera/cable damage.
         setOpaque(true);
         setComponentID("signal-cabinet"); viewport.setComponentID("cabinet-workspace");
+        patchPanel.setComponentID("node-jacks"); deskPatchPanel.setComponentID("mixer-jacks");
         patchPanel.setStereoBundling(true); deskPatchPanel.setStereoBundling(true);
         patchPanel.canInsertBefore = [this](const juce::String& id, int port)
         { return creationEnabled && actions.addInsertAtSocket && actions.canInsert && actions.canInsert(id, port); };
@@ -3052,6 +3219,7 @@ public:
         hiddenRoutes.onClick = [this] { showHiddenRoutes(); };
         for (auto* b : std::initializer_list<juce::TextButton*>{&fxTab, &patchTab, &sendTab, &insertAdd, &chooseOutput, &sendAdd, &legacyClear, &sendReturn}) { addAndMakeVisible(b); b->setWantsKeyboardFocus(true); }
         addChildComponent(rackChainLCD);
+        addChildComponent(bankRail);
         addChildComponent(parallelEffect);
         parallelEffect.setComponentID("cabinet-add-parallel-effect");
         // Meter damage can include the rack header on native peers. Keep
@@ -3150,21 +3318,11 @@ public:
         {
             const auto& effect = starterEffects[i];
             auto& key = starterKeys[i];
-            key.setComponentID(juce::String("starterEffect-") + effect.id);
-            key.setButtonText(juce::String::fromUTF8(effect.title));
-            key.starterID = effect.id;
-            key.screenSubtitle = juce::String::fromUTF8(effect.shortPurpose);
-            key.setTooltip(juce::String::fromUTF8(effect.purpose));
-            key.setDescription(key.getTooltip());
-            key.setWantsKeyboardFocus(true);
-            key.setMouseCursor(juce::MouseCursor::PointingHandCursor);
-            key.captureOpeningPointer = key.screenGlyph = true;
-            key.setBufferedToImage(true);
+            setupStarter(key, effect);
             key.onClick = [this, i]
             {
-                if (!showsStarterEffects() || !starterKeys[i].isEnabled() || !isEnabled()) return;
-                const auto add = actions.addStarterEffect;
-                add(starterEffects[i].id, starterKeys[i].pointerRelease);
+                if (!starterKeys[i].isShowing() || !starterKeys[i].isEnabled() || !isEnabled()) return;
+                chooseStarter(starterEffects[i].id, starterKeys[i].pointerRelease);
             };
             addChildComponent(key);
         }
@@ -3659,7 +3817,31 @@ public:
         return isGuidedEffectsRack() && deskChannelId == "OUTPUT" && projection.output.channels == 3 && !projection.output.complex
             && projection.strips.empty() && projection.external.empty() && projection.waiting.empty();
     }
-    juce::String directSignalCaption(int width, bool reorder) const
+    // A single straight stereo path needs just one heading over its slots.
+    // Only a verified stereo through path may use the empty version of this face.
+    bool listeningStack() const noexcept
+    {
+        return listeningStackRequested && workspaceNavigationExternal && usesSingleChannelFace() && !validSendReturn()
+            && (!projection.output.inserts.empty() || (actions.addStarterEffect && isStereoPassThrough()));
+    }
+    // In the daily editor, Actions already owns parallel creation.
+    // Keep the separate bar whenever the bank needs off-screen navigation.
+    bool joinedFaders() const noexcept
+    {
+        return listeningStackRequested && workspaceNavigationExternal && !stackTools && bankFits
+            && actions.addChannelStarter && isGuidedDesk() && (rackMode == 0 || rackMode == 3);
+    }
+    bool insideDesk() const noexcept { return listeningStack() || joinedFaders(); }
+    void setListeningStack(bool requested, bool tools = false)
+    {
+        if (listeningStackRequested == requested && stackTools == tools) return;
+        const bool was = insideDesk();
+        listeningStackRequested = requested;
+        stackTools = tools;
+        if (was != insideDesk()) { resized(); repaint(); }
+        else if (was) { refreshDeskControls(); repaint(inspector.withHeight(34)); }
+    }
+    juce::String directSignalCaption(int width) const
     {
         if (rackIds.empty()) return juce::String::fromUTF8("直通");
         int off = 0;
@@ -3670,12 +3852,10 @@ public:
         if (off)
         {
             const auto status = juce::String(off) + juce::String::fromUTF8(" 台已关闭");
-            if (width < 148) return status;
-            return count + juce::String::fromUTF8(" 台 · ") + status
-                + juce::String::fromUTF8(reorder && width >= 206 ? "   ↓  拖动排序" : "");
+            if (width < 150) return status;
+            return count + juce::String::fromUTF8(" 台 · ") + status;
         }
-        return width >= 206 && reorder ? count + juce::String::fromUTF8(" 个效果 ↓  ·  点名称调节，拖动排序")
-            : juce::String::fromUTF8("效果从上到下 ↓");
+        return count + juce::String::fromUTF8(listeningStack() ? " 台" : rackIds.size() > 1 ? " 台串联" : " 台效果");
     }
     bool fitsDirectSignalDisplay(int width) const noexcept
     {
@@ -3722,10 +3902,43 @@ public:
     {
         return workspaceNavigationExternal && actions.openRackDraft && actions.rackDraftReady && hasGuidedRackInsertionTarget();
     }
+    void chooseStarter(const char* id, std::optional<MachineOpeningPointer> opening)
+    {
+        if (showsChannelStarters())
+        {
+            const auto channel = deskChannelId;
+            const auto add = actions.addChannelStarter;
+            add(channel, id, opening);
+            return;
+        }
+        if (!showsStarterEffects()) return;
+        const auto add = actions.addStarterEffect;
+        add(id, opening);
+    }
     bool showsStarterEffects() const
     {
         return actions.addStarterEffect && usesSingleChannelFace() && isStereoPassThrough()
             && rackBayBounds.getWidth() >= 340 && rackBayBounds.getHeight() >= 152;
+    }
+    bool showsChannelStarters() const
+    {
+        // The live desk owns its draft hand-off. Only an editable, connected
+        // stereo fader may offer a local insertion in this empty bay.
+        if (!workspaceNavigationExternal || !creationEnabled || !actions.addChannelStarter
+            || !actions.addInsert || deskChannelId == "OUTPUT" || !hasGuidedRackInsertionTarget()
+            || showsRackDraftSlot() || validSendReturn()
+            || rackBayBounds.getWidth() < 340 || rackBayBounds.getHeight() < 152) return false;
+        const auto* strip = projection.strip(deskChannelId);
+        const auto* lane = card(deskChannelId);
+        return strip && strip->inserts.empty() && lane && lane->state.lane >= 0
+            && vacantChannelJack(false).isEmpty() && vacantChannelJack(true).isEmpty();
+    }
+    bool hasInlineEffectChoices() const { return showsStarterEffects() || showsChannelStarters(); }
+    void focusChannelStarters(const juce::String& id)
+    {
+        auto& first = shownStarters().front();
+        if (id == deskChannelId && showsChannelStarters() && first.isShowing() && first.isEnabled())
+            first.grabKeyboardFocus();
     }
     void setQuickOutputAppend(bool available)
     {
@@ -3733,9 +3946,27 @@ public:
         quickOutputAppend = available;
         if (mixerView) refreshDeskControls();
     }
-    void setFirstEffectListening(bool live, const juce::String& blocked = {})
+    juce::Rectangle<int> listeningTitleArea() const
     {
-        if (listenOnFirstClick == live && blocked == firstEffectBlock) return;
+        const int end = parallelEffect.isVisible() ? parallelEffect.getX()
+                      : findEffect.isVisible() ? findEffect.getX() : inspector.getRight();
+        return {inspector.getX() + 12, inspector.getY() + 3, juce::jmax(0, end - inspector.getX() - 20), 26};
+    }
+
+    // The desktop owns the actions. Reserve one physical space in the
+    // rack above the effects, never over a card, search or parallel key.
+    juce::Rectangle<int> firstModeBounds() const
+    {
+        if (!firstModeShown || !listeningStack() || !showsStarterEffects()) return {};
+        auto title = listeningTitleArea();
+        if (title.getWidth() < 364) return {};
+        return title.removeFromRight(juce::jmin(238, (title.getWidth() - 164) & ~1)).expanded(0, 3);
+    }
+
+    void setFirstEffectListening(bool live, const juce::String& blocked = {}, bool shown = false)
+    {
+        if (listenOnFirstClick == live && blocked == firstEffectBlock && firstModeShown == shown) return;
+        firstModeShown = shown;
         listenOnFirstClick = live;
         firstEffectBlock = blocked;
         const auto hint = juce::String::fromUTF8(live ? "添加并试听，可撤销。切换时可能短暂静音。" : "先在草稿中调节，应用后试听。");
@@ -3806,7 +4037,7 @@ public:
             ++number;
             if (!c->state.confirmed || c->state.offlineExcluded || c->state.repairable) continue;
             if (const auto* strip = projection.strip(c->state.id))
-                add(*strip, juce::String(number).paddedLeft('0', 2) + "  " + c->state.name);
+                add(*strip, juce::String(number).paddedLeft('0', 2) + "  " + c->deskFaceName());
         }
         return result;
     }
@@ -3877,6 +4108,7 @@ public:
             if (value) contextPreferredScale = nodeOverview ? 1.f : nodeScale;
             contextCameraAdjusted = false;
         }
+        const bool wasStack = insideDesk();
         machineEditingContext = value; editingMachineId = current;
         layoutOverviewKeys();
         for (auto& machineCard : cards)
@@ -3890,7 +4122,7 @@ public:
         {
             if (changedContext)
             {
-                if (wasShort != shortMixerPreview()) layoutMixer();
+                if (wasShort != shortMixerPreview() || wasStack != insideDesk()) layoutMixer();
                 else { layoutToolbar(); layoutMixerRackViewport(); }
             }
             refreshDeskControls();
@@ -4205,7 +4437,12 @@ public:
     uint64_t nodeLayoutCount() const noexcept { return nodeLayouts; }
     uint64_t mixerLayoutCount() const noexcept { return mixerLayouts; }
     uint64_t nodeMapPaintCount() const noexcept { return nodeMap.paints; }
-    void setReducedCameraMotion(bool enabled) { reduceCameraMotion = enabled; viewport.stopWheelMotion(); rackViewport.stopWheelMotion(); stopNodeCamera(); }
+    void setReducedCameraMotion(bool enabled)
+    {
+        reduceCameraMotion = enabled;
+        viewport.stopWheelMotion(); rackViewport.stopWheelMotion(); stopNodeCamera();
+        updateBankWindow();
+    }
     void holdNodeCamera()
     {
         stopNodeCamera(); nodeOverview = false;
@@ -4518,7 +4755,7 @@ public:
     {
         if (!mixerView || !isStereoPassThrough() || !revealEndpoint("OUTPUT")) return;
         const bool showStarters = showsStarterEffects();
-        auto& choice = showStarters ? static_cast<juce::Button&>(starterKeys.front()) : insertAdd;
+        auto& choice = showStarters ? static_cast<juce::Button&>(shownStarters().front()) : insertAdd;
         if (!choice.isShowing() || !choice.isEnabled()) return;
         if (!showStarters && showsRackDraftSlot() && insertAdd.onClick)
         {
@@ -5011,12 +5248,13 @@ public:
         const auto* focused = juce::Component::getCurrentlyFocusedComponent();
         if (mixerView)
         {
-            if (!isFindShortcut(key) || machineEditingContext || !findEffect.isEnabled()
+            if (!isFindShortcut(key) || machineEditingContext
                 || !isShowing() || insertDrag.active || juce::Component::getCurrentlyModalComponent()) return false;
             for (auto* owner = focused; owner && owner != this; owner = owner->getParentComponent())
                 if (dynamic_cast<const juce::TextEditor*>(owner) || dynamic_cast<const juce::Slider*>(owner)
                     || dynamic_cast<const juce::ComboBox*>(owner)) return false;
-            return showMachineSearch();
+            if (firstSearchReady()) { firstSearch->focusQuery(); return true; }
+            return findEffect.isEnabled() && showMachineSearch();
         }
         // Text fields, faders and plugin controls keep every key, including
         // keys they leave unhandled. Card arrows still move the machine.
@@ -5166,7 +5404,8 @@ public:
         if (!mixerView)
         {
             hiddenRoutes.setVisible(false);
-            for (auto& key : starterKeys) key.setVisible(false);
+            showStarters(false);
+            hideFirstSearch(true);
         }
         layoutCards();
         // Resizing can clip a control that still receives keyboard input.
@@ -5194,11 +5433,14 @@ public:
         const bool deskOnly = !opaqueDesk.isEmpty() && opaqueDesk.contains(g.getClipBounds());
         if (!deskOnly) g.fillAll(hifi::base);
         const juce::Rectangle<int> header(0, 0, getWidth(), 43);
-        if (g.clipRegionIntersects(header)) hifi::rackFace(g, header, hifi::RackRole::header);
+        if (!insideDesk() && g.clipRegionIntersects(header)) hifi::rackFace(g, header, hifi::RackRole::header);
         if (mixerView)
         {
-            const juce::Rectangle<int> interior(8, 46, getWidth() - 16, getHeight() - 52);
-            if (!deskOnly && g.clipRegionIntersects(interior))
+            const int top = insideDesk() ? 4 : 46;
+            const juce::Rectangle<int> interior(8, top, getWidth() - 16, getHeight() - top - 6);
+            // The rack window already owns the glass behind the slots.
+            // Avoid painting a second set of tubes through the bottom seam.
+            if (!deskOnly && deskBounds != interior && g.clipRegionIntersects(interior))
             {
                 juce::Graphics::ScopedSaveState save(g);
                 if (!opaqueDesk.isEmpty()) g.excludeClipRegion(opaqueDesk);
@@ -5274,7 +5516,7 @@ public:
         nodes.setToggleState(!mixerView, juce::dontSendNotification); mixer.setToggleState(mixerView, juce::dontSendNotification);
         if (mixerView)
         {
-            if (!mixerWiringVisible && !machineEditingContext && g.clipRegionIntersects(header))
+            if (!mixerWiringVisible && !machineEditingContext && !insideDesk() && g.clipRegionIntersects(header))
             {
                 const bool starterDraft = showsRackDraftSlot() && showsStarterEffects();
                 const bool held = starterDraft && firstEffectBlock.isNotEmpty();
@@ -5288,15 +5530,33 @@ public:
             const auto title = rackMode == 1 ? juce::String::fromUTF8("复杂接线机器") : rackMode == 2 ? juce::String::fromUTF8("未连接机器")
                 : source ? juce::String::fromUTF8("输入 · INPUT")
                 : selected && selected->state.kind == PatchGraph::Kind::sink ? juce::String::fromUTF8("输出 · OUTPUT")
-                : selected ? selected->state.name : juce::String::fromUTF8("选择通道");
+                : selected ? selected->deskFaceName() : juce::String::fromUTF8("选择通道");
             const bool singleChannel = usesSingleChannelFace();
             const bool directDisplay = fitsDirectSignalDisplay(inspector.getWidth() - (findEffect.isVisible() ? 92 : 0));
-            const auto showReorder = [this]
+            if (listeningStack())
             {
-                const auto* first = isGuidedEffectsRack() && rackIds.size() > 1 ? card(rackIds.front()) : nullptr;
-                return first && canDragInsert(*first) && first->compactNameOpens();
-            };
-            if (directDisplay)
+                auto titleArea = listeningTitleArea();
+                const auto mode = firstModeBounds();
+                if (!mode.isEmpty()) titleArea.setRight(mode.getX() - 6);
+                if (g.clipRegionIntersects(titleArea))
+                {
+                    const bool first = showsStarterEffects();
+                    const bool liveRack = first && showsRackDraftSlot();
+                    const bool blocked = liveRack && firstEffectBlock.isNotEmpty();
+                    if (!blocked || titleArea.getWidth() >= 346)
+                        hifi::screenText(g, juce::String::fromUTF8(first ? "添加第一个效果" : "效果架"),
+                                         titleArea.removeFromLeft(first ? 140 : 68), 16.f, hifi::ink);
+                    if (titleArea.getWidth() >= 86)
+                    {
+                        const auto detail = blocked ? firstEffectBlock
+                            : !mode.isEmpty() ? juce::String::fromUTF8(listenOnFirstClick ? "可撤销" : "保留当前声音")
+                            : liveRack ? juce::String::fromUTF8(listenOnFirstClick ? "点选即试听 · 可撤销" : "应用后试听")
+                            : first ? juce::String() : directSignalCaption(titleArea.getWidth());
+                        if (detail.isNotEmpty()) hifi::screenText(g, detail, titleArea, 13.f, hifi::copper);
+                    }
+                }
+            }
+            else if (directDisplay)
             {
                 const int start = channelSelect.isVisible() ? channelSelect.getRight() + 8 : inspector.getX() + 8;
                 const int end = findEffect.isVisible() ? findEffect.getX() : inspector.getRight();
@@ -5308,7 +5568,7 @@ public:
                     hifi::screenText(g, juce::String::fromUTF8("输入  →"), labels.removeFromLeft(59), 12.f, hifi::muted, juce::Justification::centred);
                     const auto end = labels.removeFromRight(59);
                     hifi::screenText(g, juce::String::fromUTF8("→  输出"), end, 12.f, hifi::muted, juce::Justification::centred);
-                    const auto chain = directSignalCaption(labels.getWidth(), showReorder());
+                    const auto chain = directSignalCaption(labels.getWidth());
                     hifi::screenText(g, chain, labels, 13.f, hifi::copper, juce::Justification::centred);
                 }
             }
@@ -5323,10 +5583,8 @@ public:
                 const auto caption = guidedRouteNeedsReview() ? (strip && strip->sidechainOnlyInsert.isNotEmpty()
                     ? "效果器主输入未接" : rackIds.empty() ? "自定义接线" : "自定义接线 · 这里只显示部分效果")
                     : mixerWiringVisible ? "插入效果"
-                    : mutedStrip ? "此通道已静音 · 左侧取消静音"
-                    : rackIds.empty() ? ""
-                    : showReorder()
-                        ? "从上到下 ↓   点名称调节，拖动排序" : "从上到下处理 ↓";
+                    : mutedStrip ? (rackIds.empty() ? "添加效果后再取消静音" : "此通道已静音 · 左侧取消静音")
+                    : rackIds.empty() ? "" : "插入效果  ↓";
                 if (*caption != '\0')
                     hifi::screenText(g, juce::String::fromUTF8(caption), fxTab.getBounds().withWidth(252), 12, mutedStrip ? hifi::copper : hifi::ink);
             }
@@ -5354,10 +5612,10 @@ public:
             const bool channelStatus = selected && (!selected->state.confirmed || selected->state.repairable
                 || selected->state.offlineExcluded || selected->state.statusTone != 0 || selected->state.solo);
             if (!rackChainLCD.isVisible() && (!hasSimpleMixerPresentation() || blocked || channelStatus))
-                hifi::label(g, blocked ? insertBlockReason : detail,
+                hifi::screenLabel(g, blocked ? insertBlockReason : detail,
                     inspector.reduced(8).withY(inspector.getBottom() - 19).withHeight(14)
                         .withTrimmedRight(legacyClear.isVisible() && hasSimpleMixerPresentation() ? 96 : 0),
-                    blocked ? 10 : 8, blocked ? hifi::copper : hifi::muted);
+                    12.5f, blocked ? hifi::copper : hifi::muted);
             return;
         }
         hifi::inset(g, viewport.getBounds());
@@ -5425,7 +5683,7 @@ public:
             if (stereo && cable.sourceChannel == 1) continue;
             const auto peerId = in ? cable.source : cable.destination;
             const auto* peer = card(peerId);
-            const auto peerName = peer ? peer->state.name : peerId;
+            const auto peerName = peer ? peer->deskFaceName() : peerId;
             Contact k; k.input = in; k.wire = juce::String::fromUTF8(stereo ? "L·R" : "MONO");
             if (in)
             {
@@ -5498,24 +5756,34 @@ public:
         juce::StringArray emitted;
         const auto endpoint = [&](const juce::String& id) -> const Endpoint*
         { for (const auto& item : model) if (item.id == id) return &item; return nullptr; };
-        const auto channel = [&](const juce::String& id)
+        const auto channel = [&](const juce::String& id, bool screen = false)
         {
             if (id == projection.output.id) return juce::String::fromUTF8("主输出");
             const auto* item = endpoint(id);
             if (!item) return id;
-            return item->lane >= 0 ? juce::String(item->lane + 1).paddedLeft('0', 2) + " " + item->name : item->name;
+            if (item->lane < 0) return item->name;
+            const auto face = Card::faderCaption(item->name, item->lane);
+            if (face != item->name) return face;
+            // Custom names can repeat. Keep the lane number to disambiguate them.
+            const auto name = juce::String(item->lane + 1).paddedLeft('0', 2) + " " + item->name;
+            return screen ? juce::String::fromUTF8("通道 ") + name : name;
         };
-        const auto append = [&](const juce::String& id, const juce::String& group, int ordinal, bool channelInsert = false)
+        const auto append = [&](const juce::String& id, const juce::String& group, int ordinal,
+                                const juce::String& path = {})
         {
             const auto* item = endpoint(id);
             if (!item || item->kind != PatchGraph::Kind::processor || item->slot < 0 || emitted.contains(id)) return false;
             const auto position = juce::String(ordinal).paddedLeft('0', 2);
             result.push_back({id, group + " / " + position + juce::String::fromUTF8(" · ") + item->name, item->lane, item->slot,
-                              position + "  " + item->name, channelInsert ? juce::String::fromUTF8("通道 ") + group : group});
+                              position + "  " + item->name, path.isEmpty() ? group : path});
             emitted.add(id); return true;
         };
         const auto inserts = [&](const DeskProjection::Strip& strip)
-        { for (size_t n = 0; n < strip.inserts.size(); ++n) append(strip.inserts[n], channel(strip.id), int(n) + 1, strip.id != projection.output.id); };
+        {
+            if (strip.inserts.empty()) return;
+            const auto label = channel(strip.id), path = channel(strip.id, true);
+            for (size_t n = 0; n < strip.inserts.size(); ++n) append(strip.inserts[n], label, int(n) + 1, path);
+        };
         for (const auto& item : cards) if (item->state.id != projection.output.id)
             if (const auto* strip = projection.strip(item->state.id)) inserts(*strip);
         inserts(projection.output);
@@ -6022,9 +6290,14 @@ private:
             g.excludeClipRegion(face);
         }
     }
+    float shortCableDrop() const noexcept
+    {
+        return nodeVisibleContext.isEmpty() && viewport.getHeight() < 352 ? viewport.getHeight() * .2f : -1.f;
+    }
     float frameCableRoom() const
     {
         if (leads.empty()) return 0.f;
+        if (const auto drop = shortCableDrop(); drop >= 0.f) return drop + 22.f;
         // In the short read-only context, machine identity takes priority over
         // fitting every hanging cable. The real wire remains clipped, not altered.
         return nodeVisibleContext.isEmpty() ? juce::jmin(184.f, float(juce::jmax(0, viewport.getHeight() - 64)))
@@ -6337,12 +6610,20 @@ private:
         if (mixerView) return viewport.scrollHorizontally(wheel, !reduceCameraMotion, hasSimpleMixerPresentation());
         if (std::abs(wheel.deltaX) > std::abs(wheel.deltaY))
         {
-            const bool animating = isTimerRunning();
-            const auto scale = animating ? cameraTargetScale : nodeScale;
-            auto pan = animating ? cameraWorldAnchor * scale - cameraScreenTo : nodeCameraPan;
-            pan.x -= juce::jlimit(-1.f, 1.f, wheel.deltaX) * 320.f;
+            const bool direct = wheel.isSmooth || wheel.isInertial;
+            const bool continuing = isTimerRunning() && !direct;
+            auto scale = continuing ? cameraTargetScale : nodeScale;
+            auto pan = continuing ? cameraWorldAnchor * scale - cameraScreenTo : nodeCameraPan;
+            const auto dx = -juce::jlimit(-1.f, 1.f, wheel.deltaX) * 320.f;
+            if (continuing && (pan.x + dx - nodeCameraPan.x) * dx < 0.f)
+            {
+                scale = nodeScale;
+                pan = nodeCameraPan;
+            }
+            pan.x += dx;
             nodeOverview = false; firstViewPending = firstViewEligible = false;
-            requestNodeCamera(scale, (pan + screen) / scale, screen, animating || (!wheel.isSmooth && !wheel.isInertial));
+            const auto duration = WorkspaceViewport::isWheelDetent(wheel, wheel.deltaX) ? nodeCameraEaseMs : fineWheelEaseMs;
+            requestNodeCamera(scale, (pan + screen) / scale, screen, !direct, duration);
             return true;
         }
         if (wheel.deltaY == 0.f) return false;
@@ -6352,8 +6633,11 @@ private:
         // Inverse gestures then land exactly on the earlier raster density.
         // A new fit, keyboard zoom or interrupted animation rebases the product.
         const double base = float(preciseWheelScale) == cameraTargetScale ? preciseWheelScale : double(cameraTargetScale);
-        const auto next = juce::jlimit(double(.01f), 2.0,
-            base * std::exp(double(juce::jlimit(-1.f, 1.f, wheel.deltaY)) * 1.6));
+        const auto factor = std::exp(double(juce::jlimit(-1.f, 1.f, wheel.deltaY)) * 1.6);
+        // Reversals must turn at the image under the pointer. Preserve exact
+        // inverse notches if the old destination is no longer ahead of us.
+        const bool opposite = isTimerRunning() && (base * factor - double(nodeScale)) * wheel.deltaY < 0.;
+        const auto next = juce::jlimit(double(.01f), 2.0, (opposite ? double(nodeScale) : base) * factor);
         const auto target = float(next);
         // Further notches at the zoom limit leave the current easing intact.
         if (target == cameraTargetScale) return true;
@@ -6421,18 +6705,40 @@ private:
     juce::Rectangle<int> insertReadoutBounds() const
     {
         if (insertMarkerBounds().isEmpty()) return {};
-        // Keep the machine and its new slot together even when edge scrolling
-        // has carried the original row (or the actual gap) out of sight.
-        const auto area = rackViewport.getViewArea().getIntersection(rackBoard.getLocalBounds()).reduced(4);
-        if (area.getHeight() < 28 || area.getWidth() < 124) return {};
-        const int y = juce::jlimit(area.getY(), area.getBottom() - 28, juce::roundToInt(insertDrag.line) - 14);
-        return area.withSizeKeepingCentre(juce::jmin(210, area.getWidth()), 28).withY(y);
+        return rackdrop::badge(rackViewport.getViewArea().getIntersection(rackBoard.getLocalBounds()),
+                               insertDrag.press.x, insertDrag.pointer.y);
+    }
+    // Redraw only grips that change direction or enter/leave the preview.
+    // Cache and row geometry stay valid throughout the drag, even on scroll.
+    void insertShiftLights(int before, int after, juce::Graphics* paint = nullptr)
+    {
+        const int from = insertDrag.from;
+        if (before == after || !isGuidedEffectsRack()) return;
+        for (int n = juce::jmin(before, after); n <= juce::jmax(before, after); ++n)
+        {
+            const int direction = rackdrop::shift(n, from, after);
+            if (direction == rackdrop::shift(n, from, before)) continue;
+            auto& row = insertDrag.rows[size_t(n)];
+            if (const auto* slot = row.card.getComponent(); slot && slot->handle.rackGrip && slot->handle.isVisible())
+            {
+                const auto area = slot->handle.getBounds().translated(row.bounds.getX(), row.bounds.getY());
+                if (!paint) rackBoard.repaint(area);
+                else if (direction && paint->clipRegionIntersects(area)) rackdrop::paintShift(*paint, area, direction);
+            }
+        }
+    }
+    void releaseInsertBadge()
+    {
+        if (auto* theme = dynamic_cast<hifi::LookAndFeel*>(&rackBoard.getLookAndFeel()))
+            theme->motion.read(rackBoard, false, false, -1.f, true);
     }
     void cancelInsertDrag(bool returnToStart = false)
     {
         if (!insertDrag.active) return;
         const auto damage=insertMarkerBounds(); auto source=insertDrag.source;
         const auto readout = insertDrag.readout;
+        if (!damage.isEmpty()) insertShiftLights(insertDrag.to, insertDrag.from);
+        if (!readout.isEmpty()) releaseInsertBadge();
         // Only explicit cancellation belongs to the original viewport.
         // A graph refresh or view change must keep its own scroll position.
         const int start = insertDrag.startY;
@@ -6449,6 +6755,7 @@ private:
     {
         if (!insertDragCurrent()) { cancelInsertDrag(); return; }
         const auto old=insertMarkerBounds();
+        const int before = old.isEmpty() ? insertDrag.from : insertDrag.to;
         insertDrag.valid=juce::Rectangle<float>(0,0,float(rackViewport.getViewWidth()),float(rackViewport.getViewHeight())).contains(insertDrag.pointer);
         const float y=insertDrag.pointer.y+float(rackViewport.getViewPositionY());
         int target=0; Card* after=nullptr; Card* last=nullptr;
@@ -6464,12 +6771,14 @@ private:
         insertDrag.to=target;
         insertDrag.line=juce::jlimit(1.f,float(juce::jmax(2,rackBoard.getHeight()-2)),float(after ? after->getY()-1 : last ? last->getBottom()+1 : 1));
         const auto next = insertMarkerBounds();
+        insertShiftLights(before, next.isEmpty() ? insertDrag.from : insertDrag.to);
         // The viewport has already moved in its changed callback. Invalidate
         // the previous board coordinates, not the old slot in the new view.
         const auto readout = insertReadoutBounds();
-        if (readout != insertDrag.readout)
+        if (readout != insertDrag.readout || (!readout.isEmpty() && before != insertDrag.to))
         {
             if (!insertDrag.readout.isEmpty()) rackBoard.repaint(insertDrag.readout);
+            if (readout.isEmpty()) releaseInsertBadge();
             insertDrag.readout = readout;
             if (!readout.isEmpty()) rackBoard.repaint(readout);
         }
@@ -6568,9 +6877,17 @@ private:
             if (g.clipRegionIntersects(box.expanded(2))) row->paintRowMeter(g, box);
         }
     }
-    void paintInsertDrop(juce::Graphics& g) const
+    void paintInsertDrop(juce::Graphics& g)
     {
+        if (!insertDrag.active || !insertDrag.moved) return;
+        auto* source = insertDrag.source.getComponent();
+        if (source && g.clipRegionIntersects(source->getBounds()))
+        {
+            g.setColour(juce::Colours::black.withAlpha(.47f));
+            g.fillRoundedRectangle(source->getBounds().toFloat().reduced(2.f), 3.f);
+        }
         if (insertMarkerBounds().isEmpty()) return;
+        insertShiftLights(insertDrag.from, insertDrag.to, &g);
         const float y=insertDrag.line;
         g.setColour(hifi::copper.withAlpha(.16f)); g.fillRoundedRectangle(3,y-3,float(rackBoard.getWidth()-6),6,2);
         g.setColour(hifi::copper); g.fillRect(3.f,y-1.f,float(rackBoard.getWidth()-6),2.f);
@@ -6579,18 +6896,10 @@ private:
         g.fillPath(ends);
 
         const auto box = insertDrag.readout;
-        const auto* source = insertDrag.source.getComponent();
         if (!source || box.isEmpty() || !g.clipRegionIntersects(box)) return;
-        const auto face = box.toFloat().reduced(1);
-        g.setColour(juce::Colour(0xff101315)); g.fillRoundedRectangle(face, 4.f);
-        g.setColour(hifi::copper); g.drawRoundedRectangle(face, 4.f, 1.25f);
-        auto text = box.reduced(8, 2);
-        const auto number = [](int slot) { return juce::String(slot + 1).paddedLeft('0', 2); };
-        hifi::screenText(g, number(insertDrag.from), text.removeFromLeft(25), 13.f, hifi::copper);
-        const auto destination = text.removeFromRight(64);
-        hifi::screenText(g, source->state.name, text, 13.f, hifi::ink);
-        hifi::screenText(g, juce::String::fromUTF8("移至 ") + number(insertDrag.to), destination,
-                         13.f, hifi::copper, juce::Justification::centredRight);
+        const auto lift = hifi::controlPose(rackBoard, !reduceCameraMotion, false, -1.f, box).light;
+        rackdrop::paintBadge(g, box, source->deskFaceName(), source->state.symbol,
+                             insertDrag.from, insertDrag.to, reduceCameraMotion ? 1.f : lift);
     }
     bool hasCardMenu(const Card& c) const
     {
@@ -6756,7 +7065,7 @@ private:
             if (ids.empty()) return;
             menu.addSectionHeader(title + " (" + juce::String(int(ids.size())) + ")");
             for (const auto& id : ids) if (auto* c = card(id))
-            { targets.push_back({id, c}); menu.addItem(int(targets.size()), c->state.name); }
+            { targets.push_back({id, c}); menu.addItem(int(targets.size()), c->deskFaceName()); }
         };
         group(juce::String::fromUTF8("复杂接线机器"), projection.external);
         group(juce::String::fromUTF8("未连接机器"), projection.waiting);
@@ -6802,7 +7111,7 @@ private:
         addMachine.setEnabled(canInsert);
         addMachine.setTitle(juce::String::fromUTF8("在处理链末尾添加效果"));
         addMachine.setTooltip(canInsert
-            ? juce::String::fromUTF8("把新效果接在当前处理链末端、主输出之前；查看或调音的选择不改变添加位置。原有机器和其它接线保留。保存并返回后采用，不会开机。")
+            ? juce::String::fromUTF8("将效果接在主输出之前。原有设备和其它接线保留。")
             : machineEditingContext ? juce::String::fromUTF8("正在调节机器。收起机器后可继续添加效果；原接线保持不变。")
             : appendUnavailableHint.isNotEmpty() ? appendUnavailableHint
             : juce::String::fromUTF8("主输出暂不可串联追加。请检查主输出的接线与空余机位；也可在输入插孔或电线上选择插入位置。"));
@@ -6859,9 +7168,11 @@ private:
                 : juce::String::fromUTF8("主输出暂不可追加；请检查接线或空余机位"))
             : juce::String::fromUTF8("缩放 ") + juce::String(cameraHintPercent)
                 + juce::String::fromUTF8(cameraHintTiny ? "% · 点击机器放大 · 滚轮缩放" : "% · 滚轮缩放 · 拖动平移");
-        if (firstHint || cameraHint.getText() != hint)
+        const auto caption = navigation && nodeMap.hoverName.isEmpty() && cameraHint.getWidth() < 148
+            ? (cameraHint.getWidth() < 38 ? juce::String() : juce::String(cameraHintPercent) + "%") : hint;
+        if (firstHint || cameraHint.getText() != caption || (caption != hint && cameraHint.getDescription() != hint))
         {
-            cameraHint.setText(hint, juce::dontSendNotification);
+            cameraHint.setText(caption, juce::dontSendNotification);
             const auto help = mixerView && !machineEditingContext
                 ? hint + juce::String::fromUTF8(" · 拖动空白平移") : hint;
             cameraHint.setTooltip(help); cameraHint.setDescription(help);
@@ -7813,7 +8124,7 @@ private:
             const auto label = owner->state.name.replaceCharacters("\r\n\t", "   ").trim();
             const auto number = juce::String(owner->state.lane + 1);
             const auto group = strip.id == "OUTPUT" ? juce::String::fromUTF8("主输出  OUTPUT")
-                : label.equalsIgnoreCase("CHANNEL " + number) ? juce::String::fromUTF8("通道 ") + number
+                : owner->deskFaceName() == juce::String::fromUTF8("通道 ") + number ? juce::String::fromUTF8("通道 ") + number
                 : juce::String::fromUTF8("通道 ") + number + "  " + label;
             add(strip.inserts, group, label, strip.id == "OUTPUT" ? 0 : owner->state.lane + 1, strip.id == deskChannelId,
                 strip.id == "OUTPUT" ? nullptr : owner);
@@ -7919,8 +8230,8 @@ private:
         {
             const auto number = juce::String(channel);
             destination = juce::String::fromUTF8("通道 ") + number;
-            const auto label = owner->state.name.replaceCharacters("\r\n\t", "   ").trim();
-            if (label.isNotEmpty() && !label.equalsIgnoreCase("CHANNEL " + number) && label != destination)
+            const auto label = owner->deskFaceName().replaceCharacters("\r\n\t", "   ").trim();
+            if (label.isNotEmpty() && label != destination)
                 destination += "  " + (label.length() > 12 ? label.substring(0, 11) + "…" : label);
         }
         auto timing = delayAnchor && actions.readDelays ? actions.readDelays() : DelaySnapshot{};
@@ -8000,7 +8311,10 @@ private:
     {
         const bool simple = mixerView && !mixerWiringVisible;
         if (!simple || machineEditingContext)
+        {
+            bankRail.setVisible(false);
             for (auto* key : bankKeys) key->setVisible(false);
+        }
         const bool localTabs = !workspaceNavigationExternal && !simple;
         nodes.setVisible(localTabs); mixer.setVisible(localTabs);
         nodes.setBounds(12, 8, 76, 29); mixer.setBounds(90, 8, 79, 29);
@@ -8014,7 +8328,7 @@ private:
         addChannel.setVisible(!simple && bool(actions.addChannel));
         addChannel.setBounds(next, 8, 117, 29); if (addChannel.isVisible()) next += 123;
         if (!simple || machineEditingContext) parallelEffect.setVisible(false);
-        parallelEffect.setBounds(getWidth() - 148, 8, 136, 29);
+        if (!listeningStack()) parallelEffect.setBounds(getWidth() - 148, 8, 136, 29);
         remove.setVisible(false); duplicate.setVisible(false); replace.setVisible(false);
         overviewButton.setVisible(!mixerView); arrange.setVisible(false);
         overviewButton.setBounds(getWidth() - 230, 8, 100, 29);
@@ -8259,11 +8573,12 @@ private:
     {
         if (mixerView) return;
         const auto visible = nodePresentationBody();
+        patchPanel.setCableDropLimit(shortCableDrop());
         for (auto& c : cards) if (isTerminal(c->state))
         {
             const auto column = c->state.kind == PatchGraph::Kind::source ? inputBounds : outputBounds;
             const auto bounds = juce::Rectangle<int>(column.getX(), visible.getY(), column.getWidth(), visible.getHeight()).getIntersection(visible);
-            const bool compact = !nodeVisibleContext.isEmpty() && bounds.getHeight() < 300;
+            const bool compact = bounds.getHeight() < minimumNodeBody || (!nodeVisibleContext.isEmpty() && bounds.getHeight() < 300);
             const bool faceChanged = c->face != Card::Face::terminal || c->contextTerminalCompact != compact;
             const bool sizeChanged = c->getWidth() != bounds.getWidth() || c->getHeight() != bounds.getHeight();
             if (c->getParentComponent() != this) addAndMakeVisible(*c);
@@ -8479,7 +8794,14 @@ private:
     juce::String stripInputCaption(const DeskProjection::Strip& strip) const
     {
         if (strip.complex) return juce::String::fromUTF8("自定义输入");
-        return strip.inputSourceId == "INPUT" ? juce::String::fromUTF8("系统输入") : strip.input;
+        if (strip.inputSourceId == "INPUT") return juce::String::fromUTF8("系统输入");
+        // A downstream strip may be created before its source's card.
+        // Use the projected source ID, never the spelling alone.
+        if (strip.input.startsWith("CHANNEL ") && strip.inputSourceId.isNotEmpty())
+            for (const auto& endpoint : model)
+                if (endpoint.id == strip.inputSourceId && endpoint.kind == PatchGraph::Kind::mixer)
+                    return Card::faderCaption(strip.input, endpoint.lane);
+        return strip.input;
     }
     juce::String stripDestinationCaption(const DeskProjection::Strip& strip) const
     {
@@ -8506,9 +8828,167 @@ private:
         }
         return juce::String::fromUTF8(hasOutgoing ? "仅发送" : "未接输出");
     }
+    // Search can only address the same empty, editable slot as the six keys.
+    // A live draft, send or ambiguous connection still uses its own workflow.
+    bool firstSearchTarget() const
+    {
+        if (!actions.addListening || !actions.searchInsert || !connectionsKnown || showsRackDraftSlot()) return false;
+        return deskChannelId == "OUTPUT" ? listeningStack() && isStereoPassThrough() : showsChannelStarters();
+    }
+    using StarterKeys = std::array<Card::FocusButton, ListeningBanks::slots>;
+    struct ExtraChoices
+    {
+        ListeningBanks sections;
+        std::array<StarterKeys, ListeningBanks::count - 1> pages;
+    };
+    void setupStarter(Card::FocusButton& key, const StarterEffect& effect)
+    {
+        key.setComponentID(juce::String("starterEffect-") + effect.id);
+        key.setButtonText(juce::String::fromUTF8(effect.title));
+        key.starterID = effect.id;
+        key.screenSubtitle = juce::String::fromUTF8(effect.shortPurpose);
+        key.setTooltip(juce::String::fromUTF8(effect.purpose));
+        key.setDescription(key.getTooltip());
+        key.setWantsKeyboardFocus(true);
+        key.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+        key.captureOpeningPointer = key.screenGlyph = true;
+        key.setBufferedToImage(true);
+    }
+    StarterKeys& shownStarters()
+    {
+        const auto page = extraChoices && extraChoices->sections.isVisible() ? extraChoices->sections.active() : 0;
+        return page ? extraChoices->pages[page - 1] : starterKeys;
+    }
+    void showStarters(bool visible)
+    {
+        const bool expanded = visible && extraChoices && firstSearch && firstSearch->isVisible();
+        if (extraChoices)
+        {
+            extraChoices->sections.setVisible(expanded);
+            for (size_t p = 0; p < extraChoices->pages.size(); ++p)
+                for (auto& key : extraChoices->pages[p])
+                    key.setVisible(expanded && p + 1 == extraChoices->sections.active());
+        }
+        const auto common = visible && (!expanded || !extraChoices->sections.active());
+        for (auto& key : starterKeys) key.setVisible(common);
+    }
+    void createExtraChoices()
+    {
+        // Match the lifetime of the search. A queued click must never
+        // land on a different channel that inherited the same coordinates.
+        extraChoices = std::make_unique<ExtraChoices>();
+        auto& selector = extraChoices->sections;
+        selector.onChange = [this] { if (firstSearchReady() && !firstSearch->viewingResults()) showStarters(true); };
+        selector.onUp = [this] { if (firstSearchReady()) shownStarters().back().grabKeyboardFocus(); };
+        addChildComponent(selector);
+        for (size_t p = 0; p < extraChoices->pages.size(); ++p)
+            for (size_t i = 0; i < starterKeys.size(); ++i)
+            {
+                auto& key = extraChoices->pages[p][i];
+                const auto* effect = ListeningBanks::effect(p + 1, i);
+                if (!effect) continue;
+                setupStarter(key, *effect);
+                if (!p && !i) key.setComponentID(key.getComponentID() + "-eq");
+                key.onClick = [this, &key, effect]
+                {
+                    if (key.isShowing() && key.isEnabled() && firstSearchReady() && !firstSearch->viewingResults())
+                        chooseStarter(effect->id, key.pointerRelease);
+                };
+                addChildComponent(key);
+            }
+        arrangeExtraChoices();
+    }
+    void arrangeExtraChoices()
+    {
+        if (!extraChoices || !firstSearchFits()) return;
+        for (auto& bank : extraChoices->pages)
+            for (size_t i = 0; i < starterKeys.size(); ++i)
+                bank[i].setBounds(starterKeys[i].getBounds());
+        insertAdd.setBounds(extraChoices->sections.fit(starterFooter));
+    }
+    bool firstSearchFits() const
+    {
+        return rackBayBounds.getHeight() >= 306 && rackBayBounds.getWidth() >= (deskChannelId == "OUTPUT" ? 532 : 340)
+            && firstSearchTarget();
+    }
+    bool firstSearchReady() const
+    {
+        return firstSearch && firstSearch->isShowing() && firstSearch->isEnabled()
+            && firstSearchOwner == deskChannelId && firstSearchRevision == wiringRevision
+            && firstSearchFits() && !juce::Component::getCurrentlyModalComponent();
+    }
+    void hideFirstSearch(bool reset)
+    {
+        if (!firstSearch) return;
+        firstSearch->setVisible(false);
+        if (reset) firstSearch->resetRackQuery();
+    }
+    void arrangeFirstSearch()
+    {
+        firstSearch->setBounds(rackBayBounds.reduced(6, 0).withHeight(firstSearch->viewingResults() ? 306 : 50));
+    }
+    bool refreshFirstSearch()
+    {
+        if (!firstSearchFits())
+        {
+            hideFirstSearch(!firstSearchTarget());
+            return false;
+        }
+        // Retire the old buttons as well as their text. JUCE may still have
+        // a Return / Invoke queued against the previous strip's confirmation.
+        if (!firstSearch || firstSearchOwner != deskChannelId
+            || (deskChannelId != "OUTPUT" && firstSearchRevision != wiringRevision))
+        {
+            extraChoices.reset();
+            firstSearch.reset();
+            firstSearchOwner = deskChannelId;
+            firstSearch = std::make_unique<ListeningStart>([this](const ListeningStart::Option& target)
+            {
+                if (!firstSearchReady()) return;
+                const auto owner = firstSearchOwner;
+                const auto accept = actions.addListening;
+                accept(owner, target);
+            }, ListeningStart::Destination::emptyRack, [this](bool results)
+            {
+                if (!firstSearch || !firstSearch->isVisible()) return;
+                arrangeFirstSearch();
+                showStarters(!results);
+                insertAdd.setVisible(!results && showsInsertAddSlot());
+            }, [this](const StarterEffect& effect)
+            {
+                if (firstSearchReady()) chooseStarter(effect.id, {});
+            }, [this](const juce::String& text)
+            {
+                if (!firstSearchReady()) return;
+                const auto owner = firstSearchOwner;
+                const auto open = actions.searchInsert;
+                open(owner, text);
+            });
+            firstSearch->focusEffects = [this](bool forward)
+            {
+                auto& key = forward ? shownStarters().front() : shownStarters().back();
+                if (key.isShowing() && key.isEnabled()) key.grabKeyboardFocus();
+            };
+            addChildComponent(*firstSearch);
+            createExtraChoices();
+        }
+        firstSearchRevision = wiringRevision;
+        if (const auto* lane = card(deskChannelId); lane && deskChannelId != "OUTPUT")
+        {
+            juce::String source;
+            int port = -1;
+            const auto pair = DeskProjection::inputChannels(leads, deskChannelId, source, port);
+            const auto* before = pair == 3 && source != "INPUT" ? card(source) : nullptr;
+            firstSearch->setRackRoute(before ? before->deskFaceName() : juce::String(), lane->deskFaceName());
+        }
+        arrangeFirstSearch();
+        firstSearch->setVisible(true);
+        return firstSearch->viewingResults();
+    }
     void refreshDeskControls()
     {
-        const bool offerParallel = workspaceNavigationExternal && isGuidedEffectsRack()
+        const bool offerParallel = workspaceNavigationExternal && isGuidedEffectsRack() && !joinedFaders()
+            && (!listeningStack() || (stackTools && inspector.getWidth() >= 450))
             && actions.addParallelEffect && actions.parallelEffectBlockReason;
         parallelEffect.setVisible(offerParallel);
         if (offerParallel)
@@ -8531,14 +9011,15 @@ private:
         const bool reviewRoute = guidedRouteNeedsReview(), returnToOutput = guidedInputSelected();
         const auto* selectedStrip = projection.strip(deskChannelId);
         const auto* sidechainOnly = reviewRoute && selectedStrip ? card(selectedStrip->sidechainOnlyInsert) : nullptr;
-        const bool inlineStarters = showsStarterEffects();
+        const bool inlineStarters = hasInlineEffectChoices();
         const bool openDraft = showsRackDraftSlot();
         const bool draftReady = openDraft && actions.rackDraftReady();
         const bool quickSlot = openDraft && quickOutputAppend && deskChannelId == "OUTPUT" && !inlineStarters;
         rackViewport.setDescription(juce::String::fromUTF8(showsDirectSignalPath()
             ? "输入经过效果列表，从上到下处理后送往输出。添加效果会自动连接。"
             : "在效果架内滚动可上下浏览。"));
-        insertAdd.setVisible(showsInsertAddSlot());
+        const bool searchResults = refreshFirstSearch();
+        insertAdd.setVisible(!searchResults && showsInsertAddSlot());
         insertAdd.firstEffect = !inlineStarters && !reviewRoute && !mixerWiringVisible && rackIds.empty();
         insertAdd.ordinal = !inlineStarters && !reviewRoute && !returnToOutput && isGuidedEffectsRack() ? int(rackIds.size()) + 1 : 0;
         insertAdd.reorderInset = isGuidedEffectsRack() && rackIds.size() > 1 && card(rackIds.front())
@@ -8559,7 +9040,9 @@ private:
         }
         if (chooseInput || offerOutput) insertAdd.ordinal = 0;
         insertAdd.setButtonText(juce::String::fromUTF8(chooseInput ? "选择输入来源…" : returnToOutput ? "主输出效果 ›" : sidechainOnly ? "查看侧链接线 ›" : reviewRoute ? "查看完整声路 ›"
-            : inlineStarters ? "浏览全部效果" : quickSlot ? "+ 添加效果" : openDraft ? "+ 添加效果到草稿"
+            : inlineStarters && firstSearchFits() && rackBayBounds.getWidth() < 442 ? "效果库  ›"
+                : inlineStarters ? (listeningStack() || showsChannelStarters() ? "全部效果和插件  ›" : "浏览全部效果") : quickSlot ? "+ 添加效果"
+            : openDraft && listeningStack() ? "+ 添加效果 · 先编辑再应用" : openDraft ? "+ 添加效果到草稿"
             : insertAdd.firstEffect ? "+ 添加第一个效果" : "+ 添加效果"));
         insertAdd.setTitle(insertAdd.getButtonText());
         sendAdd.setVisible(!machineEditingContext && rackMode == 3 && sendChannel && bool(actions.send));
@@ -8579,18 +9062,25 @@ private:
             : !canAdd && actions.addInsert ? juce::String::fromUTF8("此处没有可用的效果插槽") : juce::String();
         insertAdd.setEnabled(chooseInput || returnToOutput || reviewRoute || (openDraft ? draftReady : canAdd));
         for (auto& key : starterKeys)
-        {
             key.setEnabled(openDraft ? draftReady && firstEffectBlock.isEmpty() : canAdd);
-            key.setVisible(inlineStarters);
+        if (firstSearch && firstSearch->isVisible())
+        {
+            firstSearch->setEnabled(canAdd);
+            extraChoices->sections.setEnabled(canAdd);
+            for (auto& bank : extraChoices->pages)
+                for (auto& key : bank) key.setEnabled(canAdd);
         }
+        showStarters(inlineStarters && !searchResults);
         insertAdd.setTooltip(chooseInput ? juce::String::fromUTF8("只连接选中的立体声输入，保留原有输出。取消不会改动接线。")
             : returnToOutput ? juce::String::fromUTF8("回到主输出效果架")
             : sidechainOnly ? juce::String::fromUTF8("定位「") + sidechainOnly->state.name
                 + juce::String::fromUTF8("」。这台效果器只接了侧链，主输入未接。")
             : reviewRoute ? juce::String::fromUTF8("打开节点视图并显示整条声路。")
             : insertBlockReason.isNotEmpty() ? insertBlockReason
+            : inlineStarters && !openDraft ? juce::String::fromUTF8("搜索全部内置效果和已扫描的插件，添加到当前效果架。")
             : quickSlot ? juce::String::fromUTF8("点选常用效果即可串联试听。要查找其他效果，选「搜索与全部效果」。")
-            : openDraft ? juce::String::fromUTF8("打开草稿并选择效果。当前声音继续播放，保存后才应用。")
+            : openDraft && listeningStack() ? juce::String::fromUTF8("打开草稿选择效果。点「应用修改」后才会切换当前机架。")
+            : openDraft ? juce::String::fromUTF8("在草稿中选择效果。打开草稿不会切换声音。")
             : offerOutput ? juce::String::fromUTF8("效果会加入此通道。要送出声音，还需选择输出去向。")
             : juce::String::fromUTF8("添加到所选通道的效果列表末尾，自动连接。"));
         insertAdd.setDescription(insertAdd.getTooltip());
@@ -8608,7 +9098,7 @@ private:
         if (sendReturn.isVisible())
         {
             const auto* origin = card(sendNavigationSource);
-            const auto label = juce::String::fromUTF8("返回发送 · ") + (origin ? origin->state.name : sendNavigationSource);
+            const auto label = juce::String::fromUTF8("返回发送 · ") + (origin ? origin->deskFaceName() : sendNavigationSource);
             sendReturn.setTitle(label);
             sendReturn.setTooltip(label);
             sendReturn.setBounds(inspector.getRight() - 8 - returnWidth, inspector.getY() + 3, returnWidth, 25);
@@ -8618,9 +9108,10 @@ private:
         viewTools.setVisible(canToggleRackWiring() && (!workspaceNavigationExternal || mixerWiringVisible));
         channelSelect.setButtonText(selected ? selected->state.name : juce::String::fromUTF8("选择通道"));
         juce::String guidedChannel;
-        if (rackMode == 0 && selected && (hasSimpleMixerPresentation() || usesRackLabels()))
+        if (selected && (selected->face == Card::Face::strip
+            || (rackMode == 0 && (hasSimpleMixerPresentation() || usesRackLabels()))))
         {
-            guidedChannel = selected->state.name;
+            guidedChannel = selected->deskFaceName();
             if (source) guidedChannel = juce::String::fromUTF8("输入");
             if (selected->state.kind == PatchGraph::Kind::sink) guidedChannel = juce::String::fromUTF8("主输出");
         }
@@ -8674,6 +9165,8 @@ private:
             findEffect.setBounds(inspector.getX() + 8 + selectorWidth - findWidth, inspector.getY() + 3, findWidth, 25);
             selectorWidth -= findWidth + 8;
         }
+        if (offerParallel && listeningStack())
+            parallelEffect.setBounds(inspector.getX() + 8 + selectorWidth - 114, inspector.getY() + 3, 114, 25);
         channelSelect.setBounds(inspector.getX()+8, inspector.getY()+4,
             isGuidedEffectsRack() ? juce::jmin(236, selectorWidth) : selectorWidth, 23);
         if (compactFooter)
@@ -8717,8 +9210,10 @@ private:
         const auto append = [&](Card& c, int ordinal)
         {
             targets.push_back({c.state.id,&c});
-            menu.addItem(int(targets.size()), (ordinal > 0 ? juce::String(ordinal).paddedLeft('0',2)+juce::String::fromUTF8(" · ") : juce::String())+c.state.name,
-                c.isEnabled(), c.state.id == deskChannelId);
+            const auto label = c.deskFaceName();
+            const auto numbered = ordinal > 0 && label == c.state.name;
+            menu.addItem(int(targets.size()), (numbered ? juce::String(ordinal).paddedLeft('0',2)
+                + juce::String::fromUTF8(" · ") : juce::String()) + label, c.isEnabled(), c.state.id == deskChannelId);
         };
         if (!isGuidedEffectsRack())
             for (const auto& c : cards) if (c->state.kind == PatchGraph::Kind::source) append(*c,0);
@@ -8825,14 +9320,17 @@ private:
         const int width = rackBayBounds.getWidth();
         const auto* strip = projection.strip(deskChannelId);
         int listHeight = rackBayBounds.getHeight();
-        if (showsStarterEffects())
+        if (hasInlineEffectChoices())
         {
-            const auto area = rackBayBounds.reduced(6, 0);
+            auto area = rackBayBounds.reduced(6, 0);
+            if (firstSearchFits()) area.removeFromTop(56);
             const int slots = static_cast<int>(starterKeys.size());
             // The library is a destination, separate from the bank of effects.
             // Even a 340 x 152 bay fits three rows and the entire library key.
             const bool fitsOneColumn = area.getHeight() >= slots * 52 + 36;
-            const int columns = area.getWidth() >= 720 ? 3 : area.getWidth() < 420 && fitsOneColumn ? 1 : 2;
+            // Keep each choice in the same place as the home tray, even on a wide display.
+            const bool likeHome = listeningStack() && area.getHeight() >= 192;
+            const int columns = area.getWidth() >= 720 && !likeHome ? 3 : area.getWidth() < 420 && fitsOneColumn ? 1 : 2;
             const int rows = (slots + columns - 1) / columns;
             const bool tight = area.getHeight() < rows * 52 + 36;
             const int gap = tight ? 2 : 6, libraryHeight = tight ? 32 : 36;
@@ -8847,7 +9345,9 @@ private:
                     area.getY() + (i / columns) * (rowHeight + gap), right - left, rowHeight);
                 starterKeys[static_cast<size_t>(i)].setBounds(bounds);
             }
-            insertAdd.setBounds(area.getX(), area.getY() + rows * (rowHeight + gap), area.getWidth(), libraryHeight);
+            starterFooter = {area.getX(), area.getY() + rows * (rowHeight + gap), area.getWidth(), libraryHeight};
+            if (extraChoices && firstSearchFits()) arrangeExtraChoices();
+            else insertAdd.setBounds(starterFooter);
             listHeight = 0;
         }
         else if (showsInsertAddSlot())
@@ -9011,9 +9511,10 @@ private:
             if (!click) setState(juce::Button::buttonNormal);
             juce::TextButton::mouseUp(e);
         }
-        juce::Range<int> window;
+        bool inView = false;
         hifi::MeterLadderCells cells;
-        bool muted = false, auditioning = false;
+        bool muted = false, auditioning = false, factoryName = false;
+        juce::String shortNumber;
         juce::Rectangle<int> well() const { return {6, 3, 5, 20}; }
         void refreshSignal()
         {
@@ -9077,13 +9578,11 @@ private:
                 }
             }
             if (g.clipRegionIntersects(label))
-                hifi::screenText(g, auditioning && label.getWidth() < 26 ? number : getButtonText(), label, 12.f,
-                    selected ? hifi::copper : (over || !window.isEmpty()) ? hifi::ink : hifi::muted,
-                    juce::Justification::centred, 1);
-            if (!window.isEmpty())
             {
-                g.setColour(selected ? hifi::copper : hifi::ink.withAlpha(.72f));
-                g.fillRect(window.getStart(), getHeight() - 4, window.getLength(), 2);
+                const bool narrow = (auditioning && label.getWidth() < 26) || (factoryName && label.getWidth() < 39);
+                hifi::screenText(g, narrow ? shortNumber : getButtonText(), label, 12.f,
+                    selected ? hifi::copper : (over || inView) ? hifi::ink : hifi::muted,
+                    juce::Justification::centred, 1);
             }
         }
     };
@@ -9095,21 +9594,79 @@ private:
         auto* key = bankKeys[strip.getX() / deskStripWidth];
         if (key && key->isVisible() && key->strip.getComponent() == &strip) key->refreshSignal();
     }
+    // The light-grey range is the actual scroll position, including
+    // partial strips. Only the copper marker eases to the selected owner.
+    // Keep movement within this thin non-interactive part of the header.
+    struct BankRail final : juce::Component
+    {
+        BankRail()
+        {
+            setComponentID("cabinet-bank-window");
+            setInterceptsMouseClicks(false, false);
+            setAccessible(false);
+        }
+        juce::Range<float> exposed;
+        int owner = -1, count = 0;
+        bool snap = true, reduced = false;
+        void update(juce::Range<float> now, int next, int slots, bool noMotion)
+        {
+            if (now == exposed && owner == next && count == slots && reduced == noMotion) return;
+            snap |= slots != count || owner < 0;
+            exposed = now; owner = next; count = slots; reduced = noMotion;
+            repaint();
+        }
+        void visibilityChanged() override { snap = true; }
+        void resized() override { snap = true; }
+        void paint(juce::Graphics& g) override
+        {
+            if (count <= 0) return;
+            const float width = float(getWidth());
+            g.setColour(juce::Colours::black.withAlpha(.74f));
+            g.fillRoundedRectangle(0.f, 1.f, width, 3.f, 1.5f);
+            g.setColour(hifi::ink.withAlpha(.63f));
+            g.fillRoundedRectangle(exposed.getStart(), 1.5f, exposed.getLength(), 2.f, 1.f);
+
+            const float target = float(owner);
+            hifi::ControlMotion::Pose cue{0.f,0.f,target};
+            if (auto* theme = dynamic_cast<hifi::LookAndFeel*>(&getLookAndFeel()))
+                cue = theme->motion.read(*this, false, false, target, snap || reduced);
+            snap = false;
+            if (owner < 0) return;
+            const auto centre = [this, width](float position) { return width * (position + .5f) / float(count); };
+            const float head = centre(cue.position), tail = centre(cue.trailing);
+            const float extension = juce::jlimit(-22.f,22.f,tail - head);
+            const auto beam = juce::Rectangle<float>(head + juce::jmin(0.f,extension) - 9.f, 1.f,
+                                                      18.f + std::abs(extension), 3.f);
+            g.setColour(hifi::copper.withAlpha(.32f));
+            g.fillRoundedRectangle(beam.expanded(3.f,1.f), 2.f);
+            g.setColour(hifi::copper);
+            g.fillRoundedRectangle(beam, 1.5f);
+        }
+    } bankRail;
     void updateBankWindow()
     {
+        if (!bankRail.isVisible()) return;
         const auto visible = viewport.getViewArea();
+        int selected = -1, slots = 0;
         for (auto* key : bankKeys)
         {
             if (!key->isVisible() || !key->strip) continue;
-            const int x = key->strip->getX(), w = juce::jmax(1, key->strip->getWidth());
-            const auto pixel = [=](int p) { return 3 + juce::jlimit(0, w, p - x) * (key->getWidth() - 6) / w; };
-            const juce::Range<int> next(pixel(visible.getX()), pixel(visible.getRight()));
-            if (next == key->window) continue;
-            const bool labelChanged = next.isEmpty() != key->window.isEmpty();
-            key->window = next;
-            if (labelChanged) key->repaint();
-            else key->repaint(0, key->getHeight()-5, key->getWidth(), 5);
+            const bool inView = visible.intersects(key->strip->getBounds());
+            if (key->inView != inView)
+            {
+                key->inView = inView;
+                key->repaint();
+            }
+            if (key->getToggleState()) selected = slots;
+            ++slots;
         }
+        if (slots <= 0 || deskStripWidth <= 0) return;
+        const auto x = [&](int p)
+        {
+            const int span = slots * deskStripWidth;
+            return float(juce::jlimit(0, span, p)) * float(bankRail.getWidth()) / float(span);
+        };
+        bankRail.update({x(visible.getX()), x(visible.getRight())}, selected, slots, reduceCameraMotion);
     }
     void layoutBankKeys(int contentWidth)
     {
@@ -9141,12 +9698,13 @@ private:
                 auto& key = *bankKeys[used];
                 key.strip = c.get();
                 key.refreshSignal();
-                const auto& name = c->state.name;
-                const auto suffix = name.substring(8);
-                key.setButtonText(name.startsWithIgnoreCase("CHANNEL ") && suffix.isNotEmpty() && suffix.containsOnly("0123456789")
-                    ? "CH " + suffix : name);
-                const auto title = juce::String::fromUTF8("定位通道 ") + juce::String(used + 1) + " · " + name;
-                key.setTitle(title);
+            const auto name = c->deskFaceName();
+            key.shortNumber = juce::String(c->state.lane + 1);
+            key.factoryName = name != c->state.name;
+            key.setButtonText(name);
+            const auto index = juce::String::fromUTF8("定位通道 ") + key.shortNumber;
+            const auto title = key.factoryName ? index : index + " · " + name;
+            key.setTitle(title);
                 key.setTooltip(title + juce::String::fromUTF8(" · 拖动或滚轮浏览其他通道"));
                 key.setToggleState(deskChannelId == c->state.id, juce::dontSendNotification);
                 key.setBounds(left + used * width, 8, width - 2, 29);
@@ -9154,7 +9712,12 @@ private:
                 ++used;
             }
         for (int i = used; i < bankKeys.size(); ++i) bankKeys[i]->setVisible(false);
-        if (used) updateBankWindow();
+        bankRail.setVisible(used > 0);
+        if (used)
+        {
+            bankRail.setBounds(left, 37, used * width - 2, 5);
+            updateBankWindow();
+        }
     }
     void composeDesk()
     {
@@ -9170,7 +9733,15 @@ private:
         // Spend only width the original bank left unused. Crowded desks keep
         // their original 104px strips and horizontal access to the same lanes.
         const int count = strips + 2;
-        const int spare = juce::jmax(0, available - (count * mixerStripWidth + baseDock + 12));
+        // On a daily mixer, keep a usable stereo insert bay before spending
+        // spare width on the faders. Its footprint must not change when an
+        // effect is inserted, when the search is cleared or as selection moves.
+        constexpr int searchDock = 340 + 12;
+        const bool daily = workspaceNavigationExternal && listeningStackRequested && !stackTools
+            && actions.addChannelStarter && !mixerWiringVisible && strips > 0;
+        const int reserve = daily && fitDock >= searchDock
+            ? juce::jmax(baseDock, juce::jmin(380, fitDock)) : baseDock;
+        const int spare = juce::jmax(0, available - (count * mixerStripWidth + reserve + 12));
         // Reserve the wider strips for a real mixer bank. With just INPUT
         // and OUTPUT, the effect slots are the main working surface.
         const int extra = strips == 0 ? 0
@@ -9183,9 +9754,14 @@ private:
             ? maximumBank : maximumBank / deskStripWidth * deskStripWidth);
         const int dock = juce::jmax(1, available - 2 * deskStripWidth - bank - 12);
         const int width = available;
-        const int availableHeight = juce::jmax(1, getHeight() - 52
+        bankFits = strips > 0 && bank == strips * deskStripWidth;
+        const int deskTop = insideDesk() ? 4 : 46;
+        const int availableHeight = juce::jmax(1, getHeight() - deskTop - 6
             - (mixerWiringVisible ? mixerApronAllowance + wiringFooterHeight() : 0));
-        int preferredHeight = 560;
+        // In the normal cabinet the fixed end strips and the slot bay
+        // share one continuous chassis. Only an editor preview or the
+        // cable apron needs the old natural height and its reserved band.
+        int preferredHeight = isGuidedDesk() ? availableHeight : 560;
         if (availableHeight > preferredHeight && !mixerWiringVisible && showsDirectSignalPath())
         {
             const int rowWidth = juce::jmax(1, dock - 12) - 12;
@@ -9195,7 +9771,7 @@ private:
                 header + insertRowsHeight(projection.output, rowWidth) + addSlot + 26);
         }
         const int height = juce::jmin(preferredHeight, availableHeight);
-        const int top = hasSimpleMixerPresentation() ? 46 : 46 + (availableHeight - height) / 2;
+        const int top = deskTop + (hasSimpleMixerPresentation() ? 0 : (availableHeight - height) / 2);
         deskBounds = {8, top, width, height};
         inputBounds = {deskBounds.getX(), deskBounds.getY(), deskStripWidth, deskBounds.getHeight()};
         outputBounds = {deskBounds.getRight() - deskStripWidth, deskBounds.getY(), deskStripWidth, deskBounds.getHeight()};
@@ -9287,7 +9863,7 @@ private:
                     plates.push_back({inlet,bounds,bounds.withWidth(68.f).getIntersection(bankZone),false});
                     plates.push_back({c->state.id,bounds,bounds.withTrimmedLeft(68.f).getIntersection(bankZone),false});
                 }
-                else plates.push_back({c->state.id,bounds,bankZone});
+                else plates.push_back({c->state.id,bounds,bankZone,true,false,c->deskFaceName()});
             }
         }
         if (!rackScrolled)
@@ -9320,7 +9896,7 @@ private:
             }
             b->setButtonText("+"+juce::String(item.ports));
             const auto* machine = card(item.id);
-            const auto label = (machine ? machine->state.name + " · " : juce::String())
+            const auto label = (machine ? machine->deskFaceName() + " · " : juce::String())
                 + juce::String(item.ports) + juce::String::fromUTF8(" 个未显示的输入插孔");
             b->setTitle(label);
             b->setTooltip(label + juce::String::fromUTF8("，点击在高级接线中查看。"));
@@ -9512,7 +10088,7 @@ private:
         std::vector<Target> targets; juce::PopupMenu menu;
         const auto name = [&](const juce::String& id)
         {
-            const auto* c = card(id); auto title = c ? c->state.name : id;
+            const auto* c = card(id); auto title = c ? c->deskFaceName() : id;
             return title;
         };
         const auto qualifiedName = [&](const juce::String& id)
@@ -9581,7 +10157,7 @@ private:
         const auto* from = card(deskChannelId);
         if (!actions.send || !from || !projection.strip(deskChannelId) || deskChannelId == projection.output.id) return;
         juce::PopupMenu menu;
-        menu.addSectionHeader(from->state.name + juce::String::fromUTF8(" · 发送到"));
+        menu.addSectionHeader(from->deskFaceName() + juce::String::fromUTF8(" · 发送到"));
         struct Target { juce::String id; juce::Component::SafePointer<Card> expected; };
         std::vector<Target> destinations;
         for (const auto& strip : projection.strips) if (strip.id != deskChannelId)
@@ -9589,7 +10165,7 @@ private:
             auto* c = card(strip.id); if (!c) continue;
             bool exists = false; for (const auto& send : projection.sends) exists |= send.source == deskChannelId && send.destination == strip.id;
             destinations.push_back({strip.id,c});
-            menu.addItem(int(destinations.size()), c->state.name + (exists ? juce::String::fromUTF8(" · 调整已有发送") : juce::String()), true, exists);
+            menu.addItem(int(destinations.size()), c->deskFaceName() + (exists ? juce::String::fromUTF8(" · 调整已有发送") : juce::String()), true, exists);
         }
         if (destinations.empty()) return;
         juce::Component::SafePointer<SignalCabinet> safe(this); const auto source = deskChannelId;
@@ -9854,9 +10430,14 @@ private:
         }
     } insertAdd, chooseOutput;
     juce::Rectangle<int> addSlotBounds;
-    bool listenOnFirstClick = false, quickOutputAppend = false;
+    bool listenOnFirstClick = false, quickOutputAppend = false, firstModeShown = false;
     juce::String firstEffectBlock;
-    std::array<Card::FocusButton, starterEffects.size()> starterKeys;
+    StarterKeys starterKeys;
+    std::unique_ptr<ExtraChoices> extraChoices;
+    juce::Rectangle<int> starterFooter;
+    std::unique_ptr<ListeningStart> firstSearch;
+    juce::String firstSearchOwner;
+    uint64_t firstSearchRevision = 0;
     juce::TextButton fxTab, patchTab, sendTab, sendAdd, legacyClear, hiddenRoutes, sendReturn;
     struct RackChainLCD final : juce::Label
     {
@@ -9948,20 +10529,22 @@ private:
         bool readOnly = false;
         void paintButton(juce::Graphics& g, bool over, bool down) override
         {
+            const auto touch = hifi::controlPose(*this, !readOnly && over, !readOnly && down);
             const auto box = getLocalBounds().toFloat().reduced(1);
             hifi::lacquerGlass(g,box,2);
             // Match the selected strip's nameplate: both name windows refer
             // to this one channel. Keyboard focus keeps a separate outer ring.
             if (!readOnly)
             {
-                g.setColour(hifi::copper.withAlpha(over || down ? .28f : .20f));
+                g.setColour(hifi::copper.withAlpha(.20f + .08f * touch.light + .07f * touch.press));
                 g.fillRoundedRectangle(box.reduced(1),2);
                 g.setColour(hifi::copper.withAlpha(.85f));
                 g.drawRoundedRectangle(box,2,1.25f);
             }
             if (!readOnly && hasKeyboardFocus(false))
             { g.setColour(hifi::accent); g.drawRoundedRectangle(box.expanded(.5f),2,1); }
-            auto name = getLocalBounds().reduced(8,1).withTrimmedRight(readOnly ? 0 : 20);
+            auto name = getLocalBounds().reduced(8,1).withTrimmedRight(readOnly ? 0 : 20)
+                .translated(juce::roundToInt(2.f * touch.light), juce::roundToInt(touch.press));
             const auto text = readOnly ? hifi::ink : hifi::copper;
             if (getWidth() < 156)
             {
@@ -9980,7 +10563,10 @@ private:
                 hifi::screenText(g, getButtonText(), name.withTrimmedRight(6), 13, text);
                 hifi::screenText(g, context, role, 12, text, juce::Justification::centredRight);
             }
-            if (!readOnly) hifi::screenText(g,juce::String::fromUTF8("▾"),getLocalBounds().removeFromRight(22),13,text,juce::Justification::centred);
+            if (!readOnly)
+                hifi::screenText(g, juce::String::fromUTF8("▾"),
+                    getLocalBounds().removeFromRight(22).translated(0, juce::roundToInt(2.f * touch.light + touch.press)),
+                    13, text, juce::Justification::centred);
         }
     } channelSelect;
     juce::TextButton findEffect;
@@ -10058,7 +10644,7 @@ private:
     bool nodeInputPresentationDirty = true, nodeSocketProjectionBusy = false, configuringNodePresentation = false;
     bool machineEditingContext = false;
     juce::String editingMachineId; // GUI-only mounted machine; never part of Endpoint/session state.
-    bool workspaceNavigationExternal = false;
+    bool workspaceNavigationExternal = false, listeningStackRequested = false, stackTools = false, bankFits = false;
     bool nodeInformationOpen = false;
     juce::RectangleList<int> nodeChassisMask;
     juce::RectangleList<int> nodeChassisFaceScratch;

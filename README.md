@@ -6,22 +6,35 @@
 
 **A Windows audio rack for listening through headphones, speakers or a DAC.** Route a player or Windows playback through effects, compare the processed sound with the original, and save the chain for next time.
 
-[简体中文](README.zh-CN.md) · [Build on Windows](docs/BUILDING.md) · [Connect a player](docs/LISTENING.md) · [Security](SECURITY.md)
+[简体中文](README.zh-CN.md) · [Release notes](docs/RELEASE-0.2.md) · [Build on Windows](docs/BUILDING.md) · [Connect a player](docs/LISTENING.md) · [Security](SECURITY.md)
 
-![YourRack patch view showing two parallel channels, eight effects and fixed input and output controls](docs/images/routing.png)
+**Windows x64 · 0.2.0** · The interface is in Simplified Chinese. You can build and edit a rack without a virtual device. To process a player or Windows playback, you need a separate audio input path such as an installed virtual cable.
 
-*The advanced patch view with a demonstration rack. The simpler rack view manages the same connections. The current desktop interface is primarily in Simplified Chinese.*
+![Adding a first effect between fixed input and output faders](docs/images/rack.png)
 
-## Try it without changing your playback device
+## Start listening
 
-1. [Build the desktop app](docs/BUILDING.md) and open `YourRack.exe`. Leave processing stopped.
+1. [Build the portable ZIP](docs/BUILDING.md#portable-zip) with `python scripts/build-portable.py` and extract the entire folder. Launch `YourRack.exe` as a normal user. Turn down the amplifier or headphones first.
+2. For an installed VB-CABLE, send one player to **CABLE Input** in shared mode. In YourRack, open **设置系统声音** or **设置输入和输出**. Use **CABLE Input · 回采** and select your real listening device as output.
+3. Choose **只接播放器** to keep Windows defaults unchanged. Start with an empty rack. Check both meters, raise the level gradually, then use **添加效果**. Lower the hardware volume before stopping.
+
+Read the [connection guide](docs/LISTENING.md) for other inputs, Windows default playback and restoring direct sound.
+
+## Explore a rack offline
+
+1. Leave processing stopped and start with an empty rack.
 2. In **系统输出** (System Output), press **Ctrl+F** and search for **声场太窄** (the soundstage feels too narrow).
 3. Add **直觉调音** (Intuitive Voicing) to the draft and move **横向声场** (Stage Width). Click the number for exact entry or double-click the fader to reset.
 4. Save and return. Search again to find the same control at its saved value. Changing a stored rack and connecting Windows playback are separate actions.
 
 With a parallel preset saved and playback stopped, click a channel in **声音组合** to open its effect. If it holds several effects, you'll see a list for just that channel.
 
-Ready to listen? Turn down your amplifier or headphones first. With a separate virtual cable available, choose **只接播放器** to [route a player](docs/LISTENING.md) while leaving Windows playback defaults in place.
+<details>
+<summary>See an example of advanced routing</summary>
+
+![Two parallel channels and eight effects in the advanced patch view](docs/images/routing.png)
+
+</details>
 
 ## What you can do
 
@@ -37,7 +50,7 @@ Plugin latency, buffering and conversion all contribute to delay. A reported DSP
 
 ## Project status
 
-This is a **source preview**. The Windows x64 desktop application is the main target. A smaller set of DSP and transport tests builds without JUCE. The [virtual driver](drivers/virtual/README.md) and [APO](src/apo/DEPLOYMENT-REVIEW.md) are experimental source projects. The desktop build neither installs them nor needs them to edit a rack. No driver package, commercial plugin or signed installer is included.
+This release targets the Windows x64 desktop. The portable build runs after extraction and stores user settings separately. A smaller set of DSP and transport tests builds without JUCE. The [virtual driver](drivers/virtual/README.md) and [APO](src/apo/DEPLOYMENT-REVIEW.md) are experimental source projects. The desktop build neither installs them nor needs them to edit a rack. No driver package, commercial plugin or signed installer is included.
 
 [Contributing](CONTRIBUTING.md) · [Build and tests](docs/BUILDING.md) · [JUCE changes](docs/PLUGIN_STATE.md) · [Third-party notices](THIRD_PARTY.md)
 

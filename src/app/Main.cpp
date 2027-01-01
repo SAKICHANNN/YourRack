@@ -168,82 +168,158 @@ juce::var sessionToneProbe(const juce::File& file, double frequency)
     result->setProperty("parametersAfterRelease", snapshotParameters());
     return report;
 }
-class MainWindow final : public juce::DocumentWindow
+// JUCE positions the window's direct child in client coordinates. Keep it
+// untransformed and fit only the cabinet inside it, leaving other windows,
+// plugin editors and the desktop's DPI setting alone.
+class DesktopCabinet final : public juce::Component
+{
+  public:
+    DesktopCabinet(bool rememberSettings, bool developerControls, const juce::File& playbackData)
+        : smallDesk(!developerControls), panel(rememberSettings, developerControls, playbackData)
+    {
+        if (!developerControls) panel.setListeningFace(aura::SystemControlView::ListeningFace::compact);
+        addAndMakeVisible(panel);
+        setSize(panel.getWidth(), panel.getHeight());
+    }
+    using Panel = aura::SystemControlView;
+    static constexpr int minimumWidth = Panel::fullDeskWidth, minimumHeight = Panel::fullDeskHeight;
+    const bool smallDesk;
+    static juce::Rectangle<int> initialBounds(juce::Rectangle<int> work, juce::BorderSize<int> frame)
+    {
+        // The title bar can be much taller than the lower resize border.
+        const auto normal = work.withSizeKeepingCentre(1280, 840);
+        if (work.contains(frame.addedTo(normal))) return normal;
+        const auto available = frame.subtractedFrom(work.reduced(8));
+        if (available.isEmpty()) return normal;
+        return available.withSizeKeepingCentre(juce::jmin(1280, available.getWidth()),
+                                               juce::jmin(840, available.getHeight()));
+    }
+    // A display change can leave the title bar or the bottom transport
+    // outside the desktop. A complete span across two screens is valid.
+    static juce::Rectangle<int> recoverBounds(juce::Rectangle<int> client,
+        juce::BorderSize<int> frame, const juce::RectangleList<int>& areas, juce::Rectangle<int> nearest)
+    {
+        const auto outer = frame.addedTo(client);
+        if (client.isEmpty() || nearest.isEmpty() || areas.isEmpty() || areas.containsRectangle(outer)) return client;
+        const auto room = frame.subtractedFrom(nearest.reduced(8));
+        if (room.isEmpty()) return client;
+        const int w = juce::jmin(client.getWidth(), room.getWidth());
+        const int h = juce::jmin(client.getHeight(), room.getHeight());
+        return outer.intersects(nearest) ? client.withSize(w, h).constrainedWithin(room)
+                                         : room.withSizeKeepingCentre(w, h);
+    }
+    void resized() override { panel.fitDesktopArea(getWidth(), getHeight()); }
+    aura::SystemControlView panel;
+};
+
+class MainWindow final : public juce::DocumentWindow, private juce::AsyncUpdater
 {
   public:
     explicit MainWindow(bool developmentRack = false, bool rememberSettings = true, bool developerControls = false,
                         bool showImmediately = true, const juce::File& playbackData = {}) : DocumentWindow(juce::String::fromUTF8(developmentRack ? "YourRack · Development rack" : developerControls ? "YourRack · Developer system output" : "YourRack · System output"), juce::Colour(0xff101315), allButtons)
     {
         setUsingNativeTitleBar(true);
-        setContentOwned(developmentRack ? static_cast<juce::Component*>(new aura::RackView())
-                                       : static_cast<juce::Component*>(new aura::SystemControlView(rememberSettings, developerControls, playbackData)), true);
+        if (developmentRack) setContentOwned(new aura::RackView(), true);
+        else setContentOwned(new DesktopCabinet(rememberSettings, developerControls, playbackData), true);
         setResizable(true, false);
-        setResizeLimits(developmentRack ? 1100 : 1040, developmentRack ? 740 : 720, 2560, 1600);
-        centreWithSize(developmentRack ? 1440 : 1280, developmentRack ? 940 : 840);
+        const auto* primary = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay();
+        if (!developmentRack && primary && getPeer())
+            fitDesktop(primary->userBounds.toNearestInt());
+        else
+        {
+            setResizeLimits(developmentRack ? 1100 : DesktopCabinet::minimumWidth,
+                            developmentRack ? 740 : DesktopCabinet::minimumHeight, 2560, 1600);
+            centreWithSize(developmentRack ? 1440 : 1280, developmentRack ? 940 : 840);
+        }
         setVisible(showImmediately);
+        followDisplays = !developmentRack && !developerControls;
+    }
+    void fitDesktop(juce::Rectangle<int> work)
+    {
+        const auto frame = getPeer()->getFrameSize();
+        const auto initial = DesktopCabinet::initialBounds(work, frame);
+        const auto minimum = minimumOuter(frame, initial);
+        setResizeLimits(minimum.getWidth(), minimum.getHeight(), 2560, 1600);
+        setBounds(initial);
+    }
+    void recoverDesktop(const juce::RectangleList<int>& areas, juce::Rectangle<int> nearest)
+    {
+        if (!getPeer() || nearest.isEmpty() || areas.isEmpty() || isFullScreen() || isMinimised() || isKioskMode()) return;
+        const auto frame = getPeer()->getFrameSize();
+        const auto next = DesktopCabinet::recoverBounds(getBounds(), frame, areas, nearest);
+        const auto minimum = minimumOuter(frame, next);
+        // Updating the constrainer directly avoids a second window move
+        // and preserves a deliberately small window on a larger display.
+        if (auto* limits = getConstrainer()) limits->setMinimumSize(minimum.getWidth(), minimum.getHeight());
+        if (next != getBounds()) setBounds(next);
+    }
+    aura::SystemControlView* systemControl() const
+    {
+        auto* cabinet = dynamic_cast<DesktopCabinet*>(getContentComponent());
+        return cabinet ? &cabinet->panel : nullptr;
     }
     bool requestClose()
     {
-        auto* control = dynamic_cast<aura::SystemControlView*>(getContentComponent());
+        auto* control = systemControl();
         return !control || control->requestClose();
     }
     bool canClose() const
     {
-        auto* control = dynamic_cast<aura::SystemControlView*>(getContentComponent());
+        auto* control = systemControl();
         return !control || control->canClose();
     }
     bool hasEditingDraft() const
     {
-        const auto* control = dynamic_cast<const aura::SystemControlView*>(getContentComponent());
+        const auto* control = systemControl();
         return control && control->hasEditingDraft();
     }
     bool uiTeardownFallbackSafe() const
     {
-        auto* control = dynamic_cast<aura::SystemControlView*>(getContentComponent());
+        auto* control = systemControl();
         return control && control->uiTeardownFallbackSafe();
     }
     std::function<void()> onWindowClose;
     bool closeToTrayEnabled() const
     {
-        const auto* control = dynamic_cast<const aura::SystemControlView*>(getContentComponent());
+        const auto* control = systemControl();
         return control && control->closeToTrayEnabled();
     }
     juce::String backgroundStatus() const
     {
-        const auto* control = dynamic_cast<const aura::SystemControlView*>(getContentComponent());
+        const auto* control = systemControl();
         return control ? control->backgroundStatus() : juce::String();
     }
     aura::DesktopTray::MuteAction backgroundMuteAction()
     {
-        auto* control = dynamic_cast<aura::SystemControlView*>(getContentComponent());
+        auto* control = systemControl();
         return control ? control->backgroundMuteAction() : aura::DesktopTray::MuteAction{};
     }
     aura::DesktopTray::Interruption backgroundInterruption() const
     {
-        const auto* control = dynamic_cast<const aura::SystemControlView*>(getContentComponent());
+        const auto* control = systemControl();
         return control ? control->backgroundInterruption() : aura::DesktopTray::Interruption{};
     }
     aura::DesktopTray::SystemOutputAction backgroundSystemOutputAction()
     {
-        auto* control = dynamic_cast<aura::SystemControlView*>(getContentComponent());
+        auto* control = systemControl();
         return control ? control->backgroundSystemOutputAction() : aura::DesktopTray::SystemOutputAction{};
     }
     bool loginConnectionConfigured() const
     {
-        const auto* control = dynamic_cast<const aura::SystemControlView*>(getContentComponent());
+        const auto* control = systemControl();
         return control && control->loginConnectionConfigured();
     }
     void cancelLoginConnection()
     {
-        if (auto* control = dynamic_cast<aura::SystemControlView*>(getContentComponent())) control->cancelLoginConnection();
+        if (auto* control = systemControl()) control->cancelLoginConnection();
     }
     void systemPowerChanged(bool suspended)
     {
-        if (auto* control = dynamic_cast<aura::SystemControlView*>(getContentComponent())) control->systemPowerChanged(suspended);
+        if (auto* control = systemControl()) control->systemPowerChanged(suspended);
     }
     void beginLoginConnection(bool trayAvailable)
     {
-        if (auto* control = dynamic_cast<aura::SystemControlView*>(getContentComponent()))
+        if (auto* control = systemControl())
         {
             if (!trayAvailable)
             {
@@ -264,6 +340,45 @@ class MainWindow final : public juce::DocumentWindow
         if (onWindowClose) onWindowClose();
         else juce::JUCEApplication::getInstance()->systemRequestedQuit();
     }
+  private:
+    juce::Rectangle<int> minimumOuter(juce::BorderSize<int> frame, juce::Rectangle<int> client) const
+    {
+        // JUCE constrains the outside rectangle on Windows, including the native frame.
+        const auto* cabinet = dynamic_cast<const DesktopCabinet*>(getContentComponent());
+        const auto minimum = cabinet && cabinet->smallDesk
+            ? frame.addedTo(juce::Rectangle<int>(0, 0, DesktopCabinet::Panel::compactDeskWidth, DesktopCabinet::Panel::compactDeskHeight))
+            : juce::Rectangle<int>(0, 0, DesktopCabinet::minimumWidth, DesktopCabinet::minimumHeight);
+        const auto outer = frame.addedTo(client);
+        return minimum.withSize(juce::jmin(minimum.getWidth(), outer.getWidth()),
+                                juce::jmin(minimum.getHeight(), outer.getHeight()));
+    }
+    // JUCE's desktop peer sends parentSizeChanged when its display list
+    // changes. Let Windows finish applying the new DPI and frame first.
+    void parentSizeChanged() override
+    {
+        juce::DocumentWindow::parentSizeChanged();
+        if (followDisplays) { displayFitPending = true; triggerAsyncUpdate(); }
+    }
+    void minimisationStateChanged(bool minimised) override
+    {
+        juce::DocumentWindow::minimisationStateChanged(minimised);
+        if (displayFitPending && !minimised) triggerAsyncUpdate();
+    }
+    void resized() override
+    {
+        juce::DocumentWindow::resized();
+        if (displayFitPending && !isFullScreen()) triggerAsyncUpdate();
+    }
+    void handleAsyncUpdate() override
+    {
+        if (!displayFitPending || !getPeer() || isMinimised() || isFullScreen() || isKioskMode()) return;
+        const auto& screens = juce::Desktop::getInstance().getDisplays();
+        const auto* nearest = screens.getDisplayForRect(getBounds());
+        if (!nearest || nearest->userBounds.isEmpty()) return;
+        displayFitPending = false;
+        recoverDesktop(screens.getRectangleList(true), nearest->userBounds.toNearestInt());
+    }
+    bool followDisplays = false, displayFitPending = false;
 };
 std::unique_ptr<juce::AlertWindow> makeDraftExitPrompt(juce::Component* owner, std::function<void(int)> decision)
 {
@@ -332,6 +447,7 @@ juce::var desktopActions(const juce::File& directory)
         auto* item = new juce::DynamicObject(); item->setProperty("name", name); item->setProperty("passed", passed);
         checks.add(juce::var(item)); failed += !passed;
     };
+    juce::Array<juce::var> fits;
     MainWindow desktop(false, false); int quits = 0;
     {
         MainWindow login(false, false, false, false);
@@ -346,7 +462,118 @@ juce::var desktopActions(const juce::File& directory)
     }
     aura::DesktopTray tray([&] { desktop.setVisible(true); desktop.setMinimised(false); desktop.toFront(true); }, [&] { ++quits; });
     tray.updateTooltip("YourRack / stopped desktop verification");
-    auto* view = dynamic_cast<aura::SystemControlView*>(desktop.getContentComponent());
+    auto* view = desktop.systemControl();
+    if (view)
+    {
+        const auto frame = desktop.getPeer()->getFrameSize();
+        const auto hit = [&](const char* id)
+        {
+            auto* button = view->findChildWithID(id);
+            if (!button || !button->isShowing()) return false;
+            const auto box = desktop.getLocalArea(button, button->getLocalBounds());
+            auto* target = desktop.getComponentAt(box.getCentre());
+            return desktop.getLocalBounds().contains(box) && (target == button || button->isParentOf(target));
+        };
+        aura::NativeAuthoringHost slot;
+        const bool created = slot.create(*view);
+        using Panel = aura::SystemControlView;
+        const auto smallest = frame.addedTo(juce::Rectangle<int>(0, 0, Panel::compactDeskWidth, Panel::compactDeskHeight)).expanded(8);
+        for (const auto work : {juce::Rectangle<int>(0, 0, 1366, 728), juce::Rectangle<int>(-1280, 40, 1280, 672),
+                                juce::Rectangle<int>(0, 0, 960, 492), smallest, juce::Rectangle<int>(-960, 12, 960, 760),
+                                juce::Rectangle<int>(0, 0, 1920, 1032)})
+        {
+            const auto fit = DesktopCabinet::initialBounds(work, frame);
+            desktop.fitDesktop(work.withCentre(desktop.getBounds().getCentre()));
+            const auto* area = desktop.getContentComponent();
+            const double wanted = juce::jmin(1., double(area->getWidth()) / Panel::compactDeskWidth,
+                                              double(area->getHeight()) / Panel::compactDeskHeight);
+            const auto compactScale = view->getTransform().mat11;
+            const auto scaleFits = [&](double required)
+            {
+                const auto zoom = view->getTransform().mat11;
+                return std::abs(zoom - required) < .00001
+                    && std::abs(zoom * view->getWidth() - area->getWidth()) < 1.001f
+                    && std::abs(zoom * view->getHeight() - area->getHeight()) < 1.001f;
+            };
+            check("cabinet fits with the native title bar and preserves monitor hit targets at " + work.toString(),
+                  work.contains(frame.addedTo(fit)) && desktop.getWidth() == fit.getWidth() && desktop.getHeight() == fit.getHeight()
+                  && view->getWidth() >= Panel::compactDeskWidth && view->getHeight() >= Panel::compactDeskHeight
+                  && scaleFits(wanted) && hit("listening-face-toggle") && hit("sound-settings-disclosure")
+                  && hit("monitor-master-gain") && hit("monitor-master-mute") && hit("monitor-master-number"));
+            const auto compactBounds = view->getBounds();
+            const auto stationary = desktop.getBounds();
+            const auto* gainControl = view->findChildWithID("monitor-master-gain");
+            const auto compactGain = gainControl ? desktop.getLocalArea(gainControl, gainControl->getLocalBounds()) : juce::Rectangle<int>{};
+            auto* toggle = dynamic_cast<juce::Button*>(view->findChildWithID("listening-face-toggle"));
+            const auto changeFace = [&]
+            {
+                if (toggle && toggle->onClick && toggle->isShowing() && toggle->isEnabled()) toggle->onClick();
+            };
+            changeFace();
+            const auto fullScale = juce::jmin(1., double(area->getWidth()) / Panel::fullDeskWidth,
+                                               double(area->getHeight()) / Panel::fullDeskHeight);
+            check("full face retains its original working area without moving the window at " + work.toString(),
+                view->getWidth() >= Panel::fullDeskWidth && view->getHeight() >= Panel::fullDeskHeight
+                && scaleFits(fullScale) && desktop.getBounds() == stationary
+                && hit("listening-face-toggle") && hit("monitor-master-gain") && hit("monitor-master-number"));
+            changeFace();
+            check("return from full restores exact home hit targets at " + work.toString(),
+                desktop.getBounds() == stationary && compactScale >= fullScale - .00001 && scaleFits(wanted)
+                && compactBounds == view->getBounds() && hit("monitor-master-gain")
+                && gainControl && compactGain == desktop.getLocalArea(gainControl, gainControl->getLocalBounds()));
+            auto* fitRow = new juce::DynamicObject();
+            fitRow->setProperty("work", work.toString());
+            fitRow->setProperty("client", area->getLocalBounds().toString());
+            fitRow->setProperty("compact", compactBounds.toString());
+            fitRow->setProperty("homeScale", compactScale);
+            fitRow->setProperty("fullScale", fullScale);
+            fitRow->setProperty("gain", compactGain.toString());
+            fits.add(juce::var(fitRow));
+            // Measure an actual child HWND. Its lower edge must clear the footer.
+            const auto bay = view->getLocalBounds().withTrimmedTop(76).withTrimmedBottom(84);
+            slot.place(*view, bay);
+            const auto handle = reinterpret_cast<HWND>(uintptr_t(slot.editorDescription().hwnd));
+            const auto parent = static_cast<HWND>(desktop.getPeer()->getNativeHandle());
+            RECT actual{}, client{};
+            const bool measured = created && GetWindowRect(handle, &actual) && GetClientRect(parent, &client);
+            if (measured) MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&actual), 2);
+            const auto scale = double(view->getTransform().mat11) * desktop.getPeer()->getPlatformScaleFactor();
+            check("native editor stays within the rack and above the footer at " + work.toString(),
+                  measured && actual.left == 0 && std::abs(actual.right - client.right) <= 1
+                  && std::abs(actual.top - juce::roundToInt(bay.getY() * scale)) <= 1
+                  && std::abs(actual.bottom - juce::roundToInt(bay.getBottom() * scale)) <= 1);
+        }
+        {
+            using Box = juce::Rectangle<int>;
+            const Box left(-1600, 0, 1600, 920), right(0, 0, 1366, 728);
+            juce::RectangleList<int> two(left); two.add(right);
+            const Box span(-468, 94, 1100, 604);
+            const auto recovered = [&](Box body, const juce::RectangleList<int>& areas)
+            { return DesktopCabinet::recoverBounds(body, frame, areas, right); };
+            check("a complete span across adjacent monitors keeps the chosen position", recovered(span, two) == span);
+            juce::RectangleList<int> single(right);
+            const Box lost(-1540, 72, 1080, 610);
+            const auto found = recovered(lost, single);
+            check("removing a left-hand screen recovers the title bar and footer at the original size",
+                right.contains(frame.addedTo(found)) && found.getWidth() == lost.getWidth()
+                && found.getHeight() == lost.getHeight() && recovered(found, single) == found
+                && recovered(lost, {}) == lost);
+            const Box clipped(18, -30, 985, 610);
+            const auto raised = recovered(clipped, single);
+            check("a clipped caption moves only as far as necessary", frame.addedTo(raised).getY() == 8
+                && raised.getX() == clipped.getX() && raised.getHeight() == clipped.getHeight());
+            // Exercise the real Windows peer without changing any monitor.
+            const auto area = Box(932, 572).withCentre(desktop.getBounds().getCentre());
+            const juce::RectangleList<int> smallScreen(area);
+            desktop.recoverDesktop(smallScreen, area);
+            const auto shrunk = desktop.getBounds();
+            desktop.recoverDesktop(smallScreen, area);
+            check("a smaller work area preserves live hit targets and a repeated notification is idempotent",
+                area.contains(frame.addedTo(shrunk)) && desktop.getBounds() == shrunk
+                && hit("monitor-master-gain") && hit("monitor-master-mute") && hit("monitor-master-number"));
+        }
+        desktop.fitDesktop(juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userBounds.toNearestInt());
+    }
     juce::ToggleButton* background = nullptr;
     if (view) for (auto* child : view->getChildren()) if (child->getComponentID() == "closeToTray") background = dynamic_cast<juce::ToggleButton*>(child);
     check("background running is opt-in", background && !desktop.closeToTrayEnabled());
@@ -373,6 +600,7 @@ juce::var desktopActions(const juce::File& directory)
     const bool finished = restarted && next.waitForProcessToFinish(5000);
     check("desktop gate becomes available after owner release", finished && next.getExitCode() == 0);
     auto* result = new juce::DynamicObject(); result->setProperty("count", checks.size()); result->setProperty("failed", failed);
+    result->setProperty("displayLayouts", juce::var(fits));
     result->setProperty("trayRegistered", tray.available()); result->setProperty("audioStreamsStarted", false); result->setProperty("cases", juce::var(checks));
     return juce::var(result);
 }
@@ -562,7 +790,7 @@ class App final : public juce::JUCEApplication, private juce::Timer, private juc
     }
     const juce::String getApplicationVersion() override
     {
-        return "0.1.0";
+        return YOURRACK_VERSION_STRING;
     }
     bool moreThanOneInstanceAllowed() override
     {
@@ -947,7 +1175,7 @@ class App final : public juce::JUCEApplication, private juce::Timer, private juc
             {
                 const juce::File file(a[1]); file.getParentDirectory().createDirectory();
                 window = std::make_unique<MainWindow>(false, false, false, false);
-                auto* view = dynamic_cast<aura::SystemControlView*>(window->getContentComponent());
+                auto* view = window->systemControl();
                 const auto hwnd = static_cast<HWND>(window->getPeer()->getNativeHandle());
                 size_t resumeIndex = 0;
                 constexpr WPARAM resumeTypes[]{PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND};
@@ -1508,6 +1736,7 @@ class App final : public juce::JUCEApplication, private juce::Timer, private juc
                 if (a.size() == 2 || (validSize && (a.size() == 4 || (a[4] == "advanced" && (a.size() == 5 || a[5] == "developer")))))
                 {
                     aura::SystemControlView control(false, a.size() == 6);
+                    if (a.size() < 5) control.setListeningFace(aura::SystemControlView::ListeningFace::compact);
                     if (hasSize) control.setSize(a[2].getIntValue(), a[3].getIntValue());
                     if (a.size() >= 5) control.showSoundSettings(true);
                     code = control.screenshot(juce::File(a[1])).isEmpty() ? 0 : 1;
@@ -1986,7 +2215,7 @@ class App final : public juce::JUCEApplication, private juce::Timer, private juc
         window = std::make_unique<MainWindow>(false, true, developerDesktop, !loginTray, playbackData);
         if (profileUi)
         {
-            auto* view = dynamic_cast<aura::SystemControlView*>(window->getContentComponent());
+            auto* view = window->systemControl();
             const auto started = view ? view->beginUiResponsivenessProfile(juce::File(a[1]), 12000, 90000)
                 : juce::Result::fail("The ordinary system control is unavailable.");
             if (started.failed())
@@ -2035,7 +2264,7 @@ class App final : public juce::JUCEApplication, private juce::Timer, private juc
         completeDesktopLaunch(*window, loginTray, desktopTray->available());
         createWiringRequestWindow();
         if (wiringLaunch)
-            if (auto* view = dynamic_cast<aura::SystemControlView*>(window->getContentComponent()))
+            if (auto* view = window->systemControl())
                 view->showWiringFromInputSetup();
         if (loginConnect) window->beginLoginConnection(desktopTray->available());
         window->onWindowClose = [this]
@@ -2163,7 +2392,7 @@ class App final : public juce::JUCEApplication, private juce::Timer, private juc
         {
             auto* owner = reinterpret_cast<App*>(GetWindowLongPtrW(target, GWLP_USERDATA));
             if (owner && owner->window && !owner->desktopClosing)
-                if (auto* view = dynamic_cast<aura::SystemControlView*>(owner->window->getContentComponent()))
+                if (auto* view = owner->window->systemControl())
                 {
                     if (!view->showWiringFromInputSetup()) return 0;
                     owner->restoreDesktop();

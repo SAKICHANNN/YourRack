@@ -118,6 +118,35 @@ inline juce::var fixedTerminalChecks(const juce::File& directory)
             if (control->isVisible()) shortJacksClear &= !hit.intersects(control->getBounds().toFloat().expanded(1));
     }
     check("short sidewall jacks do not overlap actual gain or mute controls", shortJacksClear);
+    bool readable = true, hanging = true;
+    for (const int height : {136, 164, 185, 186, 200, 229, 249, 250, 300, 351})
+    {
+        cabinet.setSize(896, height + 54);
+        cabinet.frameNodeCamera(false);
+        for (auto* terminal : {left, right})
+        {
+            const auto centre = terminal->socket(terminal == left, 0, 0).roundToInt();
+            const juce::Rectangle<int> jack(centre.x - 14, centre.y - 14, 28, 37);
+            const std::array parts{terminal->terminalTitleBox(), terminal->gain.getBounds(), terminal->mute.getBounds(),
+                                   terminal->terminalMeterBox(), terminal->lamp.getBounds(), jack};
+            for (size_t i = 0; i < parts.size(); ++i)
+            {
+                readable &= !parts[i].isEmpty() && terminal->getLocalBounds().contains(parts[i]);
+                for (size_t j = 0; j < i; ++j) readable &= !parts[i].intersects(parts[j]);
+            }
+            readable &= terminal->gain.isVisible() && terminal->gain.isTextBoxEditable()
+                && (terminal != right || terminal->mute.isVisible());
+        }
+        for (size_t i = 0; i < leads.size(); ++i)
+        {
+            const auto curve = cabinet.patchPanel.cableGeometry(i);
+            for (auto point : {curve.from, curve.controlFrom, curve.controlTo, curve.to})
+                hanging &= cabinet.nodeBody.toFloat().contains(point);
+        }
+    }
+    check("short editable endpoints keep the jack, level, numeric gain and mute in separate physical areas", readable);
+    check("view all fits all hanging cables on a short board without changing the stereo routes",
+          hanging && cabinet.patchPanel.connections() == leads);
     cabinet.move("SECOND", second.position, false); cabinet.setSize(1040, 636); cabinet.frameNodeCamera(false);
     const auto inPosition = cabinet.position("INPUT"), outPosition = cabinet.position("OUTPUT");
     cabinet.move("INPUT", {100, 100}); cabinet.beginMove("OUTPUT", {20, 20});

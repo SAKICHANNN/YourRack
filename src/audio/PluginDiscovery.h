@@ -1,6 +1,9 @@
 #pragma once
 #include <juce_core/juce_core.h>
 #include "PluginCapabilities.h"
+#include <algorithm>
+#include <atomic>
+#include <set>
 #include <vector>
 
 namespace aura
@@ -49,8 +52,21 @@ inline std::vector<PluginLocation> windowsPluginLocations(const juce::String& lo
     extra("CLAP", clapPath, "CLAP_PATH"); extra("LV2", lv2Path, "LV2_PATH");
     return locations;
 }
-// Filesystem discovery only. Plugin binaries are loaded by separate scan workers.
-inline juce::var discoverPluginFolder(const juce::File& root)
+inline std::vector<PluginLocation> installedPluginLocations()
+{
+    return windowsPluginLocations(
+        juce::SystemStats::getEnvironmentVariable("LOCALAPPDATA", {}),
+        juce::SystemStats::getEnvironmentVariable("APPDATA", {}),
+        juce::SystemStats::getEnvironmentVariable("COMMONPROGRAMFILES", {}),
+        juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory().getFullPathName(),
+        juce::SystemStats::getEnvironmentVariable("CLAP_PATH", {}),
+        juce::SystemStats::getEnvironmentVariable("LV2_PATH", {}));
+}
+
+// File names only. Keep the explicit folder importer's 64-provider limit
+// independent from browsing, which will only ever import one chosen file.
+inline constexpr int pluginBrowserLimit = 2048;
+inline juce::var discoverPluginFolder(const juce::File& root, const std::atomic<bool>* cancelBrowse = nullptr)
 {
     juce::Array<juce::var> paths;
     juce::String error, warning;
@@ -67,6 +83,7 @@ inline juce::var discoverPluginFolder(const juce::File& root)
         for (const auto& entry : juce::RangedDirectoryIterator(folder.file, false, "*",
                  juce::File::findFilesAndDirectories, juce::File::FollowSymlinks::no))
         {
+            if (cancelBrowse && cancelBrowse->load(std::memory_order_relaxed)) return {};
             if (++visited > 20000) { warning = juce::String::fromUTF8("已达到 20000 个目录项目上限；用「查找其他文件夹」选择较小的子文件夹继续导入。"); break; }
             const auto file = entry.getFile();
             if (file.isSymbolicLink()) { ++skippedLinks; continue; }
@@ -76,7 +93,12 @@ inline juce::var discoverPluginFolder(const juce::File& root)
             const bool candidate = (bundle || (!directory && file.hasFileExtension("vst3;clap;lv2"))) && pluginFormatEnabled(format);
             if (candidate)
             {
-                if (paths.size() >= 64) { warning = juce::String::fromUTF8("已达到 64 个候选插件上限；用「查找其他文件夹」选择较小的子文件夹导入剩余插件。"); break; }
+                if (paths.size() >= (cancelBrowse ? pluginBrowserLimit : 64))
+                {
+                    warning = juce::String::fromUTF8(cancelBrowse ? "已达到本机插件文件显示上限"
+                        : "已达到 64 个候选插件上限；用「查找其他文件夹」选择较小的子文件夹导入剩余插件。");
+                    break;
+                }
                 paths.add(file.getFullPathName()); // Never descend into a plugin bundle.
             }
             else if (directory && !bundle)
@@ -100,5 +122,58 @@ inline juce::var discoverPluginFolder(const juce::File& root)
     result->setProperty("warning", warning.trim());
     result->setProperty("error", error);
     return juce::var(result);
+}
+
+struct LocalPluginFiles
+{
+    std::vector<juce::File> files;
+    bool limited = false;
+};
+
+// Only local standard locations take part in the name search. The explicit
+// folder chooser still supports custom paths. Do not follow redirected
+// ancestors, descend into bundles or ask a provider for its description.
+inline bool localPluginPath(juce::File path)
+{
+    if (path.getFullPathName().startsWith("\\\\") || !path.isOnHardDisk()) return false;
+    // Check ancestors before querying any item behind a junction.
+    std::vector<juce::File> chain;
+    for (;;)
+    {
+        chain.push_back(path);
+        const auto parent = path.getParentDirectory();
+        if (parent == path) break;
+        path = parent;
+    }
+    return std::none_of(chain.rbegin(), chain.rend(), [](const auto& item) { return item.isSymbolicLink(); });
+}
+
+inline LocalPluginFiles listLocalPluginFiles(const std::vector<PluginLocation>& locations,
+                                           const std::atomic<bool>& cancelled)
+{
+    LocalPluginFiles result;
+    std::set<juce::String> seen;
+    for (const auto& location : locations)
+    {
+        if (cancelled.load(std::memory_order_relaxed)) return {};
+        if (location.scope != "user" && location.scope != "system" && location.scope != "application") continue;
+        if (!localPluginPath(location.directory)) continue;
+        const auto discovery = discoverPluginFolder(location.directory, &cancelled);
+        result.limited |= discovery["warning"].toString().isNotEmpty();
+        if (const auto* paths = discovery["paths"].getArray())
+            for (const auto& path : *paths)
+            {
+                if (cancelled.load(std::memory_order_relaxed)) return {};
+                if (result.files.size() >= pluginBrowserLimit) { result.limited = true; break; }
+                if (seen.insert(path.toString().toLowerCase()).second) result.files.emplace_back(path.toString());
+            }
+        if (result.limited && result.files.size() >= pluginBrowserLimit) break;
+    }
+    std::sort(result.files.begin(), result.files.end(), [](const auto& a, const auto& b)
+    {
+        const auto byName = a.getFileName().compareNatural(b.getFileName());
+        return byName != 0 ? byName < 0 : a.getFullPathName() < b.getFullPathName();
+    });
+    return result;
 }
 }

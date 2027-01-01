@@ -262,7 +262,7 @@ struct ClapPlugin::Impl
     explicit Impl(ClapPlugin &p) : owner(p)
     {
         host = {CLAP_VERSION, this,      "YourRack", "YourRack",         "",
-                "0.1.0",      extension, restart,     requestProcess, callback};
+                YOURRACK_VERSION_STRING, extension, restart, requestProcess, callback};
         input = {this, [](const clap_input_events_t *l) -> uint32_t { return self(l)->eventCount; },
                  [](const clap_input_events_t *l, uint32_t i) -> const clap_event_header_t *
                  {

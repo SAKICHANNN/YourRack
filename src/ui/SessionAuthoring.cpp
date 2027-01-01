@@ -50,22 +50,27 @@ bool SessionAuthoring::start(const juce::File& config, const juce::File& freshSt
         || !root.hasProperty("embeddedHost") || root["liveDraft"] != juce::var(true)))
         return fail("Invalid initial mixer channel.");
     const auto initialSearch = root["initialInsertSearch"];
-    if (root.hasProperty("initialInsertSearch") && (!initialSearch.isString() || !listeningRequest(initialSearch.toString())
-        || !root.hasProperty("embeddedHost") || root["liveDraft"] != juce::var(true)
+    // A filter can only prefill an explicitly requested library. Queries
+    // outside that flow must still name a known listening direction.
+    const bool savedLibrary = root["firstListeningChoice"] == juce::var("library");
+    const bool openingLibrary = savedLibrary || root["initialFullLibrary"] == juce::var(true);
+    if (root.hasProperty("initialInsertSearch") && (!initialSearch.isString()
+        || (openingLibrary ? !validEffectFilter(initialSearch.toString()) : !listeningRequest(initialSearch.toString()))
+        || !root.hasProperty("embeddedHost") || (!savedLibrary && root["liveDraft"] != juce::var(true))
         || root.hasProperty("initialStarterEffect") || root.hasProperty("initialParallelEffect")
         || root.hasProperty("initialParallelMove") || root.hasProperty("initialReplacementEffect")
         || root.hasProperty("initialSavedBuiltin") || root.hasProperty("initialOfflineRepair")))
         return fail("Invalid initial effect search.");
     const auto fullLibrary = root["initialFullLibrary"];
     if (root.hasProperty("initialFullLibrary") && (!fullLibrary.isBool() || !bool(fullLibrary)
-        || initialChannel != juce::var("OUTPUT") || root.hasProperty("initialInsertSearch")
+        || initialChannel != juce::var("OUTPUT")
         || root.hasProperty("initialStarterEffect") || root.hasProperty("initialParallelEffect")
         || root.hasProperty("initialParallelMove") || root.hasProperty("initialReplacementEffect")))
         return fail("Invalid initial library request.");
     const auto initialStarter = root["initialStarterEffect"];
     if (root.hasProperty("initialStarterEffect") && (!initialStarter.isString()
         || root.hasProperty("initialMixerChannel") || !root.hasProperty("embeddedHost") || root["liveDraft"] != juce::var(true)
-        || std::none_of(starterEffects.begin(), starterEffects.end(), [&](const auto& effect) { return initialStarter.toString() == effect.id; })))
+        || !listeningInsert(initialStarter.toString())))
         return fail("Invalid initial starter effect.");
     const bool initialParallelEffect = root["initialParallelEffect"] == juce::var(true);
     if (root.hasProperty("initialParallelEffect") && (!root["initialParallelEffect"].isBool() || !initialParallelEffect
@@ -113,6 +118,24 @@ bool SessionAuthoring::start(const juce::File& config, const juce::File& freshSt
         voicing = draftListeningTarget(token.toString());
         if (voicing.id.isEmpty()) return fail("Unknown draft voicing destination.");
     }
+    const bool focused = root["focusedPanel"] == juce::var(true);
+    if (root.hasProperty("focusedPanel") && (!root["focusedPanel"].isBool() || !focused
+        || !root.hasProperty("embeddedHost"))) return fail("Invalid effect panel presentation.");
+    const auto listeningChoice = root["firstListeningChoice"].toString();
+    // The new voicing may be addressed only after a validated predecessor.
+    // The rack verifies the loaded stereo path before inserting it.
+    const bool appendFader = listeningChoice == "intuitive-voicing" && root.hasProperty("afterListeningInsert")
+        && voicing.id.isNotEmpty();
+    if (root.hasProperty("firstListeningChoice") && (!root["firstListeningChoice"].isString()
+        || !focused || source.isEmpty() || root.hasProperty("liveDraft") || (root.hasProperty("initialVoicing") && !appendFader)
+        || root.hasProperty("initialOfflineRepair") || root.hasProperty("initialSavedInstance")
+        || root.hasProperty("initialSavedBuiltin") || (listeningChoice != "library" && !listeningInsert(listeningChoice))))
+        return fail("Invalid first listening choice.");
+    const auto predecessor = root["afterListeningInsert"].toString();
+    if (root.hasProperty("afterListeningInsert") && (!root["afterListeningInsert"].isString()
+        || listeningChoice.isEmpty() || predecessor.isEmpty() || predecessor.length() > 96
+        || predecessor.containsChar(0) || root.hasProperty("initialMixerChannel")))
+        return fail("Invalid listening insertion point.");
     auto absolute = [](const juce::String& value)
     { return !value.isEmpty() && value.length() < 32768 && !value.containsChar(0) && juce::File::isAbsolutePath(value); };
     if (!absolute(path) || (!source.isEmpty() && !absolute(source))) return fail("Authoring paths must be absolute.");
@@ -136,14 +159,22 @@ bool SessionAuthoring::start(const juce::File& config, const juce::File& freshSt
     };
     if (root.hasProperty("embeddedHost"))
     {
+        // Mount the surface with its final presentation. Attachment also
+        // sets the rack layout and the primary save action for the first frame.
+        rack->focusedPanel = focused;
+        rack->liveAuthoringDraft = root["liveDraft"].isBool() && bool(root["liveDraft"]);
         if (!attachSurface(root["embeddedHost"])) return fail("Embedded cabinet host identity or DPI mismatch.");
+        rack->firstListeningChoice = listeningChoice;
+        if (savedLibrary) rack->initialInsertSearch = initialSearch.toString();
+        rack->afterListeningInsert = predecessor;
         rack->initialSavedBuiltin = initialSavedBuiltin.toString();
         rack->initialSavedInstance = savedInstance;
         rack->initialLocateOnly = bool(locateOnly);
         rack->initialVoicingControl = voicing.id;
         rack->initialVoicingPhrase = voicing.request;
         rack->initialOfflineRepair = offlineRepair == juce::var(true);
-        if (rack->initialSavedBuiltin.isNotEmpty() || (savedInstance.isNotEmpty() && !rack->initialLocateOnly))
+        if (listeningChoice == "library" || rack->initialSavedBuiltin.isNotEmpty()
+            || (savedInstance.isNotEmpty() && !rack->initialLocateOnly))
         {
             juce::String captureError;
             if (!rack->captureUndoState(savedEffectBaseline, captureError)) savedEffectBaseline.clear();
@@ -154,7 +185,6 @@ bool SessionAuthoring::start(const juce::File& config, const juce::File& freshSt
                 return true;
             };
         }
-        rack->liveAuthoringDraft = root["liveDraft"].isBool() && bool(root["liveDraft"]);
         if (rack->liveAuthoringDraft)
         {
             rack->initialMixerChannel = initialChannel.toString();
@@ -165,9 +195,9 @@ bool SessionAuthoring::start(const juce::File& config, const juce::File& freshSt
             rack->initialParallelMove = parallelMove.toString();
             rack->initialReplacementEffect = replacement.toString();
             const bool starter = rack->initialStarterEffect.isNotEmpty();
-            rack->notice = juce::String::fromUTF8(starter ? "应用前仍播放原机柜。"
-                : "存为预设可稍后选用。应用修改会更新当前机架。");
             rack->save.setButtonText(juce::String::fromUTF8(starter ? "应用并试听" : "应用修改"));
+            rack->notice = starter ? juce::String::fromUTF8("应用前仍播放原机架。")
+                : rack->draftActionHint() + juce::String::fromUTF8("「存为预设」留待以后使用。");
             rack->save.setTooltip(juce::String::fromUTF8(starter ? "接通新效果。应用后可边听边调。快捷键 Ctrl+S。"
                 : "更新当前机架。播放中切换时可能短暂静音或跳过片段。快捷键 Ctrl+S。"));
             rack->resized();
@@ -328,6 +358,14 @@ bool SessionAuthoring::service()
     {
         const auto property = "AuraCabinetView-" + hostNonce;
         const auto exitProperty = "AuraCabinetUserExit-" + hostNonce;
+        // Home can park an untouched saved effect just like its old Back
+        // command. Never finish for visibility alone (settings, a hidden
+        // window, pending numeric text or a local curve must survive).
+        if (RemovePropW(host, ("AuraCabinetHome-" + hostNonce).toWideCharPointer())
+            && !IsWindowVisible(host) && rack->focusedPanel && !rack->liveAuthoringDraft
+            && rack->onReturnToSystem && !rack->machineEditorId.isEmpty()
+            && !rack->foreignEditorContent() && savedEffectBaseline.isNotEmpty() && boundHostCurrent())
+            checkUnchangedWhenParked = true;
         if (userSave || parked || GetPropW(host, property.toWideCharPointer()) || GetPropW(host, exitProperty.toWideCharPointer()))
         {
             checkUnchangedWhenParked = false;

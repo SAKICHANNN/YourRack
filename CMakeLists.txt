@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(AuraRack VERSION 0.1.0 LANGUAGES C CXX)
+project(AuraRack VERSION 0.2.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 enable_testing()
@@ -224,7 +224,8 @@ target_sources(AuraGraph INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/src/audio/StereoFieldProcessor.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/audio/SpatialIr.cpp")
 target_sources(AuraGraph INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/MatrixIrEditor.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/CrossfeedEditor.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/BuiltinEditor.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/ParametricEqEditor.cpp")
-target_sources(AuraGraph INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/IntuitiveEditor.cpp")
+target_sources(AuraGraph INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/IntuitiveEditor.cpp"
+                                   "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/ControlMotion.cpp")
 target_sources(AuraGraph INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src/audio/TransparentToneKernel.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/audio/TransparentToneProcessor.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ui/TransparentToneEditor.cpp")
@@ -245,7 +246,7 @@ if(AURA_ENABLE_CLAP)
   target_sources(AuraGraph INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src/audio/ClapPlugin.cpp")
   target_include_directories(AuraGraph INTERFACE ${CLAP_INCLUDE})
 endif()
-target_compile_definitions(AuraGraph INTERFACE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
+target_compile_definitions(AuraGraph INTERFACE YOURRACK_VERSION_STRING="${PROJECT_VERSION}" JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0
   JUCE_PLUGINHOST_VST3=$<BOOL:${AURA_ENABLE_VST3}> JUCE_PLUGINHOST_LV2=$<BOOL:${AURA_ENABLE_LV2}>
   AURA_ENABLE_CLAP=$<BOOL:${AURA_ENABLE_CLAP}> JUCE_PLUGINHOST_VST=0 JUCE_ASIO=0)
 target_link_libraries(AuraGraph INTERFACE juce::juce_audio_processors juce::juce_dsp juce::juce_recommended_config_flags)
@@ -404,7 +405,7 @@ target_sources(AuraRack PRIVATE tests/ListeningSetupDropTests.cpp)
 target_sources(AuraRack PRIVATE tests/InstalledIngressUiTests.cpp)
 target_sources(AuraRack PRIVATE tests/ClapSteppedParameterTests.cpp)
 target_sources(AuraRack PRIVATE tests/BuiltinEditorTests.cpp)
-target_sources(AuraRack PRIVATE src/ui/DynamicEqEditor.cpp)
+target_sources(AuraRack PRIVATE src/ui/DynamicEqEditor.cpp src/ui/SettingsHardware.cpp)
 target_compile_definitions(AuraRack PRIVATE AURA_DYNAMIC_EQ_EDITOR=1)
 target_sources(AuraRack PRIVATE tests/MidSideTests.cpp)
 target_sources(AuraRack PRIVATE tests/SpectrumTests.cpp)

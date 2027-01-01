@@ -5,6 +5,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <utility>
 namespace aura
 {
 // Keep finite out-of-range peaks distinct from digital silence. Round before
@@ -66,6 +67,19 @@ struct MonitorPeakTrack
     float numH, tickTop, top, bottom;
 };
 
+// Build the artwork in software for consistent fine strokes. Direct2D
+// otherwise converts the entire software bitmap on every draw (three
+// times per glass pane, or once per meter on every needle update).
+inline void retainMonitorArtwork(juce::Image& image)
+{
+   #if JUCE_WINDOWS
+    if (auto native = juce::NativeImageType{}.convert(image); native.isValid())
+        image = std::move(native);
+   #else
+    juce::ignoreUnused(image);
+   #endif
+}
+
 struct MovingMonitorGlass
 {
     // During resize only. End caps stay at native width. The stationary
@@ -87,14 +101,18 @@ struct MovingMonitorGlass
             ++chosen;
         auto& ink = panes[chosen];
         const int height = heights[chosen];
-        constexpr int base = 320, edge = 10;
+        constexpr int edge = 10;
+        const int base = juce::jmax(128, height);
         if (!ink.isValid())
         {
             ink = juce::Image(juce::Image::ARGB, base * 2, height * 2, true, juce::SoftwareImageType{});
             if (!ink.isValid()) { hifi::lacquerGlass(g, r); return; }
-            juce::Graphics layer(ink);
-            layer.addTransform(juce::AffineTransform::scale(2.f));
-            hifi::lacquerGlass(layer, {0.f, 0.f, float(base), float(height)});
+            {
+                juce::Graphics layer(ink);
+                layer.addTransform(juce::AffineTransform::scale(2.f));
+                hifi::lacquerGlass(layer, {0.f, 0.f, float(base), float(height)});
+            }
+            retainMonitorArtwork(ink);
         }
         const auto part = [&](int x, int end, int start, int span)
         {
@@ -148,9 +166,12 @@ struct MonitorPeakPaper
         {
             image = juce::Image(juce::Image::ARGB, pixels.getWidth(), pixels.getHeight(), true, juce::SoftwareImageType{});
             if (!image.isValid()) { render(g); return; }
-            juce::Graphics ink(image);
-            ink.addTransform(toPixels);
-            render(ink);
+            {
+                juce::Graphics ink(image);
+                ink.addTransform(toPixels);
+                render(ink);
+            }
+            retainMonitorArtwork(image);
             window = area;
             density = scale;
             lit = reading;
@@ -193,7 +214,8 @@ inline void monitorPeakBridge(juce::Graphics& g, juce::Rectangle<int> box,
                               float inputNeedleDb = std::numeric_limits<float>::quiet_NaN(),
                               float outputNeedleDb = std::numeric_limits<float>::quiet_NaN(),
                               std::array<MonitorPeakPaper, 2>* surfaces = nullptr,
-                              MovingMonitorGlass* movingGlass = nullptr)
+                              MovingMonitorGlass* movingGlass = nullptr,
+                              std::array<MonitorPeakPaper, 2>* readoutGlass = nullptr)
 {
     using namespace hifi;
     const juce::Colour over(0xffe59480), needleRed(0xffb23a22), printInk(0xff2a2218), redZone(0xffa4422e);
@@ -312,7 +334,17 @@ inline void monitorPeakBridge(juce::Graphics& g, juce::Rectangle<int> box,
         }
         if (g.clipRegionIntersects(screen.getSmallestIntegerContainer()))
         {
-            bezel(g, screen);
+            // The black bezel is independent of both the signal and its
+            // readout. Retain the glass only, never a number or lamp.
+            if (reading && !movingGlass && readoutGlass)
+            {
+                juce::Graphics::ScopedSaveState saved(g);
+                g.setOpacity(1.f);
+                (*readoutGlass)[output ? 1 : 0].paint(g, screen, false,
+                    [&](juce::Graphics& ink) { bezel(ink, screen); });
+            }
+            else
+                bezel(g, screen);
             const bool subscale = reading && subscaleSignal(peak);
             if (subscale)
             {
@@ -339,12 +371,11 @@ public:
         setComponentID("monitor-peak-display"); setTitle(juce::String::fromUTF8("输入与图输出峰值"));
         setTooltip(juce::String::fromUTF8("数字显示最近一块的双声道采样峰值，指针缓慢回落。\nOUTPUT 在主音量之后、保护限幅之前。青蓝灯表示有信号但峰值低于 −60 dBFS。\n−inf 表示静音，-- 表示暂无读数。"));
     }
-    ~MonitorPeakDisplay() override { stopTimer(); }
-    void setResizing(bool moving)
+    ~MonitorPeakDisplay() override { stopTimer(); display.reset(); }
+    void setResizing(MovingMonitorGlass* glass)
     {
-        for (auto& paper : printedFaces) paper.resizing = moving;
-        if (moving) movingGlass.emplace();
-        else movingGlass.reset();
+        for (auto& paper : printedFaces) paper.resizing = glass != nullptr;
+        movingGlass = glass;
     }
     void setPeakDetails(std::function<void()> open)
     {
@@ -382,20 +413,33 @@ public:
     {
         if (!available && !current) return;
         // A steady signal does not need a new paint. Any moving needle
-        // already has its own timer and continues toward the same target.
+        // already follows the current target on display refresh.
         if (available && current && input == inputMeter.peak && output == outputMeter.peak
             && inputEnvelope == inputMeter.envelope && outputEnvelope == outputMeter.envelope) return;
         const bool visible = isShowing();
         updateMeter(inputMeter, input, inputEnvelope, available, false, visible);
         updateMeter(outputMeter, output, outputEnvelope, available, true, visible);
         current = available;
-        if (!moving() || !visible) stopTimer();
-        else if (!isTimerRunning()) { lastTick = juce::Time::getMillisecondCounterHiRes(); startTimerHz(60); }
+        if (!visible || !moving()) { releaseMotion(); return; }
+        if (isTimerRunning()) return;
+        lastTick = juce::Time::getMillisecondCounterHiRes();
+        if (!hifi::ControlMotion::allowed()) { advanceNeedles(lastTick, true); return; }
+        // One subscription for the pair. No new audio reads, route calls or
+        // allocations per frame. A timer covers missed display notifications.
+        lastDisplay = 0.;
+        startTimerHz(60);
+        display.emplace(this, [this]
+        {
+            if (!moving() || !isShowing()) return;
+            const juce::ScopedValueSetter<bool> guard(onDisplay, true);
+            lastDisplay = juce::Time::getMillisecondCounterHiRes();
+            if (lastDisplay - lastTick >= 3.) advanceNeedles(lastDisplay, false);
+        });
     }
     void paint(juce::Graphics& g) override
     {
         monitorPeakBridge(g, getLocalBounds(), inputMeter.peak, outputMeter.peak, current, inputMeter.shown, outputMeter.shown,
-                          &printedFaces, movingGlass ? &*movingGlass : nullptr);
+                          &printedFaces, movingGlass, &readoutGlass);
         if (!showDetails) return;
         if (hasKeyboardFocus(false))
         {
@@ -418,8 +462,9 @@ private:
     {
         if (isEnabled() && isShowing() && showDetails && !isCurrentlyBlockedByAnotherModalComponent()) showDetails();
     }
-    std::array<MonitorPeakPaper, 2> printedFaces;
-    std::optional<MovingMonitorGlass> movingGlass;
+    friend juce::var runWorkspaceNativeWorkflow(const juce::File&);
+    std::array<MonitorPeakPaper, 2> printedFaces, readoutGlass;
+    MovingMonitorGlass* movingGlass = nullptr; // Borrowed only while the surrounding cabinet moves.
     struct Meter
     {
         float peak = 0, envelope = 0;
@@ -476,7 +521,7 @@ private:
     }
     void visibilityChanged() override
     {
-        if (!isShowing()) { stopTimer(); inputMeter.shown = inputMeter.target; outputMeter.shown = outputMeter.target; }
+        if (!isShowing()) { releaseMotion(); inputMeter.shown = inputMeter.target; outputMeter.shown = outputMeter.target; }
     }
     static float needleTarget(float peak, bool ok)
     {
@@ -502,32 +547,41 @@ private:
         const auto unsettled = [](const Meter& meter) { return !std::isnan(meter.target) && meter.shown != meter.target; };
         return unsettled(inputMeter) || unsettled(outputMeter);
     }
+    void releaseMotion()
+    {
+        // Never destroy the registration from inside its own callback.
+        if (onDisplay) return;
+        stopTimer();
+        display.reset();
+    }
     void timerCallback() override
     {
-        const double now = juce::Time::getMillisecondCounterHiRes(); const float dt = float(juce::jlimit(0.0, .1, (now - lastTick) / 1000.0)); lastTick = now;
-        if (!isShowing())
-        {
-            inputMeter.shown = inputMeter.target;
-            outputMeter.shown = outputMeter.target;
-            stopTimer();
-            return;
-        }
+        if (!isShowing()) { visibilityChanged(); return; }
+        const auto now = juce::Time::getMillisecondCounterHiRes();
+        if (moving() && now - lastDisplay >= 45.) advanceNeedles(now, false);
+        if (!moving()) releaseMotion();
+    }
+    void advanceNeedles(double now, bool snap)
+    {
+        const auto dt = float(juce::jlimit(0., .1, (now - lastTick) * .001));
+        lastTick = now;
         const auto advance = [&](bool output, float& shown, float target)
         {
             if (std::isnan(target) || shown == target) return;
             const auto previous = shown;
-            follow(shown, target, dt);
+            if (snap) shown = target;
+            else follow(shown, target, dt);
             if (shown == previous) return;
             const auto damage = monitorPeakTravelDamage(getLocalBounds(), output, previous, shown);
             if (!damage.isEmpty()) repaint(damage);
         };
         advance(false, inputMeter.shown, inputMeter.target);
         advance(true, outputMeter.shown, outputMeter.target);
-        if (!moving()) stopTimer();
     }
     Meter inputMeter, outputMeter;
-    double lastTick = 0;
-    bool current = false;
+    std::optional<juce::VBlankAttachment> display;
+    double lastTick = 0, lastDisplay = 0;
+    bool current = false, onDisplay = false;
 };
 
 }

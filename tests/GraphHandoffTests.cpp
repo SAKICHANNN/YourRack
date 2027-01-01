@@ -1,4 +1,5 @@
 #include "transport/GraphHandoff.h"
+#include "transport/WasapiRenderBuffer.h"
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -103,9 +104,9 @@ struct Rig
     std::array<std::array<float, frames>, 2> input{}, output{};
     const float* in[2]{input[0].data(), input[1].data()};
     float* out[2]{output[0].data(), output[1].data()};
-    Rig(uint32_t oldLatency = 0, uint32_t newLatency = 0, uint32_t rate = 48000)
+    Rig(uint32_t oldLatency = 0, uint32_t newLatency = 0, uint32_t rate = 48000, uint32_t delay = 3)
         : old(channel(oldLatency, rate)), fresh(channel(newLatency, rate)), oldWorker(old.get(), 1), newWorker(fresh.get(), .5f)
-    { if (!graph.prepare(*old, 3, rate)) throw std::runtime_error("valid handoff setup rejected"); }
+    { if (!graph.prepare(*old, delay, rate)) throw std::runtime_error("valid handoff setup rejected"); }
     bool step(bool drainOld = true, bool drainNew = true, bool alias = false)
     {
         for (int c = 0; c < 2; ++c) for (uint32_t i = 0; i < frames; ++i)
@@ -125,17 +126,61 @@ struct Rig
         return graph.snapshot().phase == phase;
     }
     bool zero() const { for (const auto& c : output) for (float value : c) if (value != 0) return false; return true; }
-    bool expected(float gain, uint32_t latency, uint64_t renderedSequence) const
+    bool expected(float gain, uint32_t latency, uint64_t renderedSequence, uint32_t delay = 3) const
     {
         for (int c = 0; c < 2; ++c) for (uint32_t i = 0; i < frames; ++i)
         {
-            const uint64_t position = (renderedSequence - 1 - 3) * frames + i;
+            const uint64_t position = (renderedSequence - 1 - delay) * frames + i;
             const float expected = position < latency ? 0 : signal(position - latency, c) * gain;
             if (!samplesNear(output[c][i], expected)) return false;
         }
         return true;
     }
 };
+void sharedQueueCases()
+{
+    constexpr uint32_t rate = 384000, period = 3840, delay = 31;
+    constexpr auto plan = aura::planWasapiRenderBuffer(false, period, 8448);
+    constexpr auto initial = plan.queue - period;
+    Rig r(0, 0, rate, delay);
+    bool good = true;
+    // The first 12 outputs are ready. The worker pauses before the other
+    // three needed by this wake. A full-period submit would fault at 3072.
+    for (uint32_t q = 0; q < delay; ++q)
+        good &= r.step(q < 12, false) && r.zero();
+    check("a partial cursor augments the available output without consuming it",
+        good && r.graph.readyPrefix(period, 96) == 12 * frames + 160
+        && r.graph.readyPrefix(80, 96) == 80 && r.graph.readyPrefix(period, frames) == 3072
+        && acquire(r.old->output.read) == 0 && acquire(r.old->input.write) == delay);
+    uint32_t padding = initial;
+    for (int wake = 0; wake < 4; ++wake)
+    {
+        const auto request = plan.writable(padding);
+        const auto ready = r.graph.readyPrefix(request, frames);
+        const auto count = plan.writablePrefix(padding, ready);
+        good &= count == (wake ? 4096u : 3072u) && padding + count >= plan.burst;
+        for (uint32_t i = 0; i < count / frames; ++i)
+            good &= r.step(false, false) && r.expected(1, 0, r.sequence - 1, delay);
+        good &= r.oldWorker.drain();
+        padding = padding + count - period;
+    }
+    check("deep shared queue catches up with every stereo sample in order at the original delay",
+        good && r.oldWorker.exactInput && padding == initial && r.graph.acceptedOutputs() == 60
+        && !r.graph.activeDeadlineMisses() && !r.graph.activeLateDropped());
+
+    Rig stalled;
+    good = stalled.graph.readyPrefix(8192, frames) == 3 * frames;
+    for (int i = 0; i < 3; ++i) good &= stalled.step(false, false);
+    const auto none = stalled.graph.readyPrefix(period, frames);
+    check("one deferred wake leaves a full burst queued and never hides a stalled worker",
+        good && none == 0 && plan.writablePrefix(initial, none) == 0
+        && plan.writablePrefix(initial - period, none) == plan.burst
+        && !stalled.step(false, false) && stalled.graph.stoppedOnActiveDeadline());
+    check("ordinary and exclusive buffers request the original span and partial writes keep a full burst",
+        aura::planWasapiRenderBuffer(true, 640, 640).writablePrefix(0, 0) == 640
+        && aura::planWasapiRenderBuffer(false, 480, 1056).writablePrefix(576, 128) == 480
+        && plan.writablePrefix(3072, 1024) == 1024 && plan.writablePrefix(3072, 1023) == plan.burst);
+}
 void identityCases()
 {
     using State = DeadlinePipeline::CallIdentity::State;
@@ -464,6 +509,7 @@ int wmain(int argc, wchar_t** argv)
     {
         identityCases();
 #if !defined(AURA_PIPELINE_IDENTITY_ONLY)
+        sharedQueueCases();
         {
             auto shared = channel(); DeadlinePipeline p;
             check("nonzero global first sequence starts with q silent callbacks", p.prepare(*shared, 3, 1000));

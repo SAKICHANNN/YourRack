@@ -4,6 +4,7 @@
 #include "SignalMeterStyle.h"
 #include "Branding.h"
 #include "MixerReturnFocus.h"
+#include "FirstEffectTray.h"
 #include "ParameterText.h"
 #include "audio/SpectralProcessor.h"
 #include "audio/LinearParametricEq.h"
@@ -25,6 +26,7 @@
 #include "audio/IntuitiveKernel.h"
 #include "audio/TransparentToneKernel.h"
 #include "GraphicEqEditor.h"
+#include "SurfacePaintProbe.h"
 #include "ParametricEqEditor.h"
 #include "Lv2ParameterEditor.h"
 #include "BuiltinEditor.h"
@@ -34,6 +36,8 @@
 #include "SignalCabinet.h"
 #include "WorkerMixer.h"
 #include "NativeEditorViewport.h"
+#include "EditorFaceCache.h"
+#include "EffectOrderKeys.h"
 #include "NativeHwndViewportClip.h"
 #include "RoomSceneDesigner.h"
 #include <windows.h>
@@ -162,20 +166,76 @@ void label(juce::Graphics &g, const juce::String &t, juce::Rectangle<int> b, flo
 struct AuthoringHeader
 {
     juce::Rectangle<int> title, listening, message;
+    juce::Rectangle<int> undo, menu, save, sharedControl;
+    bool showProtectionLabel = false;
 };
-AuthoringHeader authoringHeader(int width, bool embedded, bool sharedProtection, bool scanning)
+constexpr bool unifiedAuthoringRail(int width) noexcept { return width >= 844; }
+constexpr int standaloneCabinetTop(int width) noexcept { return unifiedAuthoringRail(width) ? 74 : 108; }
+AuthoringHeader authoringHeader(int width, bool embedded, bool sharedProtection, bool scanning, int editorHeight = 0)
 {
+    if (editorHeight > 0)
+    {
+        // One continuous header: the mounted editor owns the left controls
+        // and the rack retains the actual undo, menu and save buttons.
+        // Leave a dedicated contact next to the selected effect, even when
+        // the two names and all four rack actions share an 844 px header.
+        const bool tight = width < 1024;
+        const int inset = tight ? 16 : 18;
+        juce::Rectangle<int> strip(inset, 9, width - 2 * inset, 30);
+        const auto save = strip.removeFromRight(tight ? 96 : 126);
+        strip.removeFromRight(tight ? 6 : 8);
+        const auto menu = strip.removeFromRight(tight ? 40 : 46);
+        strip.removeFromRight(tight ? 6 : 8);
+        const auto undo = strip.removeFromRight(tight ? 78 : 96);
+        strip.removeFromRight(tight ? 6 : 10);
+        const auto listening = strip.removeFromRight(tight ? 56 : 76);
+        const juce::Rectangle<int> message(22, editorHeight - 21, width - 446, 17);
+        return {strip.withTrimmedRight(tight ? 6 : 8), listening, message, undo, menu, save, {}, false};
+    }
+    if (!embedded && unifiedAuthoringRail(width))
+    {
+        // Put all actions beside the name. Keep the entire lower line for
+        // warnings, including when the library scan has a dedicated stop key.
+        const bool tight = width < 980;
+        const int start = tight ? 154 : 220;
+        juce::Rectangle<int> keys(start, 15, width - start - 24, 31);
+        const auto note = keys.withY(47).withHeight(18);
+        const auto take = [&](int span)
+        {
+            const auto button = keys.removeFromRight(span);
+            keys.removeFromRight(tight ? 8 : 10);
+            return button;
+        };
+        const auto save = take(tight ? 172 : 184);
+        const auto menu = take(tight ? 74 : 94);
+        const auto undo = take(tight ? 96 : 114);
+        const auto scan = scanning ? take(tight ? 104 : 136) : juce::Rectangle<int>{};
+        const auto listening = take(keys.getWidth() >= 236 ? 138 : 74);
+        return {keys, listening, note, undo, menu, save, scan, false};
+    }
     // Reserve listening state beside the editable title. Feedback and warnings
     // retain their whole second line even while the Stop control is present.
+    const bool narrow = embedded && width < 900;
+    const juce::Rectangle<int> undo = narrow ? juce::Rectangle<int>(width - 364, 12, 82, 32)
+                                              : juce::Rectangle<int>(width - 464, 12, 104, 32);
+    const auto menu = narrow ? juce::Rectangle<int>(width - 274, 12, 76, 32)
+                             : juce::Rectangle<int>(width - 352, 12, 96, 32);
+    const auto save = narrow ? juce::Rectangle<int>(width - 190, 12, 174, 32)
+                             : juce::Rectangle<int>(width - 244, 12, 224, 32);
+    const auto extra = narrow ? juce::Rectangle<int>(width - 506, 12, 134, sharedProtection ? 30 : 32)
+        : sharedProtection ? juce::Rectangle<int>(width - 660, 12, 184, 30)
+                           : juce::Rectangle<int>(width - 616, 12, 140, 32);
+    const auto leftSpace = narrow ? (sharedProtection || scanning ? extra.getX() : undo.getX()) - 28
+                                  : width - (sharedProtection ? 752 : scanning ? 652 : 500);
     auto title = embedded
-        ? juce::Rectangle<int>(20, 5, juce::jmax(80, width - (sharedProtection ? 752 : scanning ? 652 : 500)), 27)
+        ? juce::Rectangle<int>(20, 5, juce::jmax(80, leftSpace), 27)
         : juce::Rectangle<int>(220, 24, juce::jmax(80, width - (scanning ? 710 : 550)), 36);
     const bool compact = title.getWidth() < 232;
     const auto listening = title.removeFromRight(compact ? 64 : 144);
     const auto message = embedded
-        ? juce::Rectangle<int>(24, 32, juce::jmax(80, width - (sharedProtection ? 756 : scanning ? 670 : 510)), 14)
+        ? juce::Rectangle<int>(24, 32, juce::jmax(80, leftSpace - (narrow || sharedProtection ? 4 : scanning ? 18 : 10)), 14)
         : juce::Rectangle<int>(146, 72, width - 314, 29);
-    return {title.withTrimmedRight(compact ? 4 : 6), listening, message};
+    return {title.withTrimmedRight(compact ? 4 : 6), listening, message, undo, menu, save, extra, sharedProtection && !narrow};
 }
 juce::String authoringListeningState(bool running, bool liveDraft, bool compact)
 {
@@ -321,8 +381,7 @@ struct DisabledAuthoringControls
 } // namespace
 juce::var firstEffectSlot(const juce::String& id)
 {
-    if (std::none_of(starterEffects.begin(), starterEffects.end(),
-        [&](const auto& item) { return id == item.id; })) return {};
+    if (!listeningInsert(id)) return {};
     try
     {
         PluginLibrary nativeOnly(PluginLibrary::FormatLoading::onDemand);
@@ -430,8 +489,8 @@ class Strip final : public juce::Component
         fader.setValue(lane.gainDb, juce::dontSendNotification);
         fader.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 74, 24);
         fader.setTextValueSuffix(" dB");
-        fader.setDoubleClickReturnValue(true, 0);
         configureGainText(fader);
+        if (index < 0) setMasterReset(fader, quietMasterReset(rack.engine.presentation()));
         fader.onValueChange = [this] { rack.clearStructureUndo(true); laneAt(rack, index).gainDb = static_cast<float>(fader.getValue()); };
         addAndMakeVisible(fader);
         pan.setSliderStyle(juce::Slider::LinearHorizontal);
@@ -1135,14 +1194,14 @@ public:
             }
             lane.gainDb = initialGainDb; lane.pan = 0; lane.mute = parallel; lane.solo = false;
             addedId = lane.instanceId;
-            addedName = lane.name.replaceCharacters("\r\n\t", "   ").trim();
+            addedName = SignalCabinet::Card::faderCaption(lane.name, available).replaceCharacters("\r\n\t", "   ").trim();
         });
         if (error.isNotEmpty()) rack.notice = patchError(error);
         else if (addedId.isNotEmpty())
         {
-            if ((create || serial) && rack.structureUndo && rack.structureUndo->revision == rack.graphRevision)
+            if ((create || serial || (parallel && movedEffect.isEmpty())) && rack.structureUndo && rack.structureUndo->revision == rack.graphRevision)
             {
-                if (serial) rack.structureUndo->insertedChannel = addedId;
+                if (!create) rack.structureUndo->insertedChannel = addedId;
                 else rack.structureUndo->insertedSlot = installedEffect;
                 rack.refreshStructureUndoControl();
             }
@@ -1151,6 +1210,7 @@ public:
                 auto& desk = rack.nodeCanvas->cabinet;
                 const auto& effectToReveal = create ? installedEffect : movedEffect;
                 if (effectToReveal.isEmpty() || !desk.revealNewEndpoint(effectToReveal)) desk.revealNewEndpoint(addedId);
+                if (effectToReveal.isEmpty()) desk.focusChannelStarters(addedId);
                 if (create && desk.isMixerView())
                     if (auto* branch = desk.card(addedId); branch && branch->mute.isShowing() && branch->mute.isEnabled())
                         branch->mute.grabKeyboardFocus();
@@ -1160,8 +1220,8 @@ public:
             const auto branch = addedName.length() > 28 ? addedName.substring(0, 27) + juce::String::fromUTF8("…") : addedName;
             rack.notice = juce::String::fromUTF8("「") + branch + juce::String::fromUTF8(create ? "」已加入效果。取消静音后，用推子调整混入量。"
                 : movedEffect.isNotEmpty() ? "」已移入效果。取消静音后，用推子调整混入量。"
-                : serial ? "」已串联接入。可直接添加效果或调节推子。"
-                : parallel ? "」已并联接入。选中该通道添加效果，再取消静音。"
+                : serial ? "」已串联。可添加效果或调节音量。"
+                : parallel ? "」已并联，当前静音。"
                 : rack.nodeCanvas && rack.nodeCanvas->cabinet.isMixerView()
                     ? "」已创建。先选输入来源，再选输出去向。"
                     : "」已创建。请连接输入与输出。");
@@ -1197,7 +1257,7 @@ public:
             else if (copiedId.isNotEmpty())
             {
                 if (safe->nodeCanvas) safe->nodeCanvas->cabinet.revealEndpoint(copiedId);
-                const auto message = juce::String::fromUTF8("机器已复制，调音独立；副本未接线。接好后保存并返回。");
+                const auto message = juce::String::fromUTF8("副本可独立调音，尚未接线。") + safe->draftActionHint();
                 safe->notice = safe->canUndoStructure() ? message : message + " " + safe->notice;
             }
             safe->repaint();
@@ -1354,34 +1414,75 @@ public:
         if (!curveCreationChoice(builtin) && (!descriptor || descriptor->requiresAsset)) return "Unavailable insert.";
         return insertAt(anchor, [&] { return makeBuiltinChoice(rack.library, builtin); }, openNewMachine, opening, insertedId, requestedPort);
     }
-    void showInsertMenu(const juce::String& anchor, bool offerSuggestions = false, std::function<void()> cancelled = {},
-        bool applyStarters = false, bool startInSuggestions = true, int requestedPort = -1,
-        const juce::String& initialSearch = {})
+    // Re-evaluate the real stereo path even while the machine panel has
+    // borrowed the entire rack. The visible selection is not a routing ID.
+    juce::String listeningTail() const
     {
-        if (!ready()) return;
-        if (freeStorage() == -3) { rack.notice = juce::String::fromUTF8("机器机位已满。"); rack.repaint(); return; }
-        if (!canInsertAt(anchor, requestedPort)) return;
+        if (!rack.focusedPanel || !rack.externalWorkspaceNavigation || rack.liveAuthoringDraft
+            || rack.workspaceRequestPending || !cabinet.hasSimpleMixerPresentation() || !canInsertAt("OUTPUT"))
+            return {};
+        std::vector<MonoPatchPanel::Cable> cables;
+        for (const auto& edge : rack.engine.routingConnections())
+            cables.push_back({edge.source,edge.destination,edge.sourceChannel,edge.destinationChannel,edge.inputPort});
+        const auto& endpoints = cabinet.endpoints();
+        const auto desk = DeskProjection::derive(endpoints,cables);
+        if (desk.output.complex || desk.output.channels != 3 || !desk.strips.empty()
+            || !desk.external.empty() || !desk.waiting.empty()) return {};
+        const auto path = desk.insertPathIds("OUTPUT", endpoints, cables);
+        if (path.size() < 3 || path.front() != "INPUT" || path.back() != "OUTPUT") return {};
+        return path[path.size() - 2];
+    }
+    bool offerListeningAppend(juce::Component& button, FirstEffectTray::Submit accept)
+    {
+        const auto tail = listeningTail();
+        const auto* last = tail.isNotEmpty() ? cabinet.card(tail) : nullptr;
+        if (!last || !button.isShowing() || !button.isEnabled()) return false;
+        const juce::Component::SafePointer<RackView> safe(&rack);
+        const juce::Component::SafePointer<juce::Component> key(&button);
+        const auto position = [safe, key]() -> juce::Rectangle<int> {
+            if (!safe || !key || !key->isShowing() || !safe->isParentOf(key)) return {};
+            return safe->getLocalArea(key, key->getLocalBounds()).getIntersection(safe->getLocalBounds());
+        };
+        return FirstEffectTray::open(rack, position, false, true, last->state.name,
+            [safe, key, tail, version = revision, accept = std::move(accept)](FirstEffectTray::Choice choice)
+            {
+                if (!safe || !key || !key->isShowing() || !key->isEnabled() || !safe->isParentOf(key)
+                    || !safe->nodeCanvas || safe->graphRevision != version || safe->authoringFinished
+                    || juce::Component::getCurrentlyModalComponent() || safe->nodeCanvas->listeningTail() != tail) return;
+                if (choice.kind == FirstEffectTray::Kind::dismiss) return;
+                if (choice.kind == FirstEffectTray::Kind::find)
+                {
+                    const auto fader = draftListeningTarget(choice.request.isEmpty() ? choice.id : choice.request);
+                    if (fader.id.isEmpty() || fader.id != choice.id) return;
+                }
+                accept(std::move(choice));
+            });
+    }
+    void appendListeningBuiltin(const FirstEffectTray::Choice& selected)
+    {
+        const bool find = selected.kind == FirstEffectTray::Kind::find;
+        if (!find && selected.kind != FirstEffectTray::Kind::builtin) return;
+        const auto id = find ? juce::String("intuitive-voicing") : selected.id;
+        if (!listeningInsert(id)) return;
+        juce::Component::SafePointer<RackView> safe(&rack);
+        juce::String instance;
+        const auto error = insertBuiltin("OUTPUT", id, true, {}, &instance);
+        if (!safe) return;
+        if (error.isNotEmpty()) { safe->notice = patchError(error); safe->repaint(); return; }
+        if (find)
+        {
+            MachinePicker::Choice choice;
+            choice.listeningControl = selected.id;
+            choice.listeningQuery = selected.request;
+            safe->revealListeningControl(instance, choice);
+        }
+    }
+    // An inline first effect and a library selection must insert on the same
+    // captured input edge. In particular, never open over a muted strip.
+    auto insertionAction(juce::String anchor, bool suggested, bool applyStarters, int requestedPort)
+    {
         juce::Component::SafePointer<RackView> safe(&rack); const auto version = revision;
-        const auto* strip = cabinet.deskProjection().strip(anchor);
-        const bool suggested = offerSuggestions && cabinet.isGuidedEffectsRack() && strip && !strip->complex;
-        const auto* card = cabinet.card(anchor);
-        const auto caption = anchor == "OUTPUT" ? juce::String("OUTPUT")
-            : strip ? laneAt(rack, endpoint(anchor).lane).name : card ? card->state.name : endpoint(anchor).displayName;
-        juce::String previous; int inputPort = 0;
-        if (!stereoInput(anchor, previous, inputPort, requestedPort)) return;
-        const auto* upstream = cabinet.card(previous);
-        const auto preceding = previous == "INPUT" ? juce::String("INPUT")
-            : upstream ? upstream->state.name : endpoint(previous).displayName;
-        // Identify the one real edge being split, not a global serial path
-        // or an insertion owner inferred from the current selection.
-        const auto destination = anchor == "OUTPUT" ? juce::String::fromUTF8("主输出") : caption;
-        auto context = preceding + juce::String::fromUTF8(" → [新效果] → ") + caption;
-        if (suggested)
-            context = juce::String::fromUTF8("添加到 ") + destination + juce::String::fromUTF8(" · ") + context;
-        const auto portLabel = endpoint(anchor).inputPorts > 1
-            ? juce::String::fromUTF8(" / 输入 ") + juce::String(inputPort + 1) : juce::String();
-        context += portLabel;
-        rack.showMachinePicker(context, true, [safe, anchor, version, suggested, applyStarters, requestedPort](MachinePicker::Choice choice)
+        return [safe, anchor, version, suggested, applyStarters, requestedPort](MachinePicker::Choice choice)
         {
             if (!safe || safe->machineEditor || !safe->nodeCanvas || !safe->nodeCanvas->ready() || safe->graphRevision != version) return;
             const bool apply = applyStarters && choice.applyAfterInsert;
@@ -1435,7 +1536,38 @@ public:
                     }
                 }
             }
-        }, true, std::move(cancelled));
+        };
+    }
+    void showInsertMenu(const juce::String& anchor, bool offerSuggestions = false, std::function<void()> cancelled = {},
+        bool applyStarters = false, bool startInSuggestions = true, int requestedPort = -1,
+        const juce::String& initialSearch = {})
+    {
+        if (!ready()) return;
+        if (freeStorage() == -3) { rack.notice = juce::String::fromUTF8("机器机位已满。"); rack.repaint(); return; }
+        if (!canInsertAt(anchor, requestedPort)) return;
+        const auto* strip = cabinet.deskProjection().strip(anchor);
+        const bool suggested = offerSuggestions && cabinet.isGuidedEffectsRack() && strip && !strip->complex;
+        const auto* card = cabinet.card(anchor);
+        const auto caption = anchor == "OUTPUT" ? juce::String("OUTPUT")
+            : strip ? laneAt(rack, endpoint(anchor).lane).name : card ? card->state.name : endpoint(anchor).displayName;
+        juce::String previous; int inputPort = 0;
+        if (!stereoInput(anchor, previous, inputPort, requestedPort)) return;
+        const auto* upstream = cabinet.card(previous);
+        const auto preceding = previous == "INPUT" ? juce::String("INPUT")
+            : upstream ? upstream->state.name : endpoint(previous).displayName;
+        // Identify the one real edge being split, not a global serial path
+        // or an insertion owner inferred from the current selection.
+        const auto destination = anchor == "OUTPUT" ? juce::String::fromUTF8("主输出")
+            : suggested && card ? card->deskFaceName() : caption;
+        auto context = preceding + juce::String::fromUTF8(" → [新效果] → ") + caption;
+        if (suggested)
+            context = (previous == "INPUT" ? juce::String::fromUTF8("输入") : preceding)
+                + juce::String::fromUTF8(" → [新效果] → ") + destination;
+        const auto portLabel = endpoint(anchor).inputPorts > 1
+            ? juce::String::fromUTF8(" / 输入 ") + juce::String(inputPort + 1) : juce::String();
+        context += portLabel;
+        rack.showMachinePicker(context, true, insertionAction(anchor, suggested, applyStarters, requestedPort),
+            true, std::move(cancelled));
         if (rack.machinePicker)
         {
             const bool nodeCommonEffects = !cabinet.isMixerView() && offerSuggestions && startInSuggestions;
@@ -1697,7 +1829,16 @@ public:
         {
             if (!ready()) return;
             auto& canvas = *safe->nodeCanvas;
-            canvas.showInsertMenu(anchor, true, {}, false, !canvas.cabinet.showsStarterEffects());
+            auto* slot = anchor == "OUTPUT" && safe->focusedPanel && canvas.cabinet.showsDirectSignalPath()
+                && !canvas.cabinet.showsStarterEffects() ? canvas.cabinet.findChildWithID("cabinet-add-insert") : nullptr;
+            if (slot && canvas.offerListeningAppend(*slot, [safe](const FirstEffectTray::Choice& choice)
+                {
+                    if (!safe || safe->machineEditor || !safe->nodeCanvas) return;
+                    if (choice.kind == FirstEffectTray::Kind::library)
+                        safe->nodeCanvas->showInsertMenu("OUTPUT", true, {}, false, false, -1, choice.request);
+                    else safe->nodeCanvas->appendListeningBuiltin(choice);
+                })) return;
+            canvas.showInsertMenu(anchor, true, {}, false, !canvas.cabinet.hasInlineEffectChoices());
         };
         cabinet.actions.searchInsert = [safe, ready](const juce::String& anchor, const juce::String& query)
         {
@@ -1712,6 +1853,40 @@ public:
             if (!ready() || safe->machineEditor || !safe->nodeCanvas->cabinet.showsStarterEffects()) return;
             const auto error = safe->nodeCanvas->insertBuiltin("OUTPUT", id, true, opening);
             if (error.isNotEmpty()) { safe->notice = patchError(error); safe->repaint(); }
+        };
+        cabinet.actions.addListening = [safe, ready](const juce::String& anchor, const ListeningStart::Option& target)
+        {
+            if (!ready() || safe->machineEditor) return;
+            auto& canvas = *safe->nodeCanvas;
+            if (canvas.cabinet.selectedMixerChannel() != anchor || !canvas.canInsertAt(anchor)) return;
+            const auto fader = draftListeningTarget(target.request.isEmpty() ? target.id : target.request);
+            if (fader.id.isEmpty() || fader.id != target.id) return;
+            if (anchor == "OUTPUT")
+            {
+                if (!canvas.cabinet.showsStarterEffects() || !canvas.cabinet.listeningStack()) return;
+                canvas.appendListeningBuiltin({FirstEffectTray::Kind::find, target.id, target.request});
+                return;
+            }
+            if (!canvas.cabinet.showsChannelStarters()) return;
+            // A named listening control explicitly asks to open the neutral
+            // fader. Regular effect suggestions still leave mute in reach.
+            MachinePicker::Choice choice;
+            choice.builtin = "intuitive-voicing";
+            choice.listeningControl = fader.id;
+            choice.listeningQuery = target.request;
+            canvas.insertionAction(anchor, false, false, -1)(std::move(choice));
+        };
+        cabinet.actions.addChannelStarter = [safe, ready](const juce::String& anchor, const char* id,
+                                                         std::optional<MachineOpeningPointer> opening)
+        {
+            if (!ready() || safe->machineEditor) return;
+            auto& canvas = *safe->nodeCanvas;
+            if (!canvas.cabinet.showsChannelStarters() || canvas.cabinet.selectedMixerChannel() != anchor
+                || !canvas.canInsertAt(anchor)) return;
+            MachinePicker::Choice choice;
+            choice.builtin = id;
+            choice.opening = opening;
+            canvas.insertionAction(anchor, true, false, -1)(std::move(choice));
         };
         cabinet.actions.canInsert = [safe, ready](const juce::String& anchor, int port)
         { return ready() && safe->nodeCanvas->canInsertAt(anchor, port); };
@@ -1823,7 +1998,7 @@ public:
             { return (value.isInt() || value.isInt64() || value.isDouble()) && std::isfinite(double(value)) && double(value) >= 0 && double(value) <= 16384; };
             if (position.isObject() && validCoordinate(position["x"]) && validCoordinate(position["y"]))
             { card.positioned = true; card.position = {int(position["x"]), int(position["y"])}; }
-            card.detail = juce::String::fromUTF8("草稿机器；保存并返回后使用这套参数和实际插线。此页不播放声音。");
+            card.detail = juce::String::fromUTF8(rack.liveAuthoringDraft ? "草稿，尚未应用到当前机架。" : "草稿，尚未播放。");
             if (e.id == ProcessGraph::inputMachineId)
             { card.name = "INPUT"; card.gainAvailable = true; card.gainDb = rack.engine.sourceGainDb; card.controlPrefix = "authoring-input"; }
             else if (e.slot >= 0)
@@ -1859,6 +2034,7 @@ public:
             {
                 const auto& lane = laneAt(rack, e.lane);
                 card.gainAvailable = true; card.gainDb = lane.gainDb; card.muteAvailable = true; card.mute = lane.mute;
+                card.quietMaster = e.id == ProcessGraph::outputMachineId && quietMasterReset(presentation);
                 card.panAvailable = e.lane >= 0; card.pan = lane.pan; card.soloAvailable = e.lane >= 0; card.solo = lane.solo;
                 card.name = e.id == ProcessGraph::outputMachineId ? juce::String("OUTPUT") : lane.name;
                 card.removable = e.lane >= 0; card.controlPrefix = "authoring-lane-" + juce::String(e.lane);
@@ -1932,6 +2108,7 @@ class MachineEditorPanel final : public juce::Component, private juce::Component
                                  private juce::FocusChangeListener, private juce::KeyListener, private juce::AsyncUpdater
 {
 public:
+    static constexpr int splitMinimumHeight = 480;
     MachineEditorPanel(juce::AudioProcessor& p, const juce::String& format, const juce::String& identity,
                        std::function<void()> onClose, hifi::MachineFinish finish)
         : processor(p), material(finish)
@@ -1943,11 +2120,10 @@ public:
             if (!editor) editor = new juce::GenericAudioProcessorEditor(p);
             nativeEditor = editor; content.reset(editor);
         }
-        // These owned fixed faceplates have a stable natural size. Capture it
-        // before fitting; responsive or vendor editor resizes must not feed
-        // back into the drawer split.
+        // Keep a shallow natural drawer even when the instrument expands
+        // to fill a focused bay. Resizing must never feed back into the split.
         if (dynamic_cast<Builtin*>(&p) && dynamic_cast<BuiltinEditor*>(content.get()))
-            compactNaturalSize = {content->getWidth(), content->getHeight()};
+            compactNaturalSize = NativeEditorViewport::minimumOwnedEditorSize(*content);
         editorBoard.addAndMakeVisible(*content);
         content->addComponentListener(this);
         viewport.setViewedComponent(&editorBoard, false);
@@ -1972,7 +2148,17 @@ public:
         machineChoice.setTooltip(juce::String::fromUTF8("直接打开同一机架的另一台机器；参数保留。尚未应用的曲线会先请求确认。"));
         machineChoice.setWantsKeyboardFocus(true);
         machineChoice.addItem(identity, 1); machineChoice.setSelectedId(1, juce::dontSendNotification);
+        addChildComponent(effectKeys);
+        addChildComponent(effectPower);
+        effectPower.setComponentID("draft-effect-power");
+        effectPower.setWantsKeyboardFocus(true);
+        effectPower.screenGlyph = effectPower.effectSwitch = effectPower.draftSwitch = true;
         addAndMakeVisible(machineChoice);
+        effectKeys.onSelect = [this](int id)
+        {
+            if (machineChoice.isShowing() && machineChoice.isEnabled() && machineChoice.isItemEnabled(id))
+                machineChoice.setSelectedId(id, juce::sendNotificationSync);
+        };
         addChildComponent(machineName);
         machineName.setComponentID("machine-current-name");
         machineName.setText(identity, juce::dontSendNotification);
@@ -1987,7 +2173,7 @@ public:
         previousMachine.setTitle(juce::String::fromUTF8("上一台机器")); nextMachine.setTitle(juce::String::fromUTF8("下一台机器"));
         previousMachine.onClick = [this] { stepMachine(-1); };
         nextMachine.onClick = [this] { stepMachine(1); };
-        for (auto* header : std::initializer_list<juce::Component*>{&machineChoice, &previousMachine, &nextMachine, &append, &expand, &close})
+        for (auto* header : std::initializer_list<juce::Component*>{&machineChoice, &previousMachine, &nextMachine, &effectKeys, &effectPower, &append, &expand, &close})
             header->addKeyListener(this);
         refreshLatencyCaption();
         refreshMachineNavigation();
@@ -2007,23 +2193,26 @@ public:
         viewport.setViewedComponent(nullptr, false);
     }
     juce::Component* controlTextContent() const noexcept { return content.get(); }
+
+    // These are the same children, keyboard listeners and native editor.
+    // The unused part of the top row stays transparent to clicks and paint.
+    juce::Rectangle<int> sharedRow;
+    bool sharesHeader() const noexcept { return !sharedRow.isEmpty(); }
+    bool hitTest(int x, int y) override
+    {
+        return !sharesHeader() || y >= sharedBayTop || sharedRow.contains(x, y);
+    }
     void setEditorCoveredByConsent(bool covered) { viewport.setVisible(!covered); }
     void paint(juce::Graphics& g) override
     {
-        if (!shell.isValid() || shell.getWidth() != getWidth() * 2 || shell.getHeight() != getHeight() * 2)
         {
-            shell = juce::Image(juce::Image::ARGB, juce::jmax(1, getWidth() * 2), juce::jmax(1, getHeight() * 2), true);
-            juce::Graphics surface(shell); surface.addTransform(juce::AffineTransform::scale(2.0f));
-            hifi::machineShell(surface, getLocalBounds(), material, float(editorBayTop - 4));
-            if (sideRack && !compactNaturalSize.isOrigin())
+            juce::Graphics::ScopedSaveState saved(g);
+            if (sharesHeader()) g.excludeClipRegion(getLocalBounds().withHeight(sharedBayTop));
+            shell.paint(g, getLocalBounds(), material, [this](juce::Graphics& surface)
             {
-                const auto bay = viewport.getBounds().withTrimmedTop(compactNaturalSize.y + 12).withTrimmedBottom(12);
-                if (bay.getHeight() >= 110)
-                    hifi::smokedInterior(surface, bay.withSizeKeepingCentre(compactNaturalSize.x, bay.getHeight()),
-                        {768.f, 905.f}, .48f, .78f);
-            }
+                hifi::machineShell(surface, getLocalBounds(), material, float(editorBayTop - 4));
+            });
         }
-        g.drawImage(shell, 0, 0, getWidth(), getHeight(), 0, 0, shell.getWidth(), shell.getHeight());
         if (sideRack)
         {
             const auto rail = getLocalBounds().withWidth(slotRailWidth).reduced(8, 6).withBottom(append.getBottom() + 6);
@@ -2063,10 +2252,12 @@ public:
         // Keep the way out on the same side as the live panel, leaving
         // the editor viewport and native child window exactly where they are.
         const int inset = sideRack ? 14 : 48;
-        const bool narrow = editorWidth < 760, browse = previousMachine.isVisible();
-        auto row = juce::Rectangle<int>(left + inset, 6, juce::jmax(1, editorWidth - inset - 24), 32);
-        close.setBounds(row.removeFromLeft(narrow ? 84 : 100));
-        row.removeFromLeft(8);
+        const bool narrow = (sharesHeader() ? sharedRow.getWidth() : editorWidth) < 760, browse = machineChoice.isVisible();
+        auto row = sharesHeader() ? sharedRow
+            : juce::Rectangle<int>(left + inset, 6, juce::jmax(1, editorWidth - inset - 24), 32);
+        const bool compactKeys = sharesHeader() && focusFace && sharedRow.getWidth() < 650;
+        close.setBounds(row.removeFromLeft(compactKeys ? 66 : narrow ? 84 : 100));
+        row.removeFromLeft(compactKeys ? 6 : 8);
         if (expand.isVisible())
         {
             expand.setBounds(row.removeFromRight(narrow ? 86 : 108));
@@ -2075,16 +2266,27 @@ public:
         if (sideRack) append.setBounds(14, rackSlots.getBottom() + 8, slotRailWidth - 28, 34);
         else
         {
-            append.setBounds(row.removeFromRight(narrow ? 104 : 136));
-            row.removeFromRight(8);
+            append.setBounds(row.removeFromRight(compactKeys ? 82 : narrow ? 104 : 136));
+            row.removeFromRight(10);
+        }
+        const bool power = focusFace && !sideRack && effectPower.onClick && row.getWidth() >= (browse ? 298 : 232);
+        effectPower.setVisible(power);
+        if (power)
+        {
+            effectPower.setBounds(row.removeFromRight(compactKeys ? 50 : 60));
+            row.removeFromRight(4);
         }
         headerLatencyBounds = {};
-        if (!sideRack && latencyCaption.isNotEmpty() && row.getWidth() >= 410 + (browse ? 76 : 0))
+        if (!sharesHeader() && !sideRack && latencyCaption.isNotEmpty() && row.getWidth() >= 410 + (browse ? 76 : 0))
         {
             headerLatencyBounds = row.removeFromRight(178);
             row.removeFromRight(6);
         }
-        if (browse)
+        row = effectKeys.place(row, machineChoice, browse && sharesHeader() && focusFace);
+        const bool arrows = browse && !effectKeys.isVisible();
+        previousMachine.setVisible(arrows);
+        nextMachine.setVisible(arrows);
+        if (arrows)
         {
             previousMachine.setBounds(row.removeFromLeft(32));
             row.removeFromLeft(6);
@@ -2093,7 +2295,13 @@ public:
         }
         machineChoice.setBounds(row);
         machineName.setBounds(row);
-        viewport.setBounds(getLocalBounds().withTrimmedLeft(left).reduced(12, 6).withTrimmedTop(editorBayTop - 6));
+        viewport.setBounds(getLocalBounds().withTrimmedLeft(left).reduced(12, 6).withTop(sharesHeader() ? sharedBayTop : editorBayTop));
+        if (fitShortFace()) return;
+        if (scaledFace)
+        {
+            content->setTransform({});
+            scaledFace = false;
+        }
         NativeEditorViewport::fitOwnedEditor(*content, {viewport.getWidth(), viewport.getHeight()}, viewport.getScrollBarThickness());
         const int availableWidth = viewport.getWidth()
             - (content->getHeight() > viewport.getHeight() ? viewport.getScrollBarThickness() : 0);
@@ -2103,6 +2311,99 @@ public:
     juce::AudioProcessor& processor;
 private:
     friend class RackView;
+    // Only YourRack processors own these faceplates. A VST/CLAP editor can
+    // contain its own HWNDs and must keep its native coordinate system.
+    bool fitShortFace()
+    {
+        if (!shortHost || !dynamic_cast<EffectBase*>(&processor)
+            || (!scaledFace && !content->getTransform().isIdentity())) return false;
+        auto minimum = NativeEditorViewport::minimumOwnedEditorSize(*content);
+        const bool fixed = minimum.isOrigin();
+        if (fixed) minimum = {content->getWidth(), content->getHeight()};
+        const int w = viewport.getWidth(), h = viewport.getHeight(), bar = viewport.getScrollBarThickness();
+        if (w <= bar || h <= bar || minimum.x < 1 || minimum.y < 1) return false;
+        if (minimum.x <= w && minimum.y <= h)
+        {
+            if (!fixed || !focusFace) return false;
+            // Centre and scale a fixed, first-party panel as one instrument;
+            // JUCE transforms pointer coordinates as well as the vectors.
+            const float scale = juce::jmin(1.45f, float(w) / minimum.x, float(h) / minimum.y);
+            editorBoard.setSize(w, h);
+            content->setTopLeftPosition(0, 0);
+            content->setTransform(juce::AffineTransform::scale(scale)
+                .translated((w - scale * minimum.x) * .5f, (h - scale * minimum.y) * .5f));
+            if (!scaledFace) viewport.setViewPosition(0, 0);
+            scaledFace = true;
+            return true;
+        }
+
+        // Prefer the whole instrument. On very shallow displays preserve the
+        // graph and readable controls first, with the lower row a scroll away.
+        const double legible = juce::jlimit(.52, .60, double(w - bar) / minimum.x);
+        const double zoom = juce::jmax(legible, juce::jmin(double(w) / minimum.x, double(h) / minimum.y));
+        const auto pixels = [zoom](int length) { return int(std::ceil(zoom * length - 1.e-5)); };
+        const bool vertical = pixels(minimum.y) > h - (pixels(minimum.x) > w ? bar : 0);
+        const int usable = w - (vertical ? bar : 0);
+        if (!fixed)
+        {
+            const int width = juce::jlimit(minimum.x, minimum.x * 2, int(std::floor(usable / zoom)));
+            const int height = juce::jmax(minimum.y, int(std::floor((h - (pixels(width) > usable ? bar : 0)) / zoom)));
+            content->setSize(width, height);
+        }
+        const int width = pixels(content->getWidth());
+        editorBoard.setSize(juce::jmax(usable, width), pixels(content->getHeight()));
+        content->setTopLeftPosition(0, 0);
+        content->setTransform(juce::AffineTransform::scale(float(zoom)).translated(float((editorBoard.getWidth() - width) / 2), 0));
+        if (!scaledFace) viewport.setViewPosition(0, 0);
+        scaledFace = true;
+        return true;
+    }
+    struct EffectTitle { juce::String endpoint, caption; };
+    std::vector<EffectTitle> effectTitles;
+    juce::String currentName, currentPath, currentTitle;
+
+    static juce::String withPower(const juce::String& caption, bool off)
+    {
+        return off ? caption + juce::String::fromUTF8("  ·  已关闭") : caption;
+    }
+
+    void displayCurrentEffect(bool off)
+    {
+        const auto path = off ? juce::String::fromUTF8("已关闭 · ") + currentPath : currentPath;
+        hifi::setMachineReadout(machineChoice, currentName, path);
+        hifi::setMachineReadout(machineName, currentName, path);
+        machineName.setTitle(withPower(currentTitle, off));
+        effectPower.setToggleState(off, juce::dontSendNotification);
+        const auto action = juce::String::fromUTF8(off ? "开启 " : "关闭 ") + currentName;
+        effectPower.setTitle(action);
+        effectPower.setButtonText(action);
+        effectPower.setTooltip(action + juce::String::fromUTF8("。只改草稿，保留参数和顺序。"));
+    }
+
+    void refreshEffectPower(const juce::String& endpoint, bool off)
+    {
+        for (const auto& row : slotRows)
+            if (row->getComponentID() == endpoint) row->setBypassed(off);
+        for (size_t n = 0; n < effectTitles.size(); ++n)
+        {
+            const auto& item = effectTitles[n];
+            if (item.endpoint != endpoint) continue;
+            const auto id = int(n + 1);
+            const bool selected = machineChoice.getSelectedId() == id;
+            machineChoice.changeItemText(id, withPower(item.caption, off));
+            // JUCE changes the menu entry, but the label still carries its
+            // previous text. Synchronise it before asking for the selected id.
+            if (selected)
+            {
+                machineChoice.setSelectedId(id, juce::dontSendNotification);
+                displayCurrentEffect(off);
+            }
+            effectKeys.setBypassed(id, off, machineChoice);
+            refreshMachineNavigation(false);
+            break;
+        }
+    }
+
     struct RackSlotRow final : juce::Component
     {
         RackSlotRow(const juce::String& label, bool current, bool editable)
@@ -2195,6 +2496,11 @@ private:
         rackSlots.setDescription(latencyCaption);
         machineChoice.setDescription(latencyCaption);
         machineName.setDescription(latencyCaption);
+        if (sharesHeader())
+        {
+            if (auto* owner = getParentComponent()) owner->repaint(0, owner->getHeight()-22, owner->getWidth(), 22);
+            return;
+        }
         if (hadCaption != latencyCaption.isNotEmpty()) { resized(); repaint(); }
         else if (sideRack) repaint(0, 35, slotRailWidth, 24);
         else if (!headerLatencyBounds.isEmpty()) repaint(headerLatencyBounds);
@@ -2205,7 +2511,6 @@ private:
         sideRack = visible;
         if (visible) refreshLatencyCaption();
         revealCurrentSlotOnLayout = visible;
-        shell = {};
         rackSlots.setVisible(visible);
         refreshMachineNavigation(false);
         repaint();
@@ -2215,6 +2520,7 @@ private:
         if (key.getModifiers().getRawFlags() != 0 || !isEnabled() || !close.isEnabled()
             || juce::Component::getCurrentlyModalComponent()) return false;
         const bool header = origin == &machineChoice || origin == &previousMachine || origin == &nextMachine
+            || origin == &effectPower || origin == &effectKeys || effectKeys.isParentOf(origin)
             || origin == &append || origin == &expand || origin == &close;
         const bool slotControl = sideRack && rackSlots.isParentOf(origin);
         if ((header || slotControl) && NativeEditorViewport::pageVertically(viewport, key)) return true;
@@ -2263,7 +2569,7 @@ private:
         const bool browse = !sideRack && machineChoice.getNumItems() > 1;
         machineName.setVisible(!browse);
         machineChoice.setVisible(browse);
-        for (auto* button : {&previousMachine, &nextMachine}) button->setVisible(browse);
+        for (auto* button : {&previousMachine, &nextMachine}) button->setVisible(browse && !effectKeys.isVisible());
         const auto previous = adjacentMachine(-1), next = adjacentMachine(1);
         previousMachine.setEnabled(previous >= 0); nextMachine.setEnabled(next >= 0);
         previousMachine.setTooltip(previous >= 0 ? juce::String::fromUTF8("上一台：") + machineChoice.getItemText(previous) : juce::String::fromUTF8("已是第一台机器"));
@@ -2272,7 +2578,7 @@ private:
     }
     void refreshExpansionButton(bool canExpand)
     {
-        const bool visible = panelExpanded || canExpand;
+        const bool visible = !shortHost && (panelExpanded || canExpand);
         const bool layoutChanged = expand.isVisible() != visible;
         expand.setVisible(visible);
         expand.setToggleState(panelExpanded, juce::dontSendNotification);
@@ -2352,13 +2658,15 @@ private:
         else if (target.getBottom() > visible.getBottom()) position.y = target.getBottom() - visible.getHeight();
         viewport.setViewPosition(position);
     }
+    EffectOrderKeys effectKeys;
+    SignalCabinet::Card::FocusButton effectPower;
     juce::ComboBox machineChoice;
     juce::Label machineName;
     juce::TextButton previousMachine{juce::String::fromUTF8("‹")}, nextMachine{juce::String::fromUTF8("›")};
     const hifi::MachineFinish material;
     // The outer title plate ends at the recessed bay, above the plugin face.
-    static constexpr int editorBayTop = 42;
-    juce::Image shell;
+    static constexpr int editorBayTop = 42, sharedBayTop = 48;
+    EditorFaceCache<hifi::MachineFinish> shell;
     juce::AudioProcessorEditor* nativeEditor = nullptr;
     std::unique_ptr<juce::Component> content;
     juce::Component editorBoard;
@@ -2380,6 +2688,7 @@ private:
     juce::Rectangle<int> sideRackArea;
     std::function<void()> reflowOwner;
     bool layingOutEditor = false;
+    bool shortHost = false, scaledFace = false, focusFace = false;
     // Presentation only; replacement editors inherit this flag, never DSP state.
     bool panelExpanded = false;
     std::optional<ExpansionView> expansionView;
@@ -2587,7 +2896,7 @@ RackView::RackView(bool isolatedAuthoring, bool rememberLibrary)
     setOpaque(true);
     setLookAndFeel(&skin);
     setSize(1440, 940);
-    engine.renameSession("Clean start");
+    engine.renameSession(juce::String::fromUTF8("我的效果架"));
     sessionTitle.setText(engine.sessionTitle(), juce::dontSendNotification);
     sessionTitle.setEditable(false, true, false);
     sessionTitle.setColour(juce::Label::textColourId, ink);
@@ -2647,7 +2956,7 @@ RackView::RackView(bool isolatedAuthoring, bool rememberLibrary)
     button(*this, undoStructure, [this] { if (canRedoRouting()) redoLastRoutingEdit(); else undoLastStructureEdit(); });
     undoStructure.setVisible(isolated);
     undoStructure.setEnabled(false);
-    undoStructure.setTooltip(juce::String::fromUTF8("撤销最近一次接线或编排：Ctrl＋Z（macOS：⌘Z）。试调刚添加的效果后，仍可撤销添加。接线可用 Ctrl＋Shift＋Z（⌘⇧Z）重做，保留随后调好的音色和音量。保存并返回后采用。"));
+    undoStructure.setTooltip(juce::String::fromUTF8("撤销接线或编排 Ctrl＋Z（⌘Z）。重做 Ctrl＋Shift＋Z（⌘⇧Z）。重做时保留随后调整的音色和音量。"));
     button(*this, importPlugin, [this] { showImportMenu(); });
     importPlugin.setTooltip(juce::String::fromUTF8("导入插件文件／包，或在文件夹中查找插件。逐个扫描。"));
     button(*this, scanResultsButton, [this] { showImportResults(); });
@@ -2690,8 +2999,8 @@ RackView::RackView(bool isolatedAuthoring, bool rememberLibrary)
         hifi::installSignalMeter(cabinetGain);
         cabinetGain.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
         cabinetGain.setRange(-60, 18, .1); cabinetGain.setTextBoxStyle(juce::Slider::TextBoxRight, false, 82, 24);
-        cabinetGain.setTextValueSuffix(" dB"); cabinetGain.setDoubleClickReturnValue(true, 0); configureGainText(cabinetGain);
-        cabinetGain.setTooltip(juce::String::fromUTF8("草稿主增益；保存并应用这份配置后生效。"));
+        cabinetGain.setTextValueSuffix(" dB"); configureGainText(cabinetGain);
+        cabinetGain.setTooltip(juce::String::fromUTF8("草稿主音量，不影响当前播放。"));
         cabinetGain.onValueChange = [this]
         { if (!authoringFinished && !authoringBusy()) { clearStructureUndo(true); engine.master.gainDb = float(cabinetGain.getValue()); } };
         addAndMakeVisible(cabinetGain);
@@ -2869,7 +3178,8 @@ void RackView::paint(juce::Graphics &g)
             else
             {
                 hifi::rackFace(plate, {14, 12, w - 28, 55}, hifi::RackRole::header);
-                brand::drawWordmark(plate, {28, 18, 180, 38});
+                brand::drawWordmark(plate, unifiedAuthoringRail(w) && w < 980 ? juce::Rectangle<int>(24, 22, 120, 30)
+                                                                  : juce::Rectangle<int>(28, 18, 180, 38));
             }
         });
         if (!folded && !shared)
@@ -2886,12 +3196,26 @@ void RackView::paint(juce::Graphics &g)
             hifi::screenText(g, juce::String::fromUTF8(status), {w - 212, h - 21, 192, 16},
                 11.f, engine.protection ? hifi::muted : hifi::copper, juce::Justification::centredRight);
         }
-        const auto header = authoringHeader(w, externalWorkspaceNavigation, shared, scanBusy);
-        hifi::screenText(g, authoringListeningState(engine.running, liveAuthoringDraft, header.listening.getWidth() < 100),
-            header.listening, 14.f, ink, juce::Justification::centredRight);
+        const bool joined = machineEditor && machineEditor->sharesHeader() && machineEditor->isVisible();
+        const auto header = authoringHeader(w, externalWorkspaceNavigation, shared, scanBusy, joined ? h : 0);
+        if (joined && machineEditor->latencyCaption.isNotEmpty())
+            hifi::screenText(g, machineEditor->latencyCaption, {w-416, h-21, 194, 16},
+                12.f, hifi::ink, juce::Justification::centredRight);
+        const bool daily = focusedPanel && externalWorkspaceNavigation && !engine.running && !liveAuthoringDraft;
+        const auto badge = !joined && daily && !undoStructure.isVisible() ? header.undo
+            : joined && daily && !undoStructure.isVisible() ? header.listening.getUnion(header.undo) : header.listening;
+        const auto state = daily && badge.getWidth() < 100 ? juce::String::fromUTF8("草稿")
+            : authoringListeningState(engine.running, liveAuthoringDraft, badge.getWidth() < 100);
+        hifi::screenText(g, state, badge, 14.f, daily ? hifi::muted : ink, juce::Justification::centredRight);
+        // The saved/draft indicator and the return key already explain
+        // the ordinary case. Never elide a warning, failure or edit result.
+        const bool routine = !engine.running && !liveAuthoringDraft && (notice == juce::String::fromUTF8("编辑中")
+            || notice == draftNextStep(true) || notice == draftNextStep(false)
+                || notice == juce::String::fromUTF8("草稿已更新。") + draftNextStep(true)
+                || notice == juce::String::fromUTF8("草稿已更新。") + draftNextStep(false));
         if (notice.contains(juce::String::fromUTF8("声音可能变大")))
             hifi::screenLabel(g, notice, header.message, 13, orange);
-        else label(g, notice, header.message, externalWorkspaceNavigation ? 10.f : 11.f, muted);
+        else if (!routine) label(g, notice, header.message, externalWorkspaceNavigation ? 10.f : 12.f, muted);
         if (externalWorkspaceNavigation)
         {
             // The parent already supplies the brand and workspace tabs. Keep
@@ -2899,6 +3223,7 @@ void RackView::paint(juce::Graphics &g)
             if (folded) return;
             if (shared)
             {
+            if (header.showProtectionLabel)
                 hifi::screenText(g,juce::String::fromUTF8("输出保护"),{protect.getX()-65,12,60,30},12.f,muted);
                 return;
             }
@@ -3142,6 +3467,15 @@ bool RackView::confirmCurveDraftDiscard(std::function<void(uint64_t, uint64_t)> 
         if (auto* keep = safe->authoringConsent->getButton(0)) keep->grabKeyboardFocus();
     return false;
 }
+juce::String RackView::draftActionHint() const
+{
+    // The host chooses the actual primary action. Saving a preset alone
+    // never replaces the sound in a playing rack.
+    if (!isolated) return {};
+    return juce::String::fromUTF8("点「") + save.getButtonText()
+         + juce::String::fromUTF8(liveAuthoringDraft ? "」更新当前机架。" : "」保留修改。");
+}
+
 bool RackView::showingStarterPreview() const noexcept
 {
     return liveAuthoringDraft && machineEditor && !roomDesigner && starterPreviewMachine.isNotEmpty()
@@ -3323,6 +3657,8 @@ void RackView::serviceWorkspaceRequest()
     const bool chooseParallelEffect = std::exchange(initialParallelEffect, false);
     const auto initialChannel = std::exchange(initialMixerChannel, juce::String());
     const auto starterEffect = std::exchange(initialStarterEffect, juce::String());
+    const auto firstChoice = std::exchange(firstListeningChoice, juce::String());
+    const auto predecessor = std::exchange(afterListeningInsert, juce::String());
     const auto voicing = std::exchange(initialVoicingControl, juce::String());
     const auto phrase = std::exchange(initialVoicingPhrase, juce::String());
     const auto insertSearch = std::exchange(initialInsertSearch, juce::String());
@@ -3437,7 +3773,7 @@ void RackView::serviceWorkspaceRequest()
         }
         return;
     }
-    if (chooseFirstEffect && nodeCanvas && (liveAuthoringDraft || voicing.isNotEmpty() || !nodeCanvas->cabinet.showsStarterEffects()) && getPeer()
+    if (chooseFirstEffect && nodeCanvas && (liveAuthoringDraft || voicing.isNotEmpty() || firstChoice.isNotEmpty() || !nodeCanvas->cabinet.showsStarterEffects()) && getPeer()
         && IsWindowVisible(static_cast<HWND>(getPeer()->getNativeHandle())))
     {
         const auto& cabinet = nodeCanvas->cabinet;
@@ -3445,6 +3781,57 @@ void RackView::serviceWorkspaceRequest()
         const bool insert = cabinet.selectedMixerChannel() == target && cabinet.hasGuidedRackInsertionTarget();
         if (chooseParallelEffect || insert)
         {
+            if (!liveAuthoringDraft && firstChoice.isNotEmpty())
+            {
+                // The user chose on the home face. Recheck the loaded draft
+                // before inserting anything; a stale file may now have a route.
+                if (!focusedPanel || !mixer || chooseParallelEffect || !insert || target != "OUTPUT") return;
+                if (predecessor.isEmpty())
+                {
+                    if (!cabinet.isStereoPassThrough()) return;
+                }
+                else
+                {
+                    const auto path = cabinet.selectedRackInsertPath();
+                    if (!cabinet.showsDirectSignalPath() || path.size() < 3 || path.front() != "INPUT"
+                        || path.back() != target || path[path.size() - 2] != predecessor)
+                    {
+                        notice = juce::String::fromUTF8("效果顺序已改变。请重新选择添加位置。");
+                        repaint();
+                        return;
+                    }
+                }
+                if (firstChoice == "library")
+                {
+                    const auto generation = machinePickerGeneration + 1;
+                    nodeCanvas->showInsertMenu(target, true, [safe = juce::Component::SafePointer<RackView>(this), generation]
+                    {
+                        // A cancelled catalogue belongs to the listening face.
+                        // Only the original unchanged draft can be released.
+                        if (!safe || safe->machinePickerGeneration != generation || safe->workspaceRequestPending
+                            || !safe->getPeer() || !IsWindowVisible(static_cast<HWND>(safe->getPeer()->getNativeHandle()))) return;
+                        if (auto back = safe->onReturnToSystem) back();
+                    }, false, false, -1, insertSearch);
+                    return;
+                }
+                if (!listeningInsert(firstChoice)) return;
+                juce::String instance;
+                if (nodeCanvas->insertBuiltin(target, firstChoice, true, {}, &instance).isEmpty())
+                {
+                    resized();
+                    if (firstChoice == "intuitive-voicing" && voicing.isNotEmpty() && predecessor.isNotEmpty())
+                    {
+                        MachinePicker::Choice choice;
+                        choice.listeningControl = voicing;
+                        choice.listeningQuery = phrase;
+                        revealListeningControl(instance, choice);
+                    }
+                    return;
+                }
+                notice = juce::String::fromUTF8("未能添加效果。请在效果架重试。");
+                repaint();
+                return;
+            }
             if (!liveAuthoringDraft && mixer && !chooseParallelEffect && voicing.isNotEmpty()
                 && target == "OUTPUT" && cabinet.isStereoPassThrough())
             {
@@ -3582,7 +3969,7 @@ void RackView::showMachineReplacement(int lane, int slot, bool offerVariants, st
     const bool guided = liveAuthoringDraft && bool(cancelled);
     const auto levelNote = replacementLevelNote(original);
     const auto detail = levelNote.isNotEmpty() ? levelNote : juce::String::fromUTF8("保留接线、输出微调和旁通，新效果使用自身设置");
-    const auto context = guided ? detail + juce::String::fromUTF8("  ·  应用修改后生效")
+    const auto context = guided ? detail + juce::String::fromUTF8("  ·  点「") + save.getButtonText() + juce::String::fromUTF8("」后生效")
         : juce::String::fromUTF8("更换 ") + target + juce::String::fromUTF8("  ·  ") + detail;
     showMachinePicker(context, true,
         [safe, lane, slot, revision, id](MachinePicker::Choice choice)
@@ -3661,6 +4048,7 @@ juce::String RackView::adoptCurveEdit(int lane, int slot, uint64_t revision, uin
     };
     if (!targetValid()) return juce::String::fromUTF8("编辑目标已改变；曲线未应用。");
     const int selectedPoint = editor->selectedCurvePoint();
+    const bool detailView = editor->isDetailView();
     bool adopted = false;
     try
     {
@@ -3709,7 +4097,7 @@ juce::String RackView::adoptCurveEdit(int lane, int slot, uint64_t revision, uin
         mutateGraphImpl([&] { laneAt(*this, lane).slots[size_t(slot)] = std::move(candidate); adopted = true; }, editor);
         if (!adopted) return juce::String::fromUTF8("机柜忙碌，未应用曲线。");
         const auto undoWarning = canUndoStructure() ? juce::String() : " " + notice;
-        notice = juce::String::fromUTF8("曲线已应用到草稿；保存并返回后使用，接线与混合设置保留。") + undoWarning;
+        notice = juce::String::fromUTF8("曲线已写入草稿，接线和混音设置保留。") + draftActionHint() + undoWarning;
         editSlot(lane, slot, true, {}, returnToSystem);
         // curve/id may alias the old editor/slot for direct callers. Only the
         // adopted processor and value-owned context remain valid after commit.
@@ -3717,7 +4105,10 @@ juce::String RackView::adoptCurveEdit(int lane, int slot, uint64_t revision, uin
             && machineEditor && machineEditorId == appliedId && &machineEditor->processor == target)
             if (auto* replacement = dynamic_cast<GraphicEqEditor*>(machineEditor->nativeEditor);
                 replacement && replacement->draftPhase() == mode)
+            {
                 replacement->restoreCurvePointSelection(selectedPoint);
+                replacement->setDetailView(detailView);
+            }
         return {};
     }
     catch (...)
@@ -3828,7 +4219,7 @@ bool RackView::adoptMachineReplacement(int lane, int slot, uint64_t revision, co
             ? "搁架相位已切换，频率、增益、Q 和接线保留。"
             : "机器已更换，接线、位置、输出微调和旁通保留，新机使用自身设置。");
         if (levelNote.isNotEmpty()) message = levelNote + juce::String::fromUTF8("。");
-        else message += juce::String::fromUTF8(liveAuthoringDraft ? "点「应用修改」试听。" : "保存并返回后使用。");
+        else message += draftActionHint();
         notice = canUndoStructure() ? message : message + " " + notice;
         repaint(); return true;
     }
@@ -3876,9 +4267,7 @@ void RackView::toggleSlotBypass(int lane, int slot, uint64_t revision)
     value.bypass = !value.bypass;
     for (auto& strip : strips) if (strip->index == lane && size_t(slot) < strip->inserts.size())
         strip->inserts[size_t(slot)]->bypass.setToggleState(value.bypass, juce::dontSendNotification);
-    if (machineEditor)
-        for (const auto& row : machineEditor->slotRows)
-            if (row->getComponentID() == value.instanceId) row->setBypassed(value.bypass);
+    if (machineEditor) machineEditor->refreshEffectPower(value.instanceId, value.bypass);
     if (nodeCanvas) nodeCanvas->refresh();
 }
 void RackView::addBuiltinToLane(int lane, const juce::String& id, uint64_t revision)
@@ -3986,16 +4375,18 @@ bool RackView::protectionInHeader() const
     // Preserve the full protection control and the channel nameplates when
     // the embedded workspace is too short for a dedicated bottom rail.
     return isolated && externalWorkspaceNavigation && authoringNodesVisible && nodeCanvas
-        && nodeCanvas->cabinet.isMixerView() && !foldsOutputProtection() && !machineEditor && !roomDesigner
-        && !scanBusy && getWidth()>=900 && getHeight()<48+SignalCabinet::minimumMixerHeight+40;
+        && !foldsOutputProtection() && !roomDesigner && !scanBusy && getWidth() >= 640
+        && getHeight() < (machineEditor ? MachineEditorPanel::splitMinimumHeight
+                                      : 48 + (nodeCanvas->cabinet.isMixerView() ? SignalCabinet::minimumMixerHeight : 250) + 40);
 }
 juce::Rectangle<int> RackView::authoringCabinetBounds(bool keepProtectionRail) const
 {
     const int bottom = !keepProtectionRail && foldsOutputProtection() ? 22 : !keepProtectionRail && protectionInHeader() ? 4
         : externalWorkspaceNavigation ? 40 : 98;
+    const int top = standaloneCabinetTop(getWidth());
     return externalWorkspaceNavigation
-        ? juce::Rectangle<int>(12, 48, getWidth() - 24, juce::jmax(250, getHeight() - 48 - bottom))
-        : juce::Rectangle<int>(18, 108, getWidth() - 36, juce::jmax(250, getHeight() - 108 - bottom));
+        ? juce::Rectangle<int>(12, 48, getWidth() - 24, juce::jmax(1, getHeight() - 48 - bottom))
+        : juce::Rectangle<int>(18, top, getWidth() - 36, juce::jmax(250, getHeight() - top - bottom));
 }
 void RackView::resized()
 {
@@ -4019,35 +4410,48 @@ void RackView::resized()
     cabinetGain.setEnabled(!authoringFinished && !authoringBusy());
     cabinetMute.setEnabled(!authoringFinished && !authoringBusy());
     const int w = getWidth(), h = getHeight();
-    sessionTitle.setBounds(286, 23, juce::jmax(80, w - (isolated ? 660 : 770)), 32);
-    start.setBounds(w - 450, 24, 156, 40);
-    settings.setBounds(w - 280, 24, 108, 40);
-    load.setBounds(w - 160, 24, 58, 40);
-    save.setBounds(w - 92, 24, 64, 40);
-    if (isolated) { save.setBounds(w - 230, 24, 202, 40); settings.setBounds(w - 340, 24, 96, 40); }
-    search.setBounds(22, 180, 210, 36);
-    importPlugin.setBounds(22, 228, 210, 34);
-    scanResultsButton.setBounds(22, 270, 210, 26);
-    pluginList.setBounds(18, 306, 218, juce::jmax(20, h - 586));
-    addBus.setBounds(w - 179, 143, 151, 32);
-    undoStructure.setBounds(w - 310, 143, 119, 32);
-    protect.setBounds(w - 224, h - 64, 196, 31);
+    if (!isolated)
+    {
+        sessionTitle.setBounds(286, 23, juce::jmax(80, w - 770), 32);
+        start.setBounds(w - 450, 24, 156, 40);
+        settings.setBounds(w - 280, 24, 108, 40);
+        load.setBounds(w - 160, 24, 58, 40);
+        save.setBounds(w - 92, 24, 64, 40);
+        search.setBounds(22, 180, 210, 36);
+        importPlugin.setBounds(22, 228, 210, 34);
+        scanResultsButton.setBounds(22, 270, 210, 26);
+        pluginList.setBounds(18, 306, 218, juce::jmax(20, h - 586));
+        addBus.setBounds(w - 179, 143, 151, 32);
+        undoStructure.setBounds(w - 310, 143, 119, 32);
+        protect.setBounds(w - 224, h - 64, 196, 31);
+    }
     if (isolated)
     {
         juce::Component* drawerContent = roomDesigner ? static_cast<juce::Component*>(roomDesigner.get()) : machineEditor.get();
         const bool shared = protectionInHeader();
-        sessionTitle.setBounds(authoringHeader(w, externalWorkspaceNavigation, shared, scanBusy).title);
-        settings.setBounds(w - 310, 24, 96, 38); save.setBounds(w - 202, 24, 176, 38);
-        rackMenu.setBounds(w - 310, 24, 96, 38);
+        const bool joined = w >= 844 && focusedPanel && externalWorkspaceNavigation && machineEditor
+            && !roomDesigner && !scanBusy && !liveAuthoringDraft && !engine.running
+            && !sessionTitle.isBeingEdited() && foldsOutputProtection() && nodeCanvas->cabinet.isMixerView();
+        const auto header = authoringHeader(w, externalWorkspaceNavigation, shared, scanBusy, joined ? h : 0);
+        sessionTitle.setVisible(!joined);
+        if (!joined && sessionTitle.getBounds() != header.title) sessionTitle.setBounds(header.title);
+        const bool unified = externalWorkspaceNavigation || unifiedAuthoringRail(w);
+        settings.setBounds(w - 310, 24, 96, 38);
+        save.setBounds(unified ? header.save : juce::Rectangle<int>(w - 202, 24, 176, 38));
+        rackMenu.setButtonText(juce::String::fromUTF8(joined ? "•••" : "操作  ▾"));
+        rackMenu.setBounds(unified ? header.menu : juce::Rectangle<int>(w - 310, 24, 96, 38));
         rackMenu.setVisible(true); rackMenu.setEnabled(!authoringFinished && !roomDesigner);
         settings.setVisible(false);
         search.setVisible(false); pluginList.setVisible(false);
-        importPlugin.setBounds(w - 470, 24, 146, 38); scanResultsButton.setBounds(w - 146, 76, 120, 24);
+        if (!externalWorkspaceNavigation)
+            importPlugin.setBounds(unified && scanBusy ? header.sharedControl : juce::Rectangle<int>(w - 470, 24, 146, 38));
+        scanResultsButton.setBounds(w - 146, 76, 120, 24);
         // Import belongs to the machine library. Keep an explicit Stop control
         // during an active scan, and the existing result action in the menu.
         importPlugin.setVisible(scanBusy); scanResultsButton.setVisible(false);
         nodesTab.setVisible(false); mixTab.setVisible(false); fitNodes.setVisible(false);
-        addBus.setVisible(false); undoStructure.setBounds(18, 72, 112, 29);
+        addBus.setVisible(false);
+        undoStructure.setBounds(unified ? header.undo : juce::Rectangle<int>(18, 72, 112, 29));
         protect.setBounds(w - 224, h - 69, 196, 36);
         cabinetMute.setBounds(w - 320, h - 69, 84, 36);
         cabinetGain.setBounds(w - 530, h - 85, 196, 68);
@@ -4058,10 +4462,8 @@ void RackView::resized()
         protect.setVisible(!foldsOutputProtection());
         if (externalWorkspaceNavigation)
         {
-            undoStructure.setBounds(w - 464, 12, 104, 32);
-            rackMenu.setBounds(w - 352, 12, 96, 32); save.setBounds(w - 244, 12, 224, 32);
-            importPlugin.setBounds(w - 616, 12, 140, 32);
-            if (shared) protect.setBounds(w - 660, 12, 184, 30);
+            importPlugin.setBounds(header.sharedControl);
+            if (shared) protect.setBounds(header.sharedControl);
             else protect.setBounds(w - 216, h - 37, 196, 30);
             cabinetMute.setBounds(w - 314, h - 39, 84, 30);
             cabinetGain.setBounds(w - 520, h - 47, 196, 44);
@@ -4093,9 +4495,20 @@ void RackView::resized()
                 && nodeViewport.getViewArea().contains(nodeCanvas->getLocalArea(&desk,desk.mixerWiringBounds()));
             desk.wiringToolsInHeader = inHeader;
         }
-        const int logicalHeight = mixerCabinet
-            ? juce::jmax(nodeCanvas->cabinet.minimumMixerContentHeight(), cabinetBody.getHeight()) : cabinetBody.getHeight();
-        const int logicalWidth = cabinetBody.getWidth() - (logicalHeight > cabinetBody.getHeight() ? nodeViewport.getScrollBarThickness() : 0);
+        // A short child window must not cover the output protection controls.
+        // Keep any overflow inside the scrollable surface, never below the host.
+        // The everyday rack needs 52 px of chassis and 220 px for both
+        // faders and their peak units. The centre list scrolls independently.
+        // Preserve the larger canvas for patching and drawer navigation.
+        constexpr int compactDeskHeight = 52 + 220;
+        const bool compactDesk = externalWorkspaceNavigation && !drawerContent && mixerCabinet
+            && nodeCanvas->cabinet.hasSimpleMixerPresentation() && cabinetBody.getWidth() >= 600;
+        const int logicalHeight = juce::jmax(cabinetBody.getHeight(), compactDesk ? compactDeskHeight : mixerCabinet
+            ? nodeCanvas->cabinet.minimumMixerContentHeight() : SignalCabinet::minimumNodeHeight);
+        const float deskScale = compactDesk ? juce::jlimit(.625f, 1.f, float(cabinetBody.getHeight()) / compactDeskHeight) : 1.f;
+        const bool scrollDesk = juce::roundToInt(deskScale * logicalHeight) > cabinetBody.getHeight();
+        const int visibleWidth = cabinetBody.getWidth() - (scrollDesk ? nodeViewport.getScrollBarThickness() : 0);
+        const int logicalWidth = juce::jmax(1, int(std::floor(visibleWidth / deskScale)));
         nodeViewport.setVisible(true); machineDivider.setVisible(drawerContent != nullptr);
         viewport.setVisible(!authoringNodesVisible && !drawerContent); masterViewport.setVisible(!authoringNodesVisible && !drawerContent);
         if (machineEditor) machineEditor->setVisible(!roomDesigner);
@@ -4172,9 +4585,26 @@ void RackView::resized()
             }
             const auto normalDrawer = MachineDrawerLayout::in(cabinetBody, contextHeight, preferredEditorHeight);
             bool showSideRack = false;
+            // Do not spend a short native editing bay on a second, read-only
+            // copy of the signal path. Closing the panel restores that cabinet.
+            const bool focus = focusedPanel && mixerCabinet && nodeCanvas->cabinet.hasSimpleMixerPresentation();
+            const bool wholeBay = externalWorkspaceNavigation && machineEditor && !roomDesigner
+                && (focus || getHeight() < MachineEditorPanel::splitMinimumHeight);
             if (machineEditor && !roomDesigner)
             {
-                const bool sideRackAllowed = mixerCabinet && externalWorkspaceNavigation
+                machineEditor->shortHost = wholeBay;
+                machineEditor->focusFace = wholeBay && focus;
+                const bool compact = machineEditor->focusFace && !liveAuthoringDraft;
+                const bool direct = machineEditor->returnsToSystem && !compact;
+                const auto back = juce::String::fromUTF8(direct ? "返回系统" : compact ? "效果架" : "收起面板");
+                if (machineEditor->close.getButtonText() != back)
+                {
+                    machineEditor->close.setButtonText(back);
+                    machineEditor->close.setTooltip(juce::String::fromUTF8(direct ? "返回系统，保留未保存的调音。"
+                        : compact ? "收起调音面板，查看效果顺序。已调整的参数会保留。"
+                        : "收起当前面板，保留已调整的参数。"));
+                }
+                const bool sideRackAllowed = !wholeBay && mixerCabinet && externalWorkspaceNavigation
                     && nodeCanvas->cabinet.hasSimpleMixerPresentation() && !machineEditor->panelExpanded;
                 machineEditor->sideRackArea = sideRackAllowed ? cabinetBody : juce::Rectangle<int>{};
                 showSideRack = sideRackAllowed && machineEditor->fitsSideRack(cabinetBody);
@@ -4184,8 +4614,8 @@ void RackView::resized()
                 machineEditor->refreshExpansionButton(canGrow);
                 machineEditor->setSideRack(showSideRack);
             }
-            nodeViewport.setVisible(!showSideRack);
-            machineDivider.setVisible(!showSideRack);
+            nodeViewport.setVisible(!showSideRack && !wholeBay);
+            machineDivider.setVisible(!showSideRack && !wholeBay);
             // Leave the user's automatic/manual split untouched so Restore is exact.
             const auto drawer = machineEditor && !roomDesigner && machineEditor->panelExpanded
                 ? MachineDrawerLayout::in(cabinetBody, 64, preferredEditorHeight) : normalDrawer;
@@ -4212,7 +4642,9 @@ void RackView::resized()
                 else nodeViewport.setViewPosition(nodeViewport.getViewPositionX(), previousTop);
             }
             machineDivider.setBounds(drawer.divider);
-            drawerContent->setBounds(showSideRack ? cabinetBody : drawer.editor);
+            if (machineEditor)
+                machineEditor->sharedRow = joined ? header.title.translated(-cabinetBody.getX(), 0) : juce::Rectangle<int>();
+            drawerContent->setBounds(joined ? cabinetBody.withTop(0) : showSideRack || wholeBay ? cabinetBody : drawer.editor);
             if (nodeViewport.contextViewChanged) nodeViewport.contextViewChanged();
             if (nodeCanvas && !mixerCabinet && machineEditor && !roomDesigner
                 && (opened || changedPresentation || (!nodeCanvas->cabinet.contextCameraWasAdjusted()
@@ -4226,14 +4658,14 @@ void RackView::resized()
             if (machineEditor && machineEditor->openingFence.isVisible()) machineEditor->openingFence.toFront(false);
             return;
         }
-        nodeViewport.setScrollBarsShown(logicalHeight > cabinetBody.getHeight(), false); nodeViewport.setBounds(cabinetBody);
+        nodeViewport.setScrollBarsShown(scrollDesk, false); nodeViewport.setBounds(cabinetBody);
         if (nodeCanvas)
         {
             const bool unchanged = nodeCanvas->getWidth()==logicalWidth && nodeCanvas->getHeight()==logicalHeight;
             nodeCanvas->setSize(logicalWidth,logicalHeight);
             auto& desk = nodeCanvas->cabinet;
             if (unchanged && wiringPlacementChanged) desk.resized();
-            nodeCanvas->setTransform(juce::AffineTransform());
+            nodeCanvas->setTransform(juce::AffineTransform::scale(deskScale));
             if (keepJacksInView)
                 SignalCabinet::revealMixerItem(nodeViewport,nodeCanvas->getLocalArea(&desk,desk.mixerWiringBounds()),true);
         }
@@ -4275,6 +4707,11 @@ void RackView::rebuild()
         viewport.setVisible(false); masterViewport.setVisible(false);
         addBus.setEnabled(engine.lanes.size() < Engine::maxLanes);
         if (nodeCanvas) nodeCanvas->rebuild();
+        const bool quiet = quietMasterReset(engine.presentation());
+        setMasterReset(cabinetGain, quiet);
+        cabinetGain.setTooltip(juce::String::fromUTF8(quiet
+            ? "草稿主音量，双击回到 −30 dB。不会改变当前播放。"
+            : "草稿主音量，双击回到 0 dB。不会改变当前播放。"));
         cabinetGain.setValue(engine.master.gainDb, juce::dontSendNotification);
         cabinetMute.setToggleState(engine.master.mute, juce::dontSendNotification);
         resized(); repaint(); return;
@@ -4482,7 +4919,7 @@ juce::var RackView::finishAuthoring(juce::String& error, bool saveChanges)
 bool RackView::refuseUnappliedCurveDraftChange()
 {
     if (!hasUnappliedCurveDraft()) return false;
-    notice = juce::String::fromUTF8("曲线草稿未应用。请先点「应用曲线」，或点「恢复已应用曲线」放弃修改，再调整编排。");
+    notice = juce::String::fromUTF8("曲线草稿未应用。点「应用曲线」保留修改，或点「还原曲线」放弃修改，再调整编排。");
     repaint(); return true;
 }
 void RackView::mutateGraph(const std::function<void()> &change)
@@ -4572,7 +5009,7 @@ void RackView::mutateGraphImpl(const std::function<void()>& change, const Graphi
     }
     else if (isolated)
         notice = liveAuthoringDraft
-            ? juce::String::fromUTF8("草稿已更新。点「") + save.getButtonText() + juce::String::fromUTF8("」切换机架。")
+            ? juce::String::fromUTF8("草稿已更新。") + draftActionHint()
             : juce::String::fromUTF8("草稿已更新。") + draftNextStep(externalWorkspaceNavigation);
     else notice = "Routing updated. Engine is stopped.";
     if (isolated && captureError.isNotEmpty())
@@ -4603,6 +5040,13 @@ void RackView::refreshStructureUndoControl()
         : structureUndo && structureUndo->insertedChannel.isNotEmpty() ? "撤销添加通道"
         : structureUndo && structureUndo->insertedSlot.isNotEmpty() ? "撤销添加" : "撤销编排"));
     undoStructure.setEnabled(canUndoStructure() || canRedoRouting());
+    const bool daily = focusedPanel && externalWorkspaceNavigation && !liveAuthoringDraft && !engine.running;
+    const bool visible = isolated && (!daily || structureUndo || routingUndo);
+    if (undoStructure.isVisible() != visible)
+    {
+        undoStructure.setVisible(visible);
+        repaint(0, 0, getWidth(), 48);
+    }
 }
 juce::Component* RackView::foreignEditorContent() const noexcept
 {
@@ -5045,7 +5489,7 @@ void RackView::showAddMenu(int lane)
     if (isolated)
     {
         juce::Component::SafePointer<RackView> safe(this);
-        showMachinePicker(juce::String::fromUTF8("新机器 · 装入后连接插孔"), true,
+        showMachinePicker(juce::String::fromUTF8("新节点 · 添加后需接线"), true,
             [safe, lane, revision](MachinePicker::Choice choice)
             {
                 if (!safe || safe->graphRevision != revision || !safe->validCreationLane(lane)) return;
@@ -5179,6 +5623,9 @@ void RackView::showMachinePicker(const juce::String& context, bool includeIr,
     juce::Component::SafePointer<juce::Component> previousFocus(juce::Component::getCurrentlyFocusedComponent());
     auto complete = [safe, previousFocus, generation, revision, selected, cancelled, context, includeIr, includeEq](MachinePicker::Choice choice, bool importing)
     {
+        if (!safe || safe->machinePickerGeneration != generation || !safe->machinePicker) return;
+        // A click or cancellation takes precedence over an already queued directory result.
+        safe->machinePicker->cancelLocalFileSearch();
         // A row/button must return before its owner and ListBox model are destroyed.
         juce::MessageManager::callAsync([safe, previousFocus, generation, revision, selected, cancelled, choice, importing, context, includeIr, includeEq]
         {
@@ -5206,14 +5653,81 @@ void RackView::showMachinePicker(const juce::String& context, bool includeIr,
     };
     machinePicker = std::make_unique<MachinePicker>(juce::String::fromUTF8("效果库"), context, std::move(choices));
     machinePicker->setDescription(context);
-    machinePicker->setActionCaption(juce::String::fromUTF8(includeIr ? "创建机器" : "串联插入"));
+    machinePicker->setActionCaption(juce::String::fromUTF8(includeIr ? "添加节点" : "串联插入"));
     machinePicker->onChoose = [complete](MachinePicker::Choice choice) { complete(std::move(choice), false); };
     machinePicker->onCancel = [complete] { complete({}, false); };
     machinePicker->onImport = [complete] { complete({}, true); };
+    machinePicker->enableLocalFileSearch([safe, generation, revision, context, includeIr, selected, includeEq, cancelled](LocalPluginFiles result)
+    {
+        if (!safe || safe->machinePickerGeneration != generation || !safe->machinePicker
+            || safe->graphRevision != revision || safe->authoringFinished || safe->machineEditor) return;
+        auto back = safe->capturePluginImportReturn(context, includeIr, selected, includeEq, cancelled);
+        safe->showLocalPluginFiles(std::move(result), std::move(back));
+    });
     machinePicker->enableEqPhaseChoices(processingRate);
     addAndMakeVisible(*machinePicker); machinePicker->setBounds(getLocalBounds()); machinePicker->toFront(false);
     if (isShowing()) machinePicker->search.grabKeyboardFocus();
 }
+void RackView::showLocalPluginFiles(LocalPluginFiles result, PluginImportReturn back)
+{
+    if (!machinePicker || authoringFinished || scanBusy || pluginImportPending || !back) return;
+    const auto query = machinePicker->search.getText();
+    const auto generation = ++machinePickerGeneration, revision = graphRevision;
+    std::vector<MachinePicker::Choice> choices;
+    choices.reserve(result.files.size());
+    for (const auto& file : result.files)
+    {
+        // A display-only filename, never a catalogue entry or an insert request.
+        MachinePicker::Choice item;
+        item.name = file.getFileNameWithoutExtension();
+        const auto folder = file.getParentDirectory().getFileName();
+        item.keywords = file.getFileName() + " " + folder;
+        item.credit = file.getFileExtension().substring(1).toUpperCase();
+        item.purpose = folder.equalsIgnoreCase(item.credit) ? file.getFileName()
+            : juce::String::fromUTF8("文件夹 · ") + folder;
+        item.plugin.fileOrIdentifier = file.getFullPathName();
+        choices.push_back(std::move(item));
+    }
+    juce::Component::SafePointer<RackView> safe(this);
+    const auto finish = [safe, generation, revision, back](juce::String path, bool other)
+    {
+        juce::MessageManager::callAsync([safe, generation, revision, back, path, other]
+        {
+            if (!safe || safe->machinePickerGeneration != generation || !safe->machinePicker
+                || !safe->machinePicker->isLocalFileList()) return;
+            const auto* current = safe->machinePicker->selectedChoice();
+            if (path.isNotEmpty() && (!current || current->plugin.fileOrIdentifier != path)) return;
+            safe->machinePicker.reset();
+            safe->resized(); safe->repaint();
+            if (safe->authoringFinished || safe->authoringBusy() || safe->machineEditor) return;
+            if (safe->graphRevision != revision || (path.isEmpty() && !other)) { back({}, {}); return; }
+            safe->pluginImportReturn = [safe, generation, back](const juce::Array<PluginRecord>& records, const juce::String& summary)
+            {
+                if (safe && safe->machinePickerGeneration == generation) back(records, summary);
+            };
+            if (other) { safe->showImportMenu(true); return; }
+            const juce::File file(path);
+            if (!localPluginPath(file) || !file.exists())
+            {
+                safe->returnAfterPluginImport({}, juce::String::fromUTF8("文件位置已变化，请重新查找插件。"));
+                return;
+            }
+            safe->startScan(file);
+        });
+    };
+    const auto description = juce::String::fromUTF8(result.limited
+        ? "仅显示部分文件 · 其他位置可手动选择"
+        : "按文件名查找 · 仅在导入时检查所选插件");
+    machinePicker = std::make_unique<MachinePicker>(juce::String::fromUTF8("本机插件"), description, std::move(choices));
+    machinePicker->setDescription(description);
+    machinePicker->onChoose = [finish](MachinePicker::Choice file) { finish(file.plugin.fileOrIdentifier, false); };
+    machinePicker->onCancel = [finish] { finish({}, false); };
+    machinePicker->onImport = [finish] { finish({}, true); };
+    machinePicker->useLocalFileList(query);
+    addAndMakeVisible(*machinePicker); machinePicker->setBounds(getLocalBounds()); machinePicker->toFront(false);
+    if (isShowing()) machinePicker->search.grabKeyboardFocus();
+}
+
 void RackView::showHeadphoneProfiles(const juce::String& context, std::function<void(MachinePicker::Choice)> selected,
     const juce::String& previousQuery, const juce::String& previousCaption, PluginImportReturn back)
 {
@@ -5251,7 +5765,7 @@ void RackView::showHeadphoneProfiles(const juce::String& context, std::function<
     machinePicker = std::make_unique<MachinePicker>(juce::String::fromUTF8("耳机校正"),
         context + " · " + juce::String(int(headphoneProfiles().size()))
             + juce::String::fromUTF8(" 个精选型号 / 请核对耳垫与版本"), std::move(choices));
-    machinePicker->search.setTextToShowWhenEmpty(juce::String::fromUTF8("搜索耳机型号或测量来源…"), hifi::muted);
+    machinePicker->search.setHints({"搜索耳机型号或测量来源…", "搜索耳机型号", "搜耳机"});
     machinePicker->search.setTitle(juce::String::fromUTF8("搜索耳机校正"));
     const auto& profiles = headphoneProfiles();
     if (std::any_of(profiles.begin(), profiles.end(), [&](const auto& profile)
@@ -5302,6 +5816,7 @@ RackView::PluginImportReturn RackView::capturePluginImportReturn(const juce::Str
     const auto revision = graphRevision;
     const auto query = machinePicker->search.getText(), caption = machinePicker->actionCaption();
     const auto group = machinePicker->currentGroup();
+    const bool suggestions = machinePicker->isSuggestionPage();
     const auto suggestedTarget = machinePicker->suggestedTarget();
     const auto suggestion = machinePicker->suggestionAction();
     const auto* selectedChoice = machinePicker->selectedChoice();
@@ -5310,7 +5825,7 @@ RackView::PluginImportReturn RackView::capturePluginImportReturn(const juce::Str
     const auto scroll = machinePicker->list.getViewport()->getViewPosition();
     juce::Component::SafePointer<RackView> safe(this);
     return [safe, revision, context, includeIr, includeEq, selected, cancelled,
-        query, caption, group, suggestedTarget, suggestion, hadSelection, previousChoice, scroll, previousImports = machinePicker->recentImports()]
+        query, caption, group, suggestions, suggestedTarget, suggestion, hadSelection, previousChoice, scroll, previousImports = machinePicker->recentImports()]
         (const juce::Array<PluginRecord>& imported, const juce::String& summary)
     {
         if (!safe || safe->authoringFinished || safe->authoringBusy() || safe->machineEditor) return;
@@ -5320,8 +5835,8 @@ RackView::PluginImportReturn RackView::capturePluginImportReturn(const juce::Str
         if (!safe->machinePicker) return;
         auto& picker = *safe->machinePicker;
         picker.setActionCaption(caption);
-        picker.enableSuggestedEffects(suggestedTarget, false, suggestion);
-        picker.setGroup(imported.isEmpty() ? group : MachinePicker::Group::plugins);
+        picker.enableSuggestedEffects(suggestedTarget, suggestions && imported.isEmpty(), suggestion);
+        picker.setGroup(imported.isEmpty() ? (suggestions ? MachinePicker::Group::all : group) : MachinePicker::Group::plugins);
         picker.search.setText(imported.isEmpty() ? query : juce::String(), false);
         picker.search.onTextChange();
         if (imported.isEmpty())
@@ -5435,8 +5950,8 @@ juce::String RackView::adoptEqText(const juce::String& anchor, uint64_t revision
     {
         const auto undoWarning = canUndoStructure() ? juce::String() : " " + notice;
         notice = juce::String::fromUTF8(engine.lanes.size() - previousLaneCount == 2
-            ? "左右独立 EQ 已串联，现有调音保留。保存后可在系统输出试听。"
-            : "立体声 EQ 已串联，现有调音保留。保存后可在系统输出试听。") + undoWarning;
+            ? "左右独立 EQ 已串联，现有调音保留。"
+            : "立体声 EQ 已串联，现有调音保留。") + draftActionHint() + undoWarning;
         // The import appends one or two lanes without replacing old machines.
         // Select an actual new processor, including split L/R fragments, so
         // a long insert bank cannot hide the result behind its old scroll.
@@ -5538,11 +6053,13 @@ void RackView::editSlot(int lane, int sn, bool retainUndo, std::optional<Machine
             machineEditor->toFront(false); return;
         }
         const bool replacingEditor = bool(machineEditor);
+        const auto priorLight = machineEditor ? machineEditor->effectKeys.visibleLamp() : -1.f;
         const bool retainExpandedPanel = machineEditor && machineEditor->panelExpanded;
         const auto retainedExpansionView = machineEditor ? machineEditor->expansionView
             : std::optional<MachineEditorPanel::ExpansionView>{};
         const bool retainSlotFocus = machineEditor && machineEditor->rackSlots.hasKeyboardFocus(true);
-        const bool retainSelectorFocus = retainSlotFocus || (machineEditor && (machineEditor->machineChoice.hasKeyboardFocus(true)
+        const bool retainSelectorFocus = retainSlotFocus || (machineEditor && (machineEditor->effectKeys.hasKeyboardFocus(true)
+            || machineEditor->machineChoice.hasKeyboardFocus(true)
             || machineEditor->previousMachine.hasKeyboardFocus(true) || machineEditor->nextMachine.hasKeyboardFocus(true)));
         if (machineEditor) machineEditor.reset();
         // Only this stopped authoring owner prepares its selected IR instance.
@@ -5566,7 +6083,7 @@ void RackView::editSlot(int lane, int sn, bool retainUndo, std::optional<Machine
                 {
                     if (!safe || safe->authoringFinished || safe->authoringBusy() || safe->graphRevision != revision
                         || safe->machineEditorGeneration != generation || !safe->machineEditor) return;
-                    if (safe->machineEditor->returnsToSystem)
+                    if (safe->machineEditor->returnsToSystem && (!safe->machineEditor->focusFace || safe->liveAuthoringDraft))
                     {
                         // Parking keeps the editor and any local curve or text draft alive.
                         if (juce::Component::getCurrentlyModalComponent()) return;
@@ -5619,8 +6136,13 @@ void RackView::editSlot(int lane, int sn, bool retainUndo, std::optional<Machine
         struct Choice { int lane, slot; juce::String id; };
         std::vector<Choice> choices;
         auto& selector = machineEditor->machineChoice;
+        std::vector<EffectOrderKeys::Item> shortOrder;
+        const auto* output = nodeCanvas && focusedPanel && externalWorkspaceNavigation
+            ? nodeCanvas->cabinet.deskProjection().strip("OUTPUT") : nullptr;
+        bool complete = output && !output->complex && output->inserts.size() >= 2 && output->inserts.size() <= 4;
         selector.clear(juce::dontSendNotification);
         int selectedChoice = 0;
+        const auto* appendTarget = nodeCanvas ? nodeCanvas->cabinet.card(appendOwner) : nullptr;
         const auto append = [&](const SignalCabinet::MachineNavigationEntry& item)
         {
             if (!validSlot(item.lane, item.slot)) return;
@@ -5628,19 +6150,30 @@ void RackView::editSlot(int lane, int sn, bool retainUndo, std::optional<Machine
             if (entry.instanceId != item.id) return;
             choices.push_back({item.lane, item.slot, item.id});
             const int choice = int(choices.size());
-            selector.addItem(item.caption, choice); selector.setItemEnabled(choice, bool(entry.processor));
+            machineEditor->effectTitles.push_back({item.id, item.caption});
+            selector.addItem(MachineEditorPanel::withPower(item.caption, entry.bypass), choice);
+            selector.setItemEnabled(choice, bool(entry.processor));
+            complete = complete && entry.processor && shortOrder.size() < output->inserts.size()
+                && item.id == output->inserts[shortOrder.size()];
+            if (complete) shortOrder.push_back({choice, item.screenName, item.screenPath, entry.bypass});
             if (entry.instanceId == machineEditorId)
             {
                 selectedChoice = choice;
-                hifi::setMachineReadout(selector, item.screenName, item.screenPath);
-                hifi::setMachineReadout(machineEditor->machineName, item.screenName, item.screenPath);
-                machineEditor->machineName.setTitle(item.caption);
+                // Use the actual signal-path owner, even when the effect is
+                // stored on a different lane. Keep the saved title intact.
+                const bool mutedStrip = appendTarget && appendTarget->state.lane >= 0 && appendTarget->state.mute;
+                const auto mute = mutedStrip ? juce::String::fromUTF8(" · 静音") : juce::String();
+                machineEditor->currentName = item.screenName;
+                machineEditor->currentPath = item.screenPath + mute;
+                machineEditor->currentTitle = item.caption + mute;
+                machineEditor->displayCurrentEffect(entry.bypass);
             }
         };
         if (nodeCanvas) for (const auto& item : nodeCanvas->cabinet.machineNavigation()) append(item);
         else append({s.instanceId, s.liveDisplayName(), lane, sn});
         selector.setSelectedId(selectedChoice, juce::dontSendNotification);
         selector.setEnabled(choices.size() > 1);
+        if (complete && shortOrder.size() == output->inserts.size()) machineEditor->effectKeys.replace(shortOrder, priorLight);
         machineEditor->refreshMachineNavigation();
         const auto sourceId = machineEditorId;
         selector.onChange = [safe, choices = std::move(choices), selectedChoice, revision, generation, sourceId]
@@ -5654,9 +6187,18 @@ void RackView::editSlot(int lane, int sn, bool retainUndo, std::optional<Machine
             if(safe->graphRevision!=revision || safe->machineEditorId!=sourceId)return;
             if(auto action=safe->machineNavigationAction(choice.id))action();
         };
+        if (selectedChoice && focusedPanel && externalWorkspaceNavigation && !liveAuthoringDraft && !engine.running)
+            machineEditor->effectPower.onClick = [safe, revision, generation, lane, sn, sourceId]
+            {
+                if (!safe || !safe->machineEditor || !safe->authoringMixerView() || safe->roomDesigner
+                    || juce::Component::getCurrentlyModalComponent() || safe->machineEditorGeneration != generation
+                    || safe->machineEditorId != sourceId || !safe->machineEditor->effectPower.isShowing()
+                    || !safe->machineEditor->effectPower.isEnabled() || !safe->nodeActionReady(lane, sn, revision)
+                    || laneAt(*safe, lane).slots[size_t(sn)]->instanceId != sourceId) return;
+                safe->toggleSlotBypass(lane, sn, revision);
+            };
         machineEditor->append.setEnabled(canAppend);
-        const auto* appendTarget = nodeCanvas ? nodeCanvas->cabinet.card(appendOwner) : nullptr;
-        const auto appendName = appendOwner=="OUTPUT" ? juce::String("OUTPUT") : appendTarget ? appendTarget->state.name : juce::String::fromUTF8("当前通道");
+        const auto appendName = appendTarget ? appendTarget->deskFaceName() : juce::String::fromUTF8("当前通道");
         if (externalWorkspaceNavigation && nodeCanvas)
             if (const auto* rack = nodeCanvas->cabinet.deskProjection().strip(appendOwner);
                 rack && !rack->complex && rack->channels == 3)
@@ -5704,7 +6246,8 @@ void RackView::editSlot(int lane, int sn, bool retainUndo, std::optional<Machine
                         && safe->nodeCanvas->canInsertAt(appendOwner);
                 };
                 if(!admitted(revision,generation))return;
-                const auto continueAdding=[safe,admitted,sourceId,lane,sn,appendOwner](uint64_t revision,uint64_t generation)
+                const auto continueAdding=[safe,admitted,sourceId,lane,sn,appendOwner](uint64_t revision,uint64_t generation,
+                    const std::optional<FirstEffectTray::Choice>& choice)
                 {
                     if(!admitted(revision,generation))return;
                     safe->closeMachineEditor();
@@ -5715,6 +6258,11 @@ void RackView::editSlot(int lane, int sn, bool retainUndo, std::optional<Machine
                         || safe->authoringBusy() || safe->graphRevision!=revision
                         || safe->machineEditorGeneration!=generation+1 || safe->nodeCanvas->appendRackOwner(sourceId)!=appendOwner
                         || !safe->nodeCanvas->canInsertAt(appendOwner))return;
+                    if (choice && choice->kind != FirstEffectTray::Kind::library)
+                    {
+                        safe->nodeCanvas->appendListeningBuiltin(*choice);
+                        return;
+                    }
                     const bool mixerView = safe->authoringMixerView();
                     safe->nodeCanvas->showInsertMenu(appendOwner, true, [safe, sourceId, lane, sn, revision, generation, mixerView]
                     {
@@ -5726,9 +6274,21 @@ void RackView::editSlot(int lane, int sn, bool retainUndo, std::optional<Machine
                         safe->editSlot(lane, sn, true);
                         if (safe && safe->machineEditor && safe->machineEditorId == sourceId
                             && safe->machineEditor->append.isShowing()) safe->machineEditor->append.grabKeyboardFocus();
-                    });
+                    }, false, !choice, -1, choice ? choice->request : juce::String());
                 };
-                if(safe->confirmCurveDraftDiscard(continueAdding))continueAdding(revision,generation);
+                const auto select = [safe, admitted, continueAdding, revision, generation](std::optional<FirstEffectTray::Choice> choice)
+                {
+                    if (!admitted(revision, generation)) return;
+                    const auto commit = [continueAdding, choice](uint64_t version, uint64_t editor)
+                    { continueAdding(version, editor, choice); };
+                    if (safe->confirmCurveDraftDiscard(commit)) commit(revision, generation);
+                };
+                // Keep a built-in and all its uncommitted controls mounted until
+                // the listener picks something. Native vendor windows still
+                // close before displaying a picker that would overlap them.
+                if (appendOwner == "OUTPUT" && laneAt(*safe,lane).slots[size_t(sn)]->builtin.isNotEmpty()
+                    && safe->nodeCanvas->offerListeningAppend(safe->machineEditor->append, select)) return;
+                select(std::nullopt);
             });
         };
         if (auto* colour = dynamic_cast<ColorProcessor*>(s.processor.get()); colour && !engine.running
@@ -6180,17 +6740,27 @@ void RackView::import()
 }
 void RackView::setWorkspaceNavigationExternal(bool external)
 {
-    if (nodeCanvas) nodeCanvas->cabinet.setWorkspaceNavigationExternal(external);
+    if (nodeCanvas)
+    {
+        nodeCanvas->cabinet.setWorkspaceNavigationExternal(external);
+        // The rack action menu already owns parallel insertion here.
+        nodeCanvas->cabinet.setListeningStack(external && focusedPanel && !liveAuthoringDraft);
+    }
     if (externalWorkspaceNavigation == external) return;
     if (isolated && !liveAuthoringDraft)
     {
         if (notice == draftNextStep(externalWorkspaceNavigation)) notice = draftNextStep(external);
         save.setButtonText(juce::String::fromUTF8(external ? "保存并返回" : "保存并关闭"));
+        if (external && focusedPanel)
+            save.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff835331));
+        else save.removeColour(juce::TextButton::buttonColourId);
         save.setTooltip(juce::String::fromUTF8(external ? "保存调音和曲线修改，返回「系统输出」。快捷键 Ctrl+S。插件面板内的快捷键仍交给插件处理。"
             : "保存调音和曲线修改，关闭编辑器。快捷键 Ctrl+S。插件面板内的快捷键仍交给插件处理。"));
     }
     externalWorkspaceNavigation = external;
-    if (isolated) { resized(); repaint(); }
+    // A drawer also resizes inside the editor's temporary activity guard.
+    // Refresh the available command on a face change, not during that guard.
+    if (isolated) { refreshStructureUndoControl(); resized(); repaint(); }
 }
 void RackView::showRackMenu()
 {
@@ -6306,13 +6876,7 @@ void RackView::showImportMenu(bool resumeMenu)
     juce::PopupMenu menu;
     menu.addItem(1, juce::String::fromUTF8("选择插件文件 / 插件包…"));
     menu.addItem(2, juce::String::fromUTF8("查找其他文件夹…"));
-    const auto locations = windowsPluginLocations(
-        juce::SystemStats::getEnvironmentVariable("LOCALAPPDATA", {}),
-        juce::SystemStats::getEnvironmentVariable("APPDATA", {}),
-        juce::SystemStats::getEnvironmentVariable("COMMONPROGRAMFILES", {}),
-        juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory().getFullPathName(),
-        juce::SystemStats::getEnvironmentVariable("CLAP_PATH", {}),
-        juce::SystemStats::getEnvironmentVariable("LV2_PATH", {}));
+    const auto locations = installedPluginLocations();
     menu.addSeparator(); menu.addSectionHeader(juce::String::fromUTF8("常用安装目录"));
     for (const auto* format : {"VST3", "CLAP", "LV2"})
     {
@@ -6504,8 +7068,8 @@ void RackView::finishScans()
         notice = juce::String::fromUTF8("导入失败：") + scanItems.front().error;
     else
     {
-        notice = juce::String::fromUTF8("已导入 ") + juce::String(scanPluginCount) + juce::String::fromUTF8(" 个插件 · ")
-            + juce::String(scanFailureCount) + juce::String::fromUTF8(" 个文件未成功。");
+        notice = juce::String::fromUTF8("已导入 ") + juce::String(scanPluginCount) + juce::String::fromUTF8(" 个插件");
+        if (scanFailureCount) notice << juce::String::fromUTF8(" · ") << scanFailureCount << juce::String::fromUTF8(" 个文件未成功。");
         if (scanCancelled) notice += juce::String::fromUTF8(" 已停止，取消 ") + juce::String(scanCancelledCount) + juce::String::fromUTF8(" 项。");
         if (scanDuplicateCount > 0) notice += juce::String::fromUTF8(" 跳过 ") + juce::String(scanDuplicateCount) + juce::String::fromUTF8(" 个重复选择。");
     }
@@ -7565,17 +8129,21 @@ juce::var RackView::usabilityChecks(const juce::File& evidence)
         query("Bronze Fixture");
         check("exact same-name plugins still require an explicit choice",
             picker.getNumRows() == 2 && !picker.selectedChoice() && !picker.add.isEnabled() && chosen == 0);
-        bool starterTermsFound = true;
+        bool starterTermsFound = true, stableNames = true;
         for (const auto& effect : starterEffects)
         {
+            const juce::String id(effect.id);
+            stableNames &= juce::String::fromUTF8(effect.title) == listeningEffectName(id == "__curve_minimum__" ? "graphic-eq" : id);
             if (!initial.contains(effect.id)) continue;
-            for (const auto* phrase : {effect.title, effect.shortPurpose, effect.purpose})
+            for (const auto* phrase : {effect.title, effect.shortPurpose, effect.purpose, effect.searchAlias})
             {
+                if (!*phrase) continue;
                 query(juce::String::fromUTF8(phrase));
                 starterTermsFound &= identities().contains(effect.id);
             }
         }
-        check("the library finds each available starter by the wording on its card", starterTermsFound);
+        check("each starter keeps the same name when it joins the rack", stableNames);
+        check("the library finds each available starter by its card and previous description", starterTermsFound);
         const auto controlsFound=[&](const auto& controls,const juce::String& id)
         {
             for(const auto& control:controls)
@@ -8396,13 +8964,54 @@ juce::var RackView::usabilityChecks(const juce::File& evidence)
         check("discovery opens all machines with no implicit selection and visible category keys", total > 28
             && buttonFor(Group::all) && buttonFor(Group::all)->isVisible() && buttonFor(Group::all)->getToggleState()
             && !rack.machinePicker->selectedChoice() && !rack.machinePicker->add.isEnabled());
+        const auto wholeRows = [&]
+        {
+            const auto& rows = rack.machinePicker->list;
+            return rows.getHeight() % rows.getRowHeight() == 0 ? rows.getHeight() / rows.getRowHeight() : 0;
+        };
+        const auto anchors = [&]
+        {
+            auto& picker = *rack.machinePicker;
+            return std::array{picker.search.getBounds(), picker.cancel.getBounds(), picker.add.getBounds()};
+        };
+        const auto originalAnchors = anchors();
+        const int desktopRows = wholeRows();
+        rack.setSize(1280, 840);
+        check("the library exposes five complete effects on a laptop and expands in a taller window",
+            desktopRows >= 5 && wholeRows() >= 7 && rack.machinePicker->list.getBottom() < rack.machinePicker->purpose.getY());
+        rack.setSize(1040, 636);
+        auto& catalogue = *rack.machinePicker;
+        auto& viewport = *catalogue.list.getViewport();
+        viewport.setViewPosition(0, catalogue.list.getRowHeight() * 6 + 17);
+        const auto parked = viewport.getViewPosition();
+        query(juce::String::fromUTF8("声场宽度和纵深"));
+        const bool complete = catalogue.selectedChoice() && anchors() == originalAnchors;
+        catalogue.search.onEscapeKey();
+        const bool foundPlace = viewport.getViewPosition() == parked && parked.y > 0 && anchors() == originalAnchors;
+        catalogue.search.onReturnKey();
+        check("clearing an automatic result restores the previous row and fraction, without arming Enter",
+            complete && foundPlace && !catalogue.selectedChoice() && !catalogue.add.isEnabled() && !chosen);
+        const bool pluginPage = clickGroup(Group::plugins) && anchors() == originalAnchors && viewport.getViewPositionY() == 0;
+        const bool allAgain = clickGroup(Group::all) && anchors() == originalAnchors;
+        check("the full library remembers its own scroll after looking at a short category",
+            pluginPage && allAgain && viewport.getViewPosition() == parked && !chosen);
+        query("NO-CATALOGUE-RESULT-9347");
+        const bool noResult = !catalogue.getNumRows() && anchors() == originalAnchors;
+        query({});
+        check("an empty match keeps the main controls fixed and clearing it returns to the same place",
+            noResult && anchors() == originalAnchors && viewport.getViewPosition() == parked && !chosen);
+        viewport.setViewPosition(0, 0);
         rack.machinePicker->list.selectRow(0);
+        check("the row describes the audible change and the selection retains exact processor details",
+            rack.machinePicker->list.getModel()->getNameForRow(0).contains(juce::String::fromUTF8("按听感调节"))
+            && rack.machinePicker->purpose.getText().contains("48") && !chosen
+            && rack.screenshot(evidence.getChildFile("library-selected-1040x636.png")).isEmpty());
         check("common listening controls precede the technical tool list", rack.machinePicker->selectedChoice()
             && rack.machinePicker->selectedChoice()->builtin == "intuitive-voicing");
         juce::StringArray identities; bool partition = true;
         for (auto group : {Group::equalizer, Group::tone, Group::space, Group::dynamics, Group::tools, Group::plugins})
         {
-            partition &= clickGroup(group);
+            partition &= clickGroup(group) && anchors() == originalAnchors;
             for (int row = 0; row < rack.machinePicker->getNumRows(); ++row)
             {
                 rack.machinePicker->list.selectRow(row); const auto* choice = rack.machinePicker->selectedChoice();
@@ -8416,6 +9025,10 @@ juce::var RackView::usabilityChecks(const juce::File& evidence)
         check("providers stay in Plugins despite their own Equalizer category and retain distinct identities",
             rack.machinePicker->getNumRows() == 2 && rack.machinePicker->selectedChoice()
             && rack.machinePicker->selectedChoice()->plugin.nativeId == "two");
+        check("shared plugin names show the native id and category while fuller details retain the file",
+            rack.machinePicker->list.getModel()->getNameForRow(1).contains(juce::String::fromUTF8("ID two · Equalizer"))
+            && rack.machinePicker->purpose.getText().contains(provider.fileOrIdentifier)
+            && rack.screenshot(evidence.getChildFile("library-plugins-1040x636.png")).isEmpty());
         clickGroup(Group::tone); rack.machinePicker->list.selectRow(0); clickGroup(Group::all);
         check("category changes retain a still-visible selected machine", rack.machinePicker->selectedChoice()
             && rack.machinePicker->selectedChoice()->builtin == "intuitive-voicing");
@@ -8446,6 +9059,17 @@ juce::var RackView::usabilityChecks(const juce::File& evidence)
             && rack.machinePicker->getNumRows() == 2 && !rack.machinePicker->selectedChoice());
         clickGroup(Group::all);
         check("library software render at 1040x636", rack.screenshot(evidence.getChildFile("library-all-1040x636.png")).isEmpty());
+        query(juce::String::fromUTF8("声场宽度和纵深"));
+        check("search can recover the effect from its visible listening phrase without inserting it",
+            rack.machinePicker->getNumRows() == 1 && rack.machinePicker->selectedChoice()
+            && rack.machinePicker->selectedChoice()->builtin == "intuitive-voicing" && !chosen);
+        query(juce::String::fromUTF8("更细致地抑制低频共振"));
+        check("caption matches keep the measured-rate latency in both the visible effect and its details",
+            rack.machinePicker->getNumRows() == 1 && rack.machinePicker->selectedChoice()
+            && rack.machinePicker->selectedChoice()->builtin == "spectral-resonance-bass"
+            && rack.machinePicker->list.getModel()->getNameForRow(0).contains(juce::String::fromUTF8("更细致地抑制低频共振 · 效果延迟约"))
+            && rack.machinePicker->purpose.getText().contains(" ms") && !chosen);
+        query({});
         clickGroup(Group::equalizer);
         auto* eqPhase = dynamic_cast<juce::ComboBox*>(rack.machinePicker->findChildWithID("machinePickerEqPhase"));
         bool delaysVisible = eqPhase != nullptr;
@@ -8476,6 +9100,11 @@ juce::var RackView::usabilityChecks(const juce::File& evidence)
                 && key->getBottom() <= picker->list.getY() && key->getY() > picker->search.getBottom()
                 && picker->getComponentAt(key->getBounds().getCentre()) == key;
         }
+        const auto narrowHint = picker->search.getTextToShowWhenEmpty();
+        check("a narrow idle search offers a complete example instead of cutting through the second phrase",
+            narrowHint.isNotEmpty() && narrowHint.endsWith(juce::String::fromUTF8("」"))
+            && juce::GlyphArrangement::getStringWidth(picker->search.getFont(), narrowHint)
+                < picker->search.getWidth() - picker->search.getBorder().getLeftAndRight());
         check("narrow library keeps the chosen category visible with two reachable banks of full-size keys",
             usableKeys && buttonFor(Group::tone)->getToggleState() && picker->getNumRows() < total
             && picker->import.getBounds().getRight() <= picker->cancel.getX() && picker->cancel.getBounds().getRight() <= picker->add.getX());
@@ -8483,8 +9112,62 @@ juce::var RackView::usabilityChecks(const juce::File& evidence)
             clickGroup(Group::all) && picker->getNumRows() == total && clickGroup(Group::tone)
             && picker->getNumRows() < total && chosen == 0);
         check("compact library software render", rack.screenshot(evidence.getChildFile("library-compact-400x636.png")).isEmpty());
+        const auto traverse = [&](Group from, int key, Group to)
+        {
+            auto* origin = buttonFor(from);
+            return origin && picker->currentGroup() == from
+                && static_cast<juce::Component&>(*origin).keyPressed(juce::KeyPress(key))
+                && picker->currentGroup() == to && buttonFor(to) && buttonFor(to)->getToggleState();
+        };
+        check("the category arrows cross the two banks and wrap through the physical starter key without inserting",
+            traverse(Group::tone, juce::KeyPress::rightKey, Group::space)
+            && clickGroup(Group::all) && traverse(Group::all, juce::KeyPress::leftKey, Group::starter)
+            && traverse(Group::starter, juce::KeyPress::leftKey, Group::plugins)
+            && traverse(Group::plugins, juce::KeyPress::rightKey, Group::starter)
+            && clickGroup(Group::tone) && !chosen);
         rack.setSize(1040, 400);
         check("short layout also exposes the complete snapshot", !buttonFor(Group::tone)->isVisible() && picker->getNumRows() == total);
+        picker->list.selectRow(total - 1);
+        rack.setSize(932, 343);
+        const auto& libraryRows = picker->list;
+        const auto lastRow = libraryRows.getRowPosition(total - 1, true);
+        const auto targetVisible = [&](juce::Component& key)
+        {
+            return key.isVisible() && picker->getLocalBounds().contains(key.getBounds())
+                && picker->getComponentAt(key.getBounds().getCentre()) == &key;
+        };
+        check("a short editor shows three complete choices and retains the last selection above the action row",
+            libraryRows.getHeight() >= 3 * libraryRows.getRowHeight() && libraryRows.getSelectedRow() == total - 1
+            && lastRow.getY() >= 0 && lastRow.getBottom() <= libraryRows.getHeight()
+            && libraryRows.getBottom() < picker->purpose.getY() && targetVisible(picker->cancel)
+            && targetVisible(picker->add) && !picker->purpose.getBounds().intersects(picker->cancel.getBounds())
+            && picker->selectedChoice() && !chosen
+            && rack.screenshot(evidence.getChildFile("library-short-932x343.png")).isEmpty());
+        const auto confirmation = picker->add.getBounds();
+        query("Room Lens two");
+        check("short host search keeps the confirmation key in place and resolves the same plugin",
+            picker->add.getBounds() == confirmation && targetVisible(picker->add)
+            && picker->selectedChoice() && picker->selectedChoice()->name.containsIgnoreCase("Room Lens") && !chosen);
+        bool smallChoices = true;
+        for (auto size : {juce::Point<int>(750, 272), juce::Point<int>(648, 242), juce::Point<int>(640, 242)})
+        {
+            rack.setSize(size.x, size.y);
+            const auto direct = picker->add.getBounds();
+            smallChoices &= targetVisible(picker->add) && targetVisible(picker->cancel)
+                && picker->selectedChoice() && picker->selectedChoice()->plugin.nativeId == "two";
+            query({});
+            picker->list.selectRow(total - 1);
+            smallChoices &= libraryRows.getHeight() >= 2 * libraryRows.getRowHeight()
+                && libraryRows.getY() > picker->search.getBottom()
+                && libraryRows.getBottom() < picker->purpose.getY()
+                && libraryRows.getRowPosition(total - 1, true).getBottom() <= libraryRows.getHeight()
+                && !picker->purpose.getBounds().intersects(picker->cancel.getBounds())
+                && direct == picker->add.getBounds() && targetVisible(picker->add);
+            query("Room Lens two");
+        }
+        check("short native windows retain searchable choices and a reachable confirmation above the lower edge",
+              smallChoices && !chosen);
+        query({});
         rack.setSize(1040, 636);
         check("returning to a roomy layout restores the remembered category", buttonFor(Group::tone)->isVisible()
             && buttonFor(Group::tone)->getToggleState() && picker->getNumRows() < total);
@@ -8935,6 +9618,28 @@ juce::var RackView::usabilityChecks(const juce::File& evidence)
         auto* editor=rack.machineEditor?dynamic_cast<GraphicEqEditor*>(rack.machineEditor->nativeEditor):nullptr;
         auto* gain=editor?dynamic_cast<juce::Slider*>(find(find,*editor,"curveGain")):nullptr;
         if(gain)gain->setValue(-3,juce::sendNotificationSync);
+        const auto original = rack.engine.routingConnections();
+        const auto points = editor ? editor->draftCurve() : GraphicEqCurve{};
+        rack.setWorkspaceNavigationExternal(true);
+        bool fits = editor && gain && editor->hasUnappliedDraft();
+        for (auto size : {juce::Point<int>(932, 343), juce::Point<int>(750, 272), juce::Point<int>(648, 242)})
+        {
+            if (!fits) break;
+            rack.setSize(size.x, size.y);
+            auto& panel = *rack.machineEditor;
+            const auto plot = panel.editorBoard.getLocalArea(editor, juce::Rectangle<int>(64, 108, editor->getWidth() - 445, 86));
+            fits &= !rack.nodeViewport.isVisible() && !rack.machineDivider.isVisible() && panel.close.isVisible()
+                && panel.viewport.getViewArea().contains(plot) && !panel.viewport.getHorizontalScrollBar().isVisible()
+                && !panel.getBounds().intersects(rack.protect.getBounds());
+            panel.revealEditorControl(*gain);
+            fits &= panel.viewport.getViewArea().contains(panel.editorBoard.getLocalArea(gain, gain->getLocalBounds()));
+            panel.viewport.setViewPosition(0, 0);
+        }
+        rack.setSize(1040,720); rack.setWorkspaceNavigationExternal(false);
+        check("the full curve is reachable in a short host and resizing keeps the unapplied EQ and route",
+              fits && rack.nodeViewport.isVisible() && rack.machineDivider.isVisible()
+              && rack.machineEditor->nativeEditor == editor && editor->getTransform().isIdentity()
+              && editor->hasUnappliedDraft() && editor->draftCurve() == points && rack.engine.routingConnections() == original);
         rack.showRoomDesigner(0,-1,rack.graphRevision);const bool opened=rack.roomDesigner && rack.hasUnappliedCurveDraft();
         rack.requestNodesOrMixer(true,881);rack.serviceWorkspaceRequest();const bool discarded=rack.authoringConsent && choose(rack,1);rack.serviceWorkspaceRequest();
         check("Room navigation retains a separate underlying curve draft after discarding only the room",opened && discarded
@@ -9094,6 +9799,27 @@ juce::var RackView::authoringRefreshChecks(const juce::File& evidence)
         && rack.engine.routingConnections() == graph && !rack.engine.running && !rack.engine.device);
     check("focused physical cabinet preview writes", rack.screenshot(evidence.getChildFile("authoring-refresh-eight-effects.png")).isEmpty());
     const auto standaloneBody = rack.nodeViewport.getBounds();
+    const auto standaloneHeader = authoringHeader(rack.getWidth(), false, false, false);
+    check("standalone mixer gives 34 pixels back to the faders and keeps the audio state in the title row",
+          standaloneBody.getY() == 74 && standaloneHeader.message.getBottom() < standaloneBody.getY()
+          && rack.undoStructure.getY() == rack.rackMenu.getY() && rack.save.getY() == rack.rackMenu.getY()
+          && !standaloneHeader.listening.intersects(rack.sessionTitle.getBounds())
+          && !standaloneHeader.listening.intersects(rack.undoStructure.getBounds()));
+    bool standaloneFit = true;
+    for (int width : {844, 900, 979, 980, 1040, 1440})
+        for (const bool scanning : {false, true})
+        {
+            const auto header = authoringHeader(width, false, false, scanning);
+            const std::array regions{header.title, header.listening, header.undo, header.menu, header.save, header.message, header.sharedControl};
+            const int count = scanning ? 7 : 6;
+            for (int i = 0; i < count; ++i)
+            {
+                const auto area = regions[std::size_t(i)];
+                standaloneFit &= area.getWidth() >= 72 && juce::Rectangle<int>(0, 0, width, 74).contains(area);
+                for (int j = 0; j < i; ++j) standaloneFit &= !area.intersects(regions[std::size_t(j)]);
+            }
+        }
+    check("standalone mixer keeps the title, stop and warning targets disjoint across widths", standaloneFit);
     rack.setWorkspaceNavigationExternal(true);
     const auto headerFits = [&]
     {
@@ -9111,7 +9837,7 @@ juce::var RackView::authoringRefreshChecks(const juce::File& evidence)
     };
     check("embedded minimum rack reclaims the full header difference without a second protection bar", headerFits()
         && rack.nodeViewport.getBounds() == rack.authoringCabinetBounds()
-        && rack.nodeViewport.getHeight() == standaloneBody.getHeight() + 60
+        && rack.nodeViewport.getHeight() == standaloneBody.getHeight() + 26
         && rack.save.getButtonText() == juce::String::fromUTF8("保存并返回"));
     check("embedded minimum physical cabinet renders", rack.screenshot(evidence.getChildFile("embedded-authoring-1040.png")).isEmpty());
     const auto originalTitle = rack.engine.sessionTitle();
@@ -9184,9 +9910,28 @@ juce::var RackView::authoringRefreshChecks(const juce::File& evidence)
             && !rack.cabinetGain.isVisible() && !rack.cabinetMute.isVisible());
     }
     check("single master NODE software preview writes", rack.screenshot(evidence.getChildFile("embedded-node-single-master.png")).isEmpty());
+    const auto fullRack = rack.getBounds();
+    bool shortRack = true;
+    for (auto size : {juce::Point<int>(932, 343), juce::Point<int>(932, 307), juce::Point<int>(750, 272),
+                      juce::Point<int>(648, 242), juce::Point<int>(648, 226)})
+    {
+        rack.setSize(size.x, size.y);
+        const auto area = rack.nodeViewport.getBounds();
+        const auto* master = cabinet.card("OUTPUT");
+        shortRack &= headerFits() && rack.getLocalBounds().contains(area)
+            && rack.getLocalBounds().contains(rack.protect.getBounds())
+            && !rack.protect.getBounds().intersects(rack.undoStructure.getBounds())
+            && !rack.protect.getBounds().intersects(rack.sessionTitle.getBounds())
+            && rack.protect.isVisible() && master && master->gain.isVisible() && master->mute.isVisible()
+            && (size.y < 242 ? rack.nodeViewport.getVerticalScrollBar().isVisible()
+                             : area.contains(rack.getLocalArea(&cabinet, cabinet.getLocalBounds())));
+    }
+    rack.setBounds(fullRack);
+    check("a short native rack keeps protection accessible above or below both working terminals",
+          shortRack && rack.routingProcessorIdentities() == processors && rack.engine.routingConnections() == graph);
     rack.showAuthoringNodes(false); rack.setWorkspaceNavigationExternal(false);
     check("standalone authoring restores its original chrome and keeps all original graph identities", rack.nodeViewport.getBounds() == standaloneBody
-        && rack.sessionTitle.getX() == 220 && rack.undoStructure.getY() == 72
+        && rack.sessionTitle.getX() == 220 && rack.undoStructure.getY() == rack.save.getY()
         && rack.routingProcessorIdentities() == processors && rack.engine.routingConnections() == graph);
     rack.setWorkspaceNavigationExternal(true);
     if (order.size() == 8)
@@ -10152,66 +10897,69 @@ juce::var RackView::rasterCostProfile(const juce::File& evidence)
         legendParent.addAndMakeVisible(nodeLegends);
         nodeLegends.setBounds(movingLegends.getBounds());
         nodeLegends.excludeChassis = [](juce::Graphics&) {};
-        int movingLegendCases = 0, maximumChannelError = 0, nodeChannelError = 0;
-        for (const bool compact : {false, true}) for (const int channel : {0, 1, 2})
-            for (const int dx : {0, 1}) for (const int dy : {0, 1})
-                for (const bool clipped : {false, true}) for (const bool opaque : {false, true})
-                {
-                    const juce::Rectangle<int> box{8 + dx, 8 + dy, 10, 10};
-                    const auto render = [&](MonoPatchPanel* cached)
+        for (const float dpi : {1.5f, 1.25f, 1.75f, 2.f})
+        {
+            int movingLegendCases = 0, maximumChannelError = 0, nodeChannelError = 0;
+            for (const bool compact : {false, true}) for (const int channel : {0, 1, 2})
+                for (const int dx : {0, 1}) for (const int dy : {0, 1})
+                    for (const bool clipped : {false, true}) for (const bool opaque : {false, true})
                     {
-                        juce::Image image(juce::Image::ARGB, 48, 48, true);
-                        juce::Graphics g(image);
-                        if (opaque) g.fillAll(juce::Colour(0xff34312c));
-                        g.addTransform(juce::AffineTransform::scale(1.5f).translated(1.5f, 1.5f));
-                        if (clipped) g.reduceClipRegion({10, 7, 5, 10});
-                        g.setFont(juce::Font(juce::FontOptions(compact ? 7.f : 8.f)));
-                        if (cached) cached->drawSocketLegend(g, channel, compact, box);
-                        else hifi::glowText(g, channel == 2 ? "S" : channel == 1 ? "R" : "L", box,
-                            g.getCurrentFont(), hifi::copper, juce::Justification::centred);
-                        return image;
-                    };
-                    const auto reference = render(nullptr);
-                    const juce::Image::BitmapData expected(reference, juce::Image::BitmapData::readOnly);
-                    const auto compare = [&](MonoPatchPanel& target, int& error)
-                    {
-                        const auto candidate = render(&target);
-                        const juce::Image::BitmapData actual(candidate, juce::Image::BitmapData::readOnly);
-                        for (int y = 0; y < expected.height; ++y)
-                            for (int x = 0; x < expected.width * expected.pixelStride; ++x)
-                                error = std::max(error,
-                                    std::abs(int(expected.getLinePointer(y)[x]) - int(actual.getLinePointer(y)[x])));
-                    };
-                    compare(movingLegends, maximumChannelError);
-                    compare(nodeLegends, nodeChannelError);
-                    ++movingLegendCases;
-                }
-        const auto cachedGlyphs = std::count_if(movingLegends.socketLegendGlyphs.begin(),
-            movingLegends.socketLegendGlyphs.end(), [](const auto& shape) { return shape.glyph.getNumGlyphs() > 0; });
-        movingLegends.lookAndFeelChanged();
-        const bool movingLegendsCleared = std::none_of(movingLegends.socketLegendGlyphs.begin(),
-            movingLegends.socketLegendGlyphs.end(), [](const auto& shape) { return shape.glyph.getNumGlyphs() > 0; });
-        auto* movingResult = new juce::DynamicObject;
-        movingResult->setProperty("group", "moving-legend-vector-150-percent");
-        movingResult->setProperty("cases", movingLegendCases);
-        movingResult->setProperty("maximumPremultipliedChannelError", maximumChannelError);
-        movingResult->setProperty("cachedGlyphs", int(cachedGlyphs));
-        movingResult->setProperty("appearanceInvalidated", movingLegendsCleared);
-        materialScenes.add(juce::var(movingResult));
-        nativeOk &= movingLegendCases == 96 && maximumChannelError <= 2 && cachedGlyphs == 6 && movingLegendsCleared;
-        const auto nodeGlyphCount = [&] { return std::count_if(nodeLegends.socketLegendGlyphs.begin(),
-            nodeLegends.socketLegendGlyphs.end(), [](const auto& shape) { return shape.glyph.getNumGlyphs() > 0; }); };
-        const int nodeGlyphs = int(nodeGlyphCount());
-        nodeLegends.lookAndFeelChanged();
-        const bool nodeCleared = nodeGlyphCount() == 0;
-        auto* nodeResult = new juce::DynamicObject;
-        nodeResult->setProperty("group", "non-navigation-node-legend-vector-150-percent");
-        nodeResult->setProperty("cases", movingLegendCases);
-        nodeResult->setProperty("maximumPremultipliedChannelError", nodeChannelError);
-        nodeResult->setProperty("cachedGlyphs", nodeGlyphs);
-        nodeResult->setProperty("appearanceInvalidated", nodeCleared);
-        materialScenes.add(juce::var(nodeResult));
-        nativeOk &= movingLegendCases == 96 && nodeChannelError == 0 && nodeGlyphs == 6 && nodeCleared;
+                        const juce::Rectangle<int> box{8 + dx, 8 + dy, 10, 10};
+                        const auto render = [&](MonoPatchPanel* cached)
+                        {
+                            juce::Image image(juce::Image::ARGB, 48, 48, true);
+                            juce::Graphics g(image);
+                            if (opaque) g.fillAll(juce::Colour(0xff34312c));
+                            g.addTransform(juce::AffineTransform::scale(dpi).translated(dpi, dpi));
+                            if (clipped) g.reduceClipRegion({10, 7, 5, 10});
+                            g.setFont(juce::Font(juce::FontOptions(compact ? 7.f : 8.f)));
+                            if (cached) cached->drawSocketLegend(g, channel, compact, box);
+                            else hifi::glowText(g, channel == 2 ? "S" : channel == 1 ? "R" : "L", box,
+                                g.getCurrentFont(), hifi::copper, juce::Justification::centred);
+                            return image;
+                        };
+                        const auto reference = render(nullptr);
+                        const juce::Image::BitmapData expected(reference, juce::Image::BitmapData::readOnly);
+                        const auto compare = [&](MonoPatchPanel& target, int& error)
+                        {
+                            const auto candidate = render(&target);
+                            const juce::Image::BitmapData actual(candidate, juce::Image::BitmapData::readOnly);
+                            for (int y = 0; y < expected.height; ++y)
+                                for (int x = 0; x < expected.width * expected.pixelStride; ++x)
+                                    error = std::max(error,
+                                        std::abs(int(expected.getLinePointer(y)[x]) - int(actual.getLinePointer(y)[x])));
+                        };
+                        compare(movingLegends, maximumChannelError);
+                        compare(nodeLegends, nodeChannelError);
+                        ++movingLegendCases;
+                    }
+            const auto cachedGlyphs = std::count_if(movingLegends.socketLegendGlyphs.begin(),
+                movingLegends.socketLegendGlyphs.end(), [](const auto& shape) { return shape.glyph.getNumGlyphs() > 0; });
+            movingLegends.lookAndFeelChanged();
+            const bool movingLegendsCleared = std::none_of(movingLegends.socketLegendGlyphs.begin(),
+                movingLegends.socketLegendGlyphs.end(), [](const auto& shape) { return shape.glyph.getNumGlyphs() > 0; });
+            auto* movingResult = new juce::DynamicObject;
+            movingResult->setProperty("group", "moving-legend-vector-" + juce::String(juce::roundToInt(dpi * 100.f)) + "-percent");
+            movingResult->setProperty("cases", movingLegendCases);
+            movingResult->setProperty("maximumPremultipliedChannelError", maximumChannelError);
+            movingResult->setProperty("cachedGlyphs", int(cachedGlyphs));
+            movingResult->setProperty("appearanceInvalidated", movingLegendsCleared);
+            materialScenes.add(juce::var(movingResult));
+            nativeOk &= movingLegendCases == 96 && maximumChannelError <= 2 && cachedGlyphs == 6 && movingLegendsCleared;
+            const auto nodeGlyphCount = [&] { return std::count_if(nodeLegends.socketLegendGlyphs.begin(),
+                nodeLegends.socketLegendGlyphs.end(), [](const auto& shape) { return shape.glyph.getNumGlyphs() > 0; }); };
+            const int nodeGlyphs = int(nodeGlyphCount());
+            nodeLegends.lookAndFeelChanged();
+            const bool nodeCleared = nodeGlyphCount() == 0;
+            auto* nodeResult = new juce::DynamicObject;
+            nodeResult->setProperty("group", "non-navigation-node-legend-vector-" + juce::String(juce::roundToInt(dpi * 100.f)) + "-percent");
+            nodeResult->setProperty("cases", movingLegendCases);
+            nodeResult->setProperty("maximumPremultipliedChannelError", nodeChannelError);
+            nodeResult->setProperty("cachedGlyphs", nodeGlyphs);
+            nodeResult->setProperty("appearanceInvalidated", nodeCleared);
+            materialScenes.add(juce::var(nodeResult));
+            nativeOk &= movingLegendCases == 96 && nodeChannelError == 0 && nodeGlyphs == 6 && nodeCleared;
+        }
         panel.setVisible(false);panel.removeFromDesktop();pumpNative(20);
     };
     const auto sampleNative=[&](juce::Component& root,SignalCabinet& panel,const juce::String& name,bool mixer,juce::Label* status=nullptr,bool keepPeer=false,bool scroll=false,const juce::String& dragged={})
@@ -10774,7 +11522,7 @@ juce::var RackView::mixerReadabilityChecks(const juce::File& evidence)
         });
         const auto& strips = desk.deskProjection().strips;
         const auto id = strips.size() == 1 ? strips.front().id : juce::String();
-        const auto* strip = desk.card(id);
+        auto* strip = desk.card(id);
         const auto& lane = *firstParallel->engine.lanes.front();
         const auto routes = firstParallel->engine.routingConnections();
         std::vector<ProcessGraph::RouteConnection> expected;
@@ -10824,6 +11572,21 @@ juce::var RackView::mixerReadabilityChecks(const juce::File& evidence)
             check("wide strips reserve a dedicated peak scale clear of the editable gain lane",
                 strip->hasPeakScale() && strip->gain.getX() >= 38 && box.getRight() <= 17
                 && strip->gain.getWidth() >= 82 && box.getBottom() + 23 < strip->lamp.getY());
+            auto& gain = strip->gain;
+            const auto guide = gain.getLookAndFeel().getSliderLayout(gain).sliderBounds;
+            const auto face = gain.createComponentSnapshot(gain.getLocalBounds());
+            const auto legend = [&](int db, int direction)
+            {
+                int ink = 0;
+                const int centre = juce::roundToInt(gain.getPositionOfValue(db));
+                for (int y = centre - 6; y <= centre + 6; ++y)
+                    for (int offset = 30; offset < guide.getWidth() / 2; ++offset)
+                        ink += face.getPixelAt(guide.getCentreX() + direction * offset, y).getAlpha() > 45;
+                return ink;
+            };
+            check("Gain numerals sit to the right of the moving cap, across from the dBFS ladder",
+                  face.isValid() && legend(18, 1) > 4 && legend(-60, 1) > 4
+                  && legend(18, -1) == 0 && legend(-60, -1) == 0);
             const auto well = box.reduced(1).withPosition(3, 4);
             bool exact = true;
             for (float density : {1.f, 1.25f, 1.5f, 2.f})
@@ -11164,12 +11927,26 @@ juce::var RackView::mixerReadabilityChecks(const juce::File& evidence)
                     if(!key || !key->isShowing() || bank.getComponentAt(bank.getLocalPoint(key,key->getLocalBounds().getCentre()))!=key) return false;
                     key->triggerClick();dispatch();
                     const auto* lane=desk.card(channels[size_t(index-1)]);
+                    auto& rail = desk.bankRail;
                     return lane && key->getToggleState() && desk.selectedMixerChannel()==lane->state.id
+                        && key->getButtonText() == lane->deskFaceName()
+                        && rail.isShowing() && rail.owner == index-1 && rail.count == 8
+                        && !rail.hitTest(rail.getWidth()/2, 2) && rail.getY() >= key->getBottom()
+                        && (index != 1 || rail.exposed.getStart() == 0.f)
+                        && (index != 8 || rail.exposed.getEnd() == float(rail.getWidth()))
                         && desk.viewport.getViewArea().contains(lane->getBounds());
                 };
                 check("bank index locates the first and last strip with whole controls at both edges",
                     locate(1) && desk.viewport.getViewPositionX()==0 && locate(8) && desk.viewport.getViewPositionX()>0
                     && desk.viewport.getWidth()%strip==0 && desk.viewport.getViewPositionX()%strip==0);
+                const auto* lastChannel = desk.card(channels.back());
+                const auto seven = juce::String::fromUTF8("通道 7");
+                check("Channel names match from the source strip to the next strip and index without rewriting aliases",
+                      lastChannel && lastChannel->mixerRouteSource == seven
+                      && lastChannel->nameplate.getDescription().contains(seven)
+                      && SignalCabinet::Card::faderCaption("CHANNEL 7", 1) == "CHANNEL 7"
+                      && SignalCabinet::Card::faderCaption("channel 7", 6) == "channel 7"
+                      && SignalCabinet::Card::faderCaption("CHANNEL 07", 6) == "CHANNEL 07");
                 if (auto* key=desk.findChildWithID("cabinet-bank-6"))
                 {
                     const auto point=key->getLocalBounds().getCentre().toFloat();
@@ -11240,6 +12017,8 @@ juce::var RackView::mixerReadabilityChecks(const juce::File& evidence)
                 if(firstKey){firstKey->triggerClick();dispatch();}
                 check("reordered index follows strip identity rather than the original lane index",
                     firstKey && firstKey->getToggleState() && endKey && !endKey->getToggleState()
+                    && firstKey->getButtonText() == juce::String::fromUTF8("通道 8")
+                    && desk.bankRail.owner == 0 && desk.bankKeys[0]->shortNumber == "8"
                     && desk.selectedMixerChannel()==channels.back() && desk.viewport.getViewPositionX()==0);
                 desk.setStripOrder(original);
                 check("restoring strip order preserves the sound and the active channel",
@@ -11247,7 +12026,7 @@ juce::var RackView::mixerReadabilityChecks(const juce::File& evidence)
                     && juce::JSON::toString(bank.engine.session())==document);
             }
             else if(auto* key=desk.findChildWithID("cabinet-bank-8"))
-                check("the index withdraws when every strip fits",!key->isVisible());
+                check("the index withdraws when every strip fits",!key->isVisible() && !desk.bankRail.isVisible());
             check(width==1040 ? "crowded minimum desk render writes" : "eight-lane wide desk render writes",
                 bank.screenshot(evidence.getChildFile("mixer-eight-lanes-"+juce::String(width)+"x720.png")).isEmpty());
         }
@@ -11541,6 +12320,28 @@ juce::var RackView::insertDisclosureChecks(const juce::File& evidence)
         check("a linear-phase search result still opens a draft",
             chosen.builtin == curve.builtin && !chosen.applyAfterInsert
             && picker.add.getButtonText() == juce::String::fromUTF8("添加到草稿"));
+        {
+            auto sameName = plugin;
+            sameName.name = "PEQ";
+            MachinePicker::Choice five;
+            five.name = juce::String::fromUTF8("五段均衡"); five.builtin = "parametric-eq"; five.group = Group::equalizer;
+            MachinePicker both("EQ", "OUTPUT", {five, sameName});
+            both.setSize(900, 640);
+            bool dispatched = false;
+            both.onChoose = [&](MachinePicker::Choice) { dispatched = true; };
+            both.search.setText("PEQ", false); both.search.onTextChange();
+            both.search.onReturnKey();
+            check("a plug-in named like a native EQ alias requires a deliberate row choice",
+                  both.getNumRows() == 2 && !both.selectedChoice() && !dispatched);
+        }
+    }
+    for (const auto& effect : namedListeningEffects)
+    {
+        const auto slot = firstEffectSlot(effect.id);
+        check(("search offers a native processor under its installed name: " + juce::String(effect.id)).toRawUTF8(),
+              slot.isObject() && slot["instanceId"].toString().isNotEmpty()
+              && slot["builtin"].toString() == effect.id && slot["bypass"] == juce::var(false)
+              && juce::String::fromUTF8(effect.title) == listeningEffectName(effect.id));
     }
     const auto pumpUntil = [](const std::function<bool()>& done)
     {
@@ -11615,7 +12416,7 @@ juce::var RackView::insertDisclosureChecks(const juce::File& evidence)
             expected.push_back({eq, 1, "OUTPUT", 1, 0});
         }
         const auto actual = owner->engine.routingConnections();
-        const auto* editor = opened ? dynamic_cast<GraphicEqEditor*>(owner->machineEditor->nativeEditor) : nullptr;
+        auto* editor = opened ? dynamic_cast<GraphicEqEditor*>(owner->machineEditor->nativeEditor) : nullptr;
         const auto draft = editor ? editor->draftCurve() : GraphicEqCurve{};
         bool fullFace = false;
         if (editor)
@@ -11646,6 +12447,86 @@ juce::var RackView::insertDisclosureChecks(const juce::File& evidence)
             opened && owner->notice != beforeMessage && unchanged && brightPixels > 30
             && !owner->sessionTitle.getBounds().intersects(header.listening)
             && !owner->rackMenu.getBounds().intersects(header.listening) && !owner->engine.running && !owner->engine.device);
+        if (editor)
+        {
+            // First and settled frames of the same value must register
+            // identically even when the panel spans fractional device pixels.
+            MeteredSlider dial(juce::Slider::RotaryHorizontalVerticalDrag, juce::Slider::TextBoxBelow);
+            dial.setLookAndFeel(&editor->getLookAndFeel());
+            dial.setRange(-100., 24.);
+            dial.setTextBoxStyle(juce::Slider::TextBoxBelow, false, 124, 26);
+            hifi::installSignalMeter(dial);
+            dial.setSize(133, 139);
+            bool stable = true;
+            for (const float density : {1.f, 1.25f, 1.5f, 2.f})
+            {
+                const auto draw = [&](double db)
+                {
+                    dial.setValue(db, juce::dontSendNotification);
+                    juce::Image frame(juce::Image::ARGB, int(std::ceil(133.f * density)),
+                                      int(std::ceil(139.f * density)), true, juce::SoftwareImageType{});
+                    juce::Graphics canvas(frame);
+                    canvas.addTransform(juce::AffineTransform::scale(density));
+                    dial.paint(canvas);
+                    return frame;
+                };
+                const auto before = draw(-12.);
+                const auto plate = dial.background;
+                const auto moved = draw(4.), settled = draw(4.);
+                stable &= dial.cachedKey.separatePanelDial && plate.isValid() && plate == dial.background;
+                int changes = 0;
+                for (int y = 0; y < moved.getHeight(); ++y)
+                    for (int x = 0; x < moved.getWidth(); ++x)
+                    {
+                        const auto pixel = moved.getPixelAt(x, y);
+                        stable &= pixel == settled.getPixelAt(x, y);
+                        changes += pixel != before.getPixelAt(x, y);
+                    }
+                stable &= changes > 24;
+            }
+            check("Metered EQ pointer moves on one stationary plate without a settling shift across display scales", stable);
+        }
+        if (SurfacePaintProbe::requested() && editor)
+        {
+            auto& curve = *editor;
+            auto* dial = dynamic_cast<juce::Slider*>(curve.findChildWithID("curveGain"));
+            bool captured = false;
+            if (dial && dial->isShowing() && dial->onDragStart && dial->onDragEnd)
+            {
+                SurfacePaintProbe trace(*owner, curve);
+                dial->onDragStart();
+                captured = trace.record(evidence.getChildFile("curve-motion.json"), 120, pumpUntil,
+                    [&](int n, int) { dial->setValue(6. * std::sin(n * .085), juce::sendNotificationSync); });
+                dial->onDragEnd();
+            }
+            check("stopped EQ dial follows its real gesture without applying or changing the engine",
+                  captured && curve.hasUnappliedDraft() && curve.discardUnappliedDraft() && curve.draftCurve() == draft
+                  && !owner->engine.running && !owner->engine.device);
+            if (captured && curve.draftCurve() == draft)
+            {
+                juce::Component::SafePointer<GraphicEqEditor> alive(&curve);
+                const auto selected = curve.selectedCurvePoint();
+                auto* peer = curve.getPeer();
+                const auto press = [&](int code, int mods = 0)
+                {
+                    return alive && peer && peer->handleKeyPress(juce::KeyPress(code, mods, 0)) && alive != nullptr;
+                };
+                curve.grabKeyboardFocus();
+                const bool moved = curve.hasKeyboardFocus(false) && selected == 3
+                    && press(juce::KeyPress::rightKey) && curve.selectedCurvePoint() == selected + 1
+                    && press(juce::KeyPress::leftKey) && curve.selectedCurvePoint() == selected;
+                const bool tuned = moved && press(juce::KeyPress::upKey) && press(juce::KeyPress::downKey, juce::ModifierKeys::shiftModifier)
+                    && std::abs(curve.draftCurve().points[3].gainDb - .4) < .001;
+                const auto prior = curve.draftCurve();
+                const bool erased = tuned && press(juce::KeyPress::deleteKey) && curve.draftCurve().points.size() == 6;
+                const bool restored = erased && press('Z', juce::ModifierKeys::commandModifier)
+                    && curve.draftCurve() == prior && curve.selectedCurvePoint() == selected;
+                check("focused curve arrows adjust one point and Delete undoes without removing the machine",
+                      restored && owner->machineEditor && owner->machineEditor->nativeEditor == editor
+                      && owner->engine.routingConnections() == actual && !owner->engine.running && !owner->engine.device
+                      && curve.discardUnappliedDraft() && curve.draftCurve() == draft);
+            }
+        }
     }
     {
         SignalCabinet panel;
@@ -11992,14 +12873,32 @@ juce::var RackView::insertDisclosureChecks(const juce::File& evidence)
             && std::all_of(desk.starterKeys.begin(), desk.starterKeys.end(), withinBay)
             && desk.insertAdd.getY() > desk.starterKeys.back().getBottom()
             && owner->screenshot(evidence.getChildFile("first-effects-720x440.png")).isEmpty();
+        bool entireDesk = true;
+        for (auto size : {juce::Point<int>(932, 343), juce::Point<int>(750, 272), juce::Point<int>(648, 242)})
+        {
+            owner->setSize(size.x, size.y);
+            entireDesk &= !owner->nodeViewport.getVerticalScrollBar().isVisible()
+                && withinBay(desk.insertAdd)
+                && std::all_of(desk.starterKeys.begin(), desk.starterKeys.end(), withinBay);
+            for (auto name : {"INPUT", "OUTPUT"})
+            {
+                auto* strip = desk.card(name);
+                if (!strip) { entireDesk = false; continue; }
+                const auto gain = owner->getLocalArea(&strip->gain, strip->gain.getLocalBounds());
+                entireDesk &= owner->nodeViewport.getBounds().contains(gain) && strip->gain.isShowing()
+                    && strip->gain.isParentOf(owner->getComponentAt(gain.getCentreX(), gain.getBottom() - 6));
+            }
+        }
         owner->setSize(1040, 636);
+        check("embedded short effect racks fit all six starters, the library and both editable fader readouts",
+              entireDesk && owner->nodeCanvas->getTransform().isIdentity());
         check("narrow and short racks keep all six effects and the library reachable",
             narrowReachable && shortRack && desk.starterKeys.front().getY() == desk.starterKeys[1].getY()
             && original == juce::JSON::toString(owner->engine.session()));
         desk.insertAdd.triggerClick();
         const bool fullLibrary = pumpUntil([&] { return bool(owner->machinePicker); })
             && owner->machinePicker->currentGroup() == MachinePicker::Group::all
-            && owner->machinePicker->getDescription().startsWith(juce::String::fromUTF8("添加到 主输出"));
+            && owner->machinePicker->getDescription() == juce::String::fromUTF8("输入 → [新效果] → 主输出");
         const bool savedLibraryImage = fullLibrary && owner->screenshot(evidence.getChildFile("first-effect-full-library.png")).isEmpty();
         auto* toggleLibrary = fullLibrary
             ? dynamic_cast<juce::Button*>(owner->machinePicker->findChildWithID("machinePickerBrowseAll")) : nullptr;
@@ -12114,8 +13013,16 @@ juce::var RackView::insertDisclosureChecks(const juce::File& evidence)
             && !channel->mute.getBounds().intersects(channel->pan.getBounds())
             && desk.selectedMixerChannel() == channel->state.id && desk.insertAdd.isShowing()
             && desk.insertAdd.isEnabled()
-            && std::none_of(desk.starterKeys.begin(), desk.starterKeys.end(), [](const auto& key) { return key.isVisible(); })
             && desk.channelSelect.isShowing() && !desk.viewTools.isShowing());
+        check("a connected empty fader has six directly reachable effects and a separate library key",
+            desk.showsChannelStarters() && !desk.showsStarterEffects()
+            && desk.insertAdd.getButtonText() == juce::String::fromUTF8("全部效果和插件  ›")
+            && owner->undoStructure.getButtonText() == juce::String::fromUTF8("撤销添加通道")
+            && std::all_of(desk.starterKeys.begin(), desk.starterKeys.end(), [&](const auto& key)
+            {
+                return key.isShowing() && key.isEnabled() && !key.getBounds().intersects(desk.insertAdd.getBounds())
+                    && desk.getComponentAt(key.getBounds().getCentre()) == &key;
+            }));
         const auto parallel = juce::JSON::toString(owner->engine.session());
         const bool seriesHidden = seriesItem() == nullptr;
         check("Actions hides serial insertion on an already mixed parallel route",
@@ -12157,7 +13064,9 @@ juce::var RackView::insertDisclosureChecks(const juce::File& evidence)
         }
         const bool revealed = created && chooseMenuItem(&owner->rackMenu, 9)
             && pumpUntil([&] { return desk.deskPatchPanel.isShowing() && desk.viewTools.isShowing(); });
-        check("the operation menu reveals optional rack wiring", revealed);
+        check("the operation menu reveals optional rack wiring and removes the inline effects",
+            revealed && !desk.showsChannelStarters() && std::none_of(desk.starterKeys.begin(), desk.starterKeys.end(),
+                [](const auto& key) { return key.isVisible(); }));
         const bool hidden = revealed && chooseMenuItem(&owner->rackMenu, 9)
             && pumpUntil([&] { return !desk.deskPatchPanel.isShowing() && !desk.viewTools.isShowing(); });
         check("the operation menu hides optional rack wiring without editing the document",
@@ -12200,10 +13109,28 @@ juce::var RackView::insertDisclosureChecks(const juce::File& evidence)
             && pumpUntil([&] { return desk.deskProjection().strips.size() == 1; });
         const auto channelId = freshBranch ? desk.deskProjection().strips.front().id : juce::String();
         const auto emptyBranch = juce::JSON::toString(owner->engine.session());
-        const auto addFirstBuiltIn = [&] {
-            return freshBranch && chooseStarter(*owner, &desk.insertAdd) && pumpUntil([&] {
+        const auto openBranchLibrary = [&]
+        {
+            if (!freshBranch || !desk.showsChannelStarters() || !desk.insertAdd.isShowing() || !desk.insertAdd.isEnabled()) return false;
+            desk.insertAdd.triggerClick();
+            return pumpUntil([&] { return owner->machinePicker && owner->machinePicker->currentGroup() == MachinePicker::Group::all; });
+        };
+        const bool fullBranchList = openBranchLibrary();
+        if (owner->machinePicker) owner->machinePicker->cancel.triggerClick();
+        check("the branch library opens in one step and cancel leaves that same muted lane ready",
+            fullBranchList && pumpUntil([&] { return !owner->machinePicker; })
+            && desk.selectedMixerChannel() == channelId && desk.showsChannelStarters()
+            && juce::JSON::toString(owner->engine.session()) == emptyBranch);
+        const auto addFirstBuiltIn = [&]
+        {
+            if (!freshBranch || !desk.showsChannelStarters() || !warmthKey || !warmthKey->isShowing()
+                || desk.getComponentAt(warmthKey->getBounds().getCentre()) != warmthKey) return false;
+            warmthKey->triggerClick();
+            return pumpUntil([&]
+            {
                 const auto* strip = desk.deskProjection().strip(channelId);
-                return !owner->machinePicker && strip && strip->inserts.size() == 1;
+                return !owner->machinePicker && strip && strip->inserts.size() == 1
+                    && desk.deskProjection().output.inserts.empty() && !desk.showsChannelStarters();
             });
         };
         const bool firstAdded = addFirstBuiltIn();
@@ -12224,7 +13151,7 @@ juce::var RackView::insertDisclosureChecks(const juce::File& evidence)
         {
             const auto plugins = owner->library.scan(fixture);
             for (const auto& plugin : plugins) owner->library.remember(plugin);
-            const bool suggested = !plugins.isEmpty() && openSuggestions(*owner, &desk.insertAdd);
+            const bool suggested = !plugins.isEmpty() && openBranchLibrary();
             if (suggested) owner->machinePicker->search.setText(plugins.getFirst().name, true);
             const bool opened = suggested && pumpUntil([&] {
                 return owner->machinePicker && owner->machinePicker->currentGroup() == MachinePicker::Group::all;
@@ -12239,7 +13166,7 @@ juce::var RackView::insertDisclosureChecks(const juce::File& evidence)
                 return !owner->machinePicker && strip && strip->inserts.size() == 1;
             });
             const auto* branch = desk.card(channelId);
-            check("searching common effects and loading a VST3 keeps the muted branch controls visible",
+            check("searching the whole library and loading a VST3 keeps the muted branch controls visible",
                 added && !owner->machineEditor && branch && branch->state.mute
                 && desk.selectedMixerChannel() == channelId && branch->mute.isShowing() && branch->mute.isEnabled()
                 && owner->notice.contains(juce::String::fromUTF8("取消静音")));
@@ -12330,11 +13257,58 @@ juce::var RackView::insertDisclosureChecks(const juce::File& evidence)
                 && eqPhase && eqPhase->isVisible() && eqPhase->getSelectedId() == int(GraphicEqDesign::PhaseMode::linearPhase) + 1
                 && picker.purpose.getText().contains(juce::String::fromUTF8("至少")));
             const bool narrowKeptPosition = picker.list.getBounds() == resultBounds && picker.add.getBounds() == addBounds;
+            const auto searchBefore = picker.search.getText();
+            picker.search.setTemporaryUnderlining({juce::Range<int>(0, 2)});
+            picker.search.onReturnKey();
+            picker.search.onEscapeKey();
+            const bool imSafe = picker.search.getText() == searchBefore && picker.selectedChoice()
+                && picker.selectedChoice()->builtin == "__curve_minimum__" && picker.search.isComposing();
+            picker.search.setTemporaryUnderlining({});
+            check("an active input-method composition owns Return and Escape in a selected library result",
+                imSafe && !picker.search.isComposing() && juce::JSON::toString(starter->engine.session()) == original);
+            if (initiallyFocused)
+            {
+                picker.list.grabKeyboardFocus();
+                check("Ctrl-F from a result selects the current phrase inside the library",
+                    picker.keyPressed(juce::KeyPress('F', juce::ModifierKeys::commandModifier, 0))
+                    && picker.search.hasKeyboardFocus(false) && picker.search.getHighlightedText() == searchBefore);
+            }
+            // Capture the picker's choice before it reaches the audio graph.
+            const auto deliver = picker.onChoose;
+            MachinePicker::Choice requested;
+            picker.onChoose = [&](MachinePicker::Choice value) { requested = std::move(value); };
+            for (const auto& entry : namedListeningEffects)
+            {
+                auto names = juce::StringArray::fromTokens(juce::String::fromUTF8(entry.searchAlias), "|", "");
+                names.add(juce::String::fromUTF8(entry.title)); names.add(entry.id);
+                for (const auto& name : names)
+                {
+                    requested = {};
+                    picker.search.setText(name, false); picker.search.onTextChange();
+                    const bool noInsertion = requested.builtin.isEmpty() && !requested.applyAfterInsert;
+                    picker.search.onReturnKey();
+                    const bool linear = juce::String(entry.id).startsWith("parametric-eq-linear");
+                    check(("the full library resolves " + name + " to " + entry.id).toRawUTF8(),
+                          noInsertion && requested.builtin == entry.id && !requested.applyAfterInsert
+                          && (!linear || (eqPhase && eqPhase->isVisible() && picker.purpose.getText().contains("ms"))));
+                }
+            }
+            picker.onChoose = deliver;
+            check("looking up named effects keeps the rack and the filter surface intact",
+                  picker.list.getBounds() == resultBounds && picker.add.getBounds() == addBounds
+                  && juce::JSON::toString(starter->engine.session()) == original);
             picker.search.setText("__no_matching_machine__", false); picker.search.onTextChange();
             check("narrowing to one or no effects keeps the results and confirmation button in place",
                 narrowKeptPosition && picker.getNumRows() == 0 && !picker.add.isEnabled()
                 && picker.list.getBounds() == resultBounds && picker.add.getBounds() == addBounds);
+            check("an unmatched query offers the same explicit local file key where the result would be",
+                  picker.import.isShowing() && !picker.list.isVisible()
+                  && picker.list.getBounds().contains(picker.import.getBounds())
+                  && picker.getComponentAt(picker.import.getBounds().getCentre()) == &picker.import
+                  && starter->screenshot(evidence.getChildFile("search-local-lookup.png")).isEmpty());
             picker.search.setText("Trim", false); picker.search.onTextChange();
+            check("the next match restores the original list with the file key out of its way",
+                  picker.list.isVisible() && !picker.list.getBounds().intersects(picker.import.getBounds()));
             MachinePicker::Choice trim; trim.builtin = "Trim";
             check("the full catalogue finds a builtin outside the common list",
                 picker.restoreSelection(trim) && picker.selectedChoice() && picker.selectedChoice()->builtin == "Trim");
@@ -12439,7 +13413,7 @@ juce::var RackView::insertDisclosureChecks(const juce::File& evidence)
             && outer.getLocalBounds().withSize(outer.getViewWidth(), outer.getViewHeight())
                 .contains(outer.getLocalArea(activeSlot, activeSlot->getLocalBounds()))
             && panel->viewport.getViewHeight() >= panel->content->getHeight());
-        check("a fixed-size guided effect uses the folded rail's space to show more of the rack",
+        check("a guided effect at its natural height uses the folded rail's space to show more of the rack",
             panel && starter->foldsOutputProtection() && !starter->protect.isVisible()
             && outer.getBottom() == starter->authoringCabinetBounds().getBottom()
             && panel->getHeight() == panel->preferredHeightForWidth(panel->getWidth())
@@ -12448,6 +13422,29 @@ juce::var RackView::insertDisclosureChecks(const juce::File& evidence)
         auto* face = panel && panel->content ? panel->content->findChildWithID("knob:amount") : nullptr;
         auto* knob = face ? dynamic_cast<juce::Slider*>(face->findChildWithID("amount")) : nullptr;
         auto* parameter = panel && !panel->processor.getParameters().isEmpty() ? panel->processor.getParameters()[0] : nullptr;
+        if (panel && knob)
+        {
+            starter->focusedPanel = true;
+            starter->setWorkspaceNavigationExternal(true);
+            starter->setSize(1040, 608);
+            const auto hit = starter->getLocalArea(knob, knob->getLocalBounds());
+            auto* target = starter->getComponentAt(hit.getCentre());
+            check("listening effect uses the whole bay and keeps the control under its painted grip",
+                starter->screenshot(evidence.getChildFile("daily-warmth.png")).isEmpty()
+                && panel->sharesHeader() && !starter->sessionTitle.isVisible()
+                && panel->content->getWidth() == panel->viewport.getViewWidth()
+                && panel->content->getHeight() == panel->viewport.getViewHeight()
+                && panel->content->getTransform().isIdentity()
+                && panel->getBounds() == starter->authoringCabinetBounds().withTop(0) && !outer.isVisible()
+                && panel->viewport.getY() == starter->authoringCabinetBounds().getY()
+                && !starter->machineDivider.isVisible() && !panel->expand.isVisible()
+                && panel->close.getButtonText() == juce::String::fromUTF8("效果架")
+                && target && (target == knob || knob->isParentOf(target))
+                && starter->engine.routingConnections() == actual);
+            starter->focusedPanel = false;
+            starter->setWorkspaceNavigationExternal(false);
+            starter->setSize(1040, 636);
+        }
         const auto startAmount = parameter ? parameter->getValue() : 0.f;
         if (knob) knob->setValue(knob->getValue() < knob->getMaximum() ? knob->getMaximum() : knob->getMinimum(), juce::sendNotificationSync);
         const bool tuned = knob && parameter && pumpUntil([&] { return parameter->getValue() != startAmount; });
@@ -12489,6 +13486,534 @@ juce::var RackView::insertDisclosureChecks(const juce::File& evidence)
             folded && disabled && enabled && expanded && starter->nodeViewport.getBounds() == guidedBounds
             && starter->engine.routingConnections() == originalRoutes && !starter->engine.running && !starter->engine.device);
         starter->setVisible(false); starter->removeFromDesktop();
+    }
+    {
+        auto owner = std::make_unique<RackView>(true, false);
+        auto& view = *owner;
+        view.stopTimer(); view.focusedPanel = true; view.setSize(844, 608);
+        view.setWorkspaceNavigationExternal(true); view.showAuthoringNodes(false);
+        view.addToDesktop(0); view.setVisible(true);
+        auto& desk = view.nodeCanvas->cabinet;
+        for (int i = 0; i < 5; ++i) view.nodeCanvas->addParallelChannel(-18.f);
+        const auto snapshot = juce::JSON::toString(view.engine.session());
+        const auto selected = desk.selectedMixerChannel();
+        const auto crowded = [&] { return !desk.joinedFaders() && desk.parallelEffect.isShowing()
+            && desk.deskBounds.getY() == 46 && desk.channelSelect.isShowing()
+            && !desk.parallelEffect.getBounds().intersects(desk.deskBounds); };
+        const auto narrow = crowded() && desk.deskProjection().strips.size() == 5;
+        view.setSize(1520, 608);
+        const auto wide = desk.joinedFaders() && !desk.parallelEffect.isShowing() && desk.deskBounds.getY() == 4;
+        view.setSize(844, 608);
+        check("a crowded bank recovers its toolbar at either end of a resize without touching the mix",
+              narrow && wide && crowded() && desk.selectedMixerChannel() == selected
+              && juce::JSON::toString(view.engine.session()) == snapshot && !view.engine.running && !view.engine.device);
+        check("stored channel numbers and custom labels only use a local alias at the matching factory index",
+              SignalCabinet::Card::faderCaption("CHANNEL 7", 0) == "CHANNEL 7"
+              && SignalCabinet::Card::faderCaption("CHANNEL 1 B", 0) == "CHANNEL 1 B"
+              && SignalCabinet::Card::faderCaption("Bass", 2) == "Bass");
+        view.setVisible(false); view.removeFromDesktop();
+    }
+    {
+        auto owner = std::make_unique<RackView>(true, false);
+        auto& view = *owner;
+        view.stopTimer(); view.focusedPanel = true; view.setSize(844, 508);
+        view.setWorkspaceNavigationExternal(true); view.showAuthoringNodes(false);
+        view.addToDesktop(0); view.setVisible(true);
+        auto& desk = view.nodeCanvas->cabinet;
+        desk.select("OUTPUT");
+        const auto before = juce::JSON::toString(view.engine.session());
+        const auto clean = [&] { return !view.engine.running && !view.engine.device && !view.machineEditor
+            && !view.machinePicker && !view.canUndoStructure() && juce::JSON::toString(view.engine.session()) == before; };
+        const auto hit = [&](juce::Component* control)
+        {
+            if (!control || !control->isShowing() || !control->isEnabled()) return false;
+            const auto r = view.getLocalArea(control, control->getLocalBounds());
+            auto* leaf = view.getComponentAt(r.getCentre());
+            return view.getLocalBounds().contains(r) && leaf && (leaf == control || control->isParentOf(leaf));
+        };
+        auto* search = desk.findChildWithID("listening-start");
+        const auto child = [search](const char* id) { return search ? search->findChildWithID(id) : nullptr; };
+        auto* query = dynamic_cast<juce::TextEditor*>(child("listening-start-query"));
+        auto* add = dynamic_cast<juce::Button*>(child("listening-start-add"));
+        auto* library = dynamic_cast<juce::Button*>(child("listening-search-library"));
+        auto* examples = dynamic_cast<juce::Button*>(child("listening-start-examples"));
+        auto* list = dynamic_cast<juce::ListBox*>(child("listening-start-results"));
+        const auto common = [&]
+        {
+            return hit(query) && hit(examples) && hit(&desk.insertAdd) && !hit(add)
+                && std::all_of(desk.starterKeys.begin(), desk.starterKeys.end(), [&](auto& key)
+                { return hit(&key) && !key.getBounds().intersects(search->getBounds()); });
+        };
+        const bool fits = common() && clean() && view.screenshot(evidence.getChildFile("daily-find-844.png")).isEmpty();
+        check("the smallest stopped stereo rack offers a field without losing a common effect or the library", fits);
+        const auto groupKey = [&](int index) -> juce::Button*
+        {
+            auto* groups = desk.findChildWithID("listening-banks");
+            return groups ? dynamic_cast<juce::Button*>(groups->findChildWithID("listening-bank-" + juce::String(index))) : nullptr;
+        };
+        const auto chooseGroup = [&](int index)
+        {
+            auto* target = groupKey(index);
+            if (!hit(target) || !target->onClick) return false;
+            target->onClick();
+            return hit(target) && target->getToggleState();
+        };
+        const auto choice = [&](const char* id) { return dynamic_cast<juce::Button*>(desk.findChildWithID(juce::String("starterEffect-") + id)); };
+        const bool eqReadyHere = fits && chooseGroup(1) && hit(choice("parametric-eq-linear-short"))
+            && hit(choice("dynamic-eq")) && !desk.starterKeys.front().isVisible() && hit(&desk.insertAdd)
+            && !desk.insertAdd.getBounds().intersects(desk.findChildWithID("listening-banks")->getBounds()) && clean();
+        check("an empty output rack browses equalizers without opening the library or changing the session",
+            eqReadyHere && view.screenshot(evidence.getChildFile("daily-find-equalisers-844.png")).isEmpty()
+            && chooseGroup(0) && common() && clean());
+        auto* peer = view.getPeer();
+        if (fits) desk.starterKeys.front().grabKeyboardFocus();
+        const bool focused = fits && peer && peer->handleKeyPress(juce::KeyPress('F', juce::ModifierKeys::ctrlModifier, 0))
+            && query->hasKeyboardFocus(false);
+        if (fits) examples->triggerClick();
+        const bool shown = fits && list && pumpUntil([&] { return list->isShowing() && list->getListBoxModel()->getNumRows() == 6; });
+        if (shown) query->onEscapeKey();
+        check("Find and hearing examples stay on the rack and Escape restores all six keys",
+            shown && focused && common() && clean() && query->hasKeyboardFocus(false));
+        const auto type = [&](const juce::String& word)
+        {
+            if (!hit(query)) return;
+            query->setText(word, false); query->onTextChange();
+        };
+        type("PEQ");
+        const bool peq = hit(add) && add->getButtonText().contains(juce::String::fromUTF8("五段均衡"))
+            && !desk.starterKeys.front().isShowing() && !desk.insertAdd.isShowing() && hit(library);
+        if (peq) query->onReturnKey();
+        const bool preview = peq && list && list->hasKeyboardFocus(true) && clean()
+            && view.screenshot(evidence.getChildFile("daily-find-peq.png")).isEmpty();
+        view.setSize(1180, 648);
+        check("Return only previews the matching effect and a resize keeps the query with no audio action",
+            preview && hit(add) && query->getText() == "PEQ" && clean());
+        if (preview)
+        {
+            query->setText("EQ", false);
+            add->onClick(); // Selection for PEQ predates the text edit.
+        }
+        check("confirming while a new query awaits notification cannot insert the previous match", preview && clean());
+        const auto pluginName = juce::String("YourRack test plug-in");
+        type(pluginName);
+        const bool noMatch = !hit(add) && hit(library) && clean();
+        if (noMatch) library->triggerClick();
+        const bool carried = noMatch && pumpUntil([&] { return view.machinePicker != nullptr; })
+            && view.machinePicker->search.getText() == pluginName;
+        if (view.machinePicker) view.machinePicker->cancel.triggerClick();
+        check("a plug-in query passes to the full library and cancelling does not edit the rack",
+            carried && pumpUntil([&] { return !view.machinePicker; }) && clean() && hit(query));
+        type(juce::String::fromUTF8("人声听不清"));
+        const bool ready = hit(add) && clean() && view.screenshot(evidence.getChildFile("daily-find-request.png")).isEmpty();
+        if (ready) add->triggerClick();
+        auto* editor = ready && pumpUntil([&] { return view.machineEditor != nullptr; }) ? view.machineEditor.get() : nullptr;
+        auto* fader = editor && editor->content ? editor->content->findChildWithID("voicing-fader:presence") : nullptr;
+        auto* slider = fader ? dynamic_cast<juce::Slider*>(fader->findChildWithID("presence")) : nullptr;
+        check("a confirmed listening direction reveals one neutral presence fader in one stopped effect",
+            hit(fader) && slider && slider->getValue() == 0. && desk.deskProjection().output.inserts.size() == 1
+            && !search->isShowing() && !view.engine.running && !view.engine.device);
+        if (editor) view.closeMachineEditor(true);
+        const bool undone = editor && !view.machineEditor && view.canUndoStructure() && view.undoLastStructureEdit().isEmpty();
+        check("one Undo restores all six common effects with a clear field", undone && common() && query->isEmpty() && clean());
+        type("PEQ");
+        if (hit(add)) query->onReturnKey();
+        const bool accepted = hit(add) && list && list->hasKeyboardFocus(true) && peer
+            && peer->handleKeyPress(juce::KeyPress(juce::KeyPress::returnKey))
+            && pumpUntil([&] { return view.machineEditor != nullptr; });
+        check("Return from the focused PEQ result inserts the requested processor in the stereo path",
+            accepted && juce::JSON::toString(view.engine.session()).contains("\"parametric-eq\"")
+            && desk.deskProjection().output.inserts.size() == 1 && !view.engine.running && !view.engine.device);
+        if (view.machineEditor) view.closeMachineEditor(true);
+        if (view.canUndoStructure()) view.undoLastStructureEdit();
+        type("EQ");
+        const auto pending = hit(add);
+        juce::Component::SafePointer<juce::Button> oldAdd(add);
+        if (pending)
+        {
+            add->triggerClick(); // Old Invoke in flight when the branch takes focus.
+            view.nodeCanvas->addParallelChannel(-18.f);
+        }
+        const auto branchId = desk.selectedMixerChannel();
+        const auto branched = juce::JSON::toString(view.engine.session());
+        if (oldAdd) oldAdd->onClick();
+        view.setSize(844, 508);
+        auto* local = desk.findChildWithID("listening-start");
+        auto* localQuery = local ? dynamic_cast<juce::TextEditor*>(local->findChildWithID("listening-start-query")) : nullptr;
+        check("a previously displayed result cannot insert into a new parallel mix", pending
+            && !oldAdd && hit(localQuery) && localQuery->isEmpty()
+            && !view.machineEditor && desk.showsChannelStarters() && desk.deskProjection().output.inserts.empty()
+            && branched == juce::JSON::toString(view.engine.session()));
+        const auto localKey = [&](const char* id) -> juce::Button*
+        {
+            if (auto* widget = desk.findChildWithID("listening-start"))
+                return dynamic_cast<juce::Button*>(widget->findChildWithID(id));
+            return nullptr;
+        };
+        const auto localType = [&](const juce::String& word)
+        {
+            auto* widget = desk.findChildWithID("listening-start");
+            auto* field = widget ? dynamic_cast<juce::TextEditor*>(widget->findChildWithID("listening-start-query")) : nullptr;
+            if (!hit(field)) return false;
+            field->setText(word, false);
+            field->onTextChange();
+            return true;
+        };
+        const auto mutedOnly = [&](int count)
+        {
+            const auto* channel = desk.card(branchId);
+            const auto* strip = desk.deskProjection().strip(branchId);
+            return channel && channel->state.mute && channel->state.lane >= 0 && strip && int(strip->inserts.size()) == count
+                && std::abs(view.engine.lanes[size_t(channel->state.lane)]->gainDb + 18.f) < .01f
+                && desk.deskProjection().output.inserts.empty() && !view.engine.running && !view.engine.device;
+        };
+        const auto untouched = [&] { return mutedOnly(0) && juce::JSON::toString(view.engine.session()) == branched; };
+        const bool savedNarrow = view.screenshot(evidence.getChildFile("daily-parallel-844.png")).isEmpty();
+        const bool narrow = savedNarrow && hit(localQuery) && localQuery->isEmpty() && hit(&desk.insertAdd)
+            && std::all_of(desk.starterKeys.begin(), desk.starterKeys.end(), [&](auto& key)
+            { return hit(&key) && !key.getBounds().intersects(local->getBounds()); });
+        if (narrow) desk.starterKeys.front().grabKeyboardFocus();
+        const bool here = narrow && peer && peer->handleKeyPress(juce::KeyPress('F', juce::ModifierKeys::ctrlModifier, 0))
+            && localQuery->hasKeyboardFocus(false);
+        check("the smallest parallel rack has six choices and Ctrl F targets its own field", here && untouched());
+        const bool findEq = localType("PEQ") && hit(localKey("listening-start-add")) && hit(localKey("listening-search-library"))
+            && view.screenshot(evidence.getChildFile("daily-parallel-peq-844.png")).isEmpty();
+        view.setSize(1040, 608);
+        auto* commitEq = localKey("listening-start-add");
+        const bool eqReady = findEq && hit(commitEq) && commitEq->getButtonText().contains(juce::String::fromUTF8("五段均衡"))
+            && untouched();
+        if (eqReady) commitEq->triggerClick();
+        const bool placed = eqReady && pumpUntil([&] { return mutedOnly(1); }) && !view.machineEditor
+            && desk.selectedMixerChannel() == branchId && hit(&desk.card(branchId)->mute)
+            && juce::JSON::toString(view.engine.session()).contains("\"parametric-eq\"");
+        check("the found EQ follows only its original muted strip across resize and undo restores that exact empty branch",
+            placed && view.undoLastStructureEdit().isEmpty() && untouched());
+        desk.revealChannelInsertRack(branchId);
+        const bool pluginQuery = localType(pluginName) && hit(localKey("listening-search-library"));
+        if (pluginQuery) localKey("listening-search-library")->triggerClick();
+        const bool carriedLocal = pluginQuery && pumpUntil([&] { return view.machinePicker != nullptr; })
+            && view.machinePicker->search.getText() == pluginName;
+        if (view.machinePicker) view.machinePicker->cancel.triggerClick();
+        check("the same plug-in name reaches the parallel library and cancelling leaves that branch unchanged",
+            carriedLocal && pumpUntil([&] { return !view.machinePicker; }) && untouched());
+        view.setSize(844, 508);
+        const bool hear = localType(juce::String::fromUTF8("人声听不清")) && hit(localKey("listening-start-add"))
+            && view.screenshot(evidence.getChildFile("daily-parallel-request-844.png")).isEmpty();
+        if (hear) localKey("listening-start-add")->triggerClick();
+        auto* panel = hear && pumpUntil([&] { return view.machineEditor != nullptr; }) ? view.machineEditor.get() : nullptr;
+        auto* presence = panel && panel->content ? panel->content->findChildWithID("voicing-fader:presence") : nullptr;
+        auto* amount = presence ? dynamic_cast<juce::Slider*>(presence->findChildWithID("presence")) : nullptr;
+        const auto label = juce::String::fromUTF8("通道 1 · 静音");
+        const bool named = panel && panel->machineName.getProperties()["auraMachinePath"].toString() == label
+            && panel->machineChoice.getProperties()["auraMachinePath"].toString() == label
+            && !panel->machineName.getTitle().contains("CHANNEL") && desk.card(branchId)
+            && desk.card(branchId)->state.name == "CHANNEL 1";
+        const bool neutral = named && hit(presence) && amount && amount->getValue() == 0. && mutedOnly(1)
+            && view.screenshot(evidence.getChildFile("daily-parallel-presence-844.png")).isEmpty();
+        if (panel) view.closeMachineEditor(true);
+        check("a specific listening request reveals its neutral control without unmuting, changing volume or editing OUTPUT",
+            neutral && view.canUndoStructure() && view.undoLastStructureEdit().isEmpty() && untouched());
+        const bool mixBank = chooseGroup(2) && hit(choice("loudness-meter")) && hit(choice("stereo-field"))
+            && hit(choice("channel-alignment")) && hit(&desk.insertAdd) && untouched()
+            && view.screenshot(evidence.getChildFile("daily-parallel-tools-844.png")).isEmpty();
+        if (mixBank) choice("stereo-field")->triggerClick();
+        const bool addedWidth = mixBank && pumpUntil([&] { return mutedOnly(1); })
+            && juce::JSON::toString(view.engine.session()).contains("\"stereo-field\"")
+            && !hit(groupKey(2)) && desk.selectedMixerChannel() == branchId;
+        if (view.machineEditor) view.closeMachineEditor(true);
+        check("a direct stereo control belongs to the muted parallel strip and one undo leaves every route untouched",
+            addedWidth && view.canUndoStructure() && view.undoLastStructureEdit().isEmpty() && untouched());
+        view.setVisible(false); view.removeFromDesktop();
+    }
+    {
+        auto owner = std::make_unique<RackView>(true, false);
+        auto& view = *owner;
+        view.stopTimer(); view.focusedPanel = true; view.setSize(1040, 608);
+        view.engine.renameSession(juce::String::fromUTF8("我的效果架"));
+        view.sessionTitle.setText(view.engine.sessionTitle(), juce::dontSendNotification);
+        view.setWorkspaceNavigationExternal(true); view.showAuthoringNodes(false);
+        view.addToDesktop(0); view.setVisible(true);
+        auto& desk = view.nodeCanvas->cabinet;
+        desk.select("OUTPUT");
+        auto* firstTone = desk.findChildWithID("starterEffect-Warmth");
+        auto* fullLibrary = desk.findChildWithID("cabinet-add-insert");
+        const auto hitsStarter = [&](juce::Component* key) {
+            return key && key->isShowing() && key->isEnabled()
+                && view.getComponentAt(view.getLocalArea(key, key->getLocalBounds()).getCentre()) == key;
+        };
+        check("the first stopped slot uses the same single heading and clickable choices before opening an editor",
+              desk.listeningStack() && hitsStarter(firstTone) && hitsStarter(fullLibrary) && !view.undoStructure.isVisible()
+              && view.screenshot(evidence.getChildFile("daily-empty-stopped.png")).isEmpty());
+        const auto plain = juce::JSON::toString(view.engine.session());
+        view.nodeCanvas->addParallelChannel(-18.f);
+        const auto faderId = desk.selectedMixerChannel();
+        auto* fader = desk.card(faderId);
+        const auto onDesk = [&]
+        {
+            return fader && fader->state.lane >= 0 && fader->state.mute && fader->mute.isShowing()
+                && desk.joinedFaders() && !desk.parallelEffect.isShowing() && !desk.viewTools.isShowing()
+                && desk.deskBounds.getY() == 4 && desk.channelSelect.isShowing()
+                && fader->deskFaceName() == juce::String::fromUTF8("通道 1")
+                && fader->state.name == "CHANNEL 1" && desk.channelSelect.guidedChannel == fader->deskFaceName()
+                && !desk.channelSelect.getBounds().intersects(desk.rackBayBounds)
+                && hitsStarter(firstTone) && hitsStarter(fullLibrary);
+        };
+        check("the first muted branch keeps one daily title and displays a local alias without renaming storage",
+              onDesk() && view.screenshot(evidence.getChildFile("daily-parallel-1040.png")).isEmpty());
+        const auto branch = juce::JSON::toString(view.engine.session());
+        desk.revealEndpoint("OUTPUT");
+        const auto unlit = !desk.showsChannelStarters() && !firstTone->isShowing();
+        desk.revealChannelInsertRack(faderId);
+        check("the six choices belong only to the selected strip, never the main output of an empty mix",
+              unlit && onDesk() && juce::JSON::toString(view.engine.session()) == branch);
+        if (fader && fader->state.lane >= 0) fader->gain.setValue(-24., juce::sendNotificationSync);
+        const auto tuned = fader && fader->state.lane >= 0
+            && std::abs(view.engine.lanes[size_t(fader->state.lane)]->gainDb + 24.f) < .01f;
+        check("undo after moving the new muted fader returns to the exact original history and starter row",
+              tuned && view.canUndoStructure() && view.undoLastStructureEdit().isEmpty()
+              && juce::JSON::toString(view.engine.session()) == plain && desk.listeningStack() && hitsStarter(firstTone));
+        const auto chooser = []() -> juce::Component* {
+            auto* box = juce::Component::getCurrentlyModalComponent();
+            return box ? box->findChildWithID("listening-effects") : nullptr;
+        };
+        const auto choose = [&](const char* name) {
+            if (!pumpUntil([&]{return chooser() || view.machinePicker;} ) || !chooser()) return false;
+            auto* key = dynamic_cast<juce::Button*>(chooser()->findChildWithID(name));
+            if (!key || !key->isShowing() || !key->isEnabled()
+                || view.getComponentAt(view.getLocalArea(key, key->getLocalBounds()).getCentre()) != key) return false;
+            key->triggerClick();
+            return pumpUntil([]{return !juce::Component::getCurrentlyModalComponent();});
+        };
+        const bool started = view.nodeCanvas->insertBuiltin("OUTPUT", "Warmth", true).isEmpty() && view.machineEditor;
+        check("undo appears in the stopped header as soon as the first choice can be removed",
+              started && view.undoStructure.isVisible() && view.undoStructure.isEnabled()
+              && !view.undoStructure.getBounds().intersects(view.rackMenu.getBounds()));
+        const auto first = view.machineEditorId;
+        const auto mounted = view.machineEditorGeneration;
+        const auto before = juce::JSON::toString(view.engine.session());
+        if (started) view.machineEditor->append.triggerClick();
+        const bool offered = started && pumpUntil([&]{ return chooser() || view.machinePicker; }) && chooser();
+        const bool same = offered && view.machineEditor && view.machineEditorGeneration == mounted
+            && !view.machinePicker && view.screenshot(evidence.getChildFile("daily-add-at-effect.png")).isEmpty();
+        const bool cancel = offered && choose("listening-cancel");
+        check("cancelling an add inside the effect keeps the same editor and exact sound",
+            same && cancel && view.machineEditor && view.machineEditorGeneration == mounted
+            && view.machineEditorId == first && juce::JSON::toString(view.engine.session()) == before);
+        if (cancel && view.machineEditor) view.machineEditor->append.triggerClick();
+        const bool picked = cancel && choose("listening-add-crossfeed")
+            && pumpUntil([&]{return view.machineEditor && view.machineEditorId != first;});
+        const auto second = view.machineEditorId;
+        check("the nested chooser opens the second insert after the first on both channels",
+            picked && view.nodeCanvas->listeningTail() == second
+            && desk.deskProjection().output.inserts == std::vector<juce::String>{first, second}
+            && view.engine.routingConnections().size() == 6 && !view.engine.running && !view.engine.device);
+        const auto savedPair = juce::JSON::toString(view.engine.session());
+        if (picked)
+        {
+            const auto generation = view.machineEditorGeneration;
+            auto& mountedEditor = *view.machineEditor;
+            const auto reaches = [&](juce::Component& control)
+            {
+                const auto r = view.getLocalArea(&control, control.getLocalBounds());
+                auto* leaf = view.getComponentAt(r.getCentre());
+                return control.isShowing() && view.getLocalBounds().contains(r) && leaf
+                    && (leaf == &control || control.isParentOf(leaf));
+            };
+            bool reachable = true;
+            for (int width : {1040, 844, 1280, 1680, 2056})
+            {
+                view.setSize(width, 608);
+                const auto row = view.getLocalArea(&mountedEditor, mountedEditor.sharedRow);
+                auto* neighbour = mountedEditor.effectKeys.findChildWithID("effect-order-01");
+                const auto& selector = mountedEditor.machineChoice;
+                const bool numbered = mountedEditor.effectKeys.isShowing() && neighbour && reaches(*neighbour)
+                    && !mountedEditor.previousMachine.isShowing() && !mountedEditor.nextMachine.isShowing()
+                    && !selector.getBounds().intersects(mountedEditor.getLocalArea(neighbour, neighbour->getLocalBounds()))
+                    && selector.getSelectedId() == 2;
+
+                reachable &= mountedEditor.sharesHeader() && !view.sessionTitle.isVisible()
+                    && reaches(mountedEditor.effectPower) && mountedEditor.effectPower.getWidth() >= 50
+                    && mountedEditor.effectPower.getX() >= mountedEditor.effectKeys.getRight()
+                    && mountedEditor.effectPower.getRight() <= mountedEditor.append.getX()
+                    && reaches(mountedEditor.close) && reaches(mountedEditor.append) && reaches(mountedEditor.machineChoice)
+                    && numbered && view.save.getButtonText() == juce::String::fromUTF8("保存并返回")
+                    && view.rackMenu.getTitle() == juce::String::fromUTF8("机架操作")
+                    && reaches(view.undoStructure) && reaches(view.rackMenu) && reaches(view.save)
+                    && !row.intersects(view.undoStructure.getBounds()) && mountedEditor.machineChoice.getWidth() >= 140
+                    && mountedEditor.close.getY() == view.save.getY()
+                    && mountedEditor.viewport.getY() >= mountedEditor.close.getBottom();
+                if (width == 1040 || width == 844)
+                    reachable &= view.screenshot(evidence.getChildFile("daily-joined-" + juce::String(width) + ".png")).isEmpty();
+            }
+            check("the compact draft and editor use one working strip with all actions reachable at five widths", reachable);
+            view.setSize(820, 514);
+            check("a narrow window falls back to separate rows on the same editor and session",
+                !mountedEditor.sharesHeader() && !mountedEditor.effectKeys.isVisible() && view.sessionTitle.isVisible() && reaches(mountedEditor.close)
+                && reaches(mountedEditor.machineChoice) && reaches(view.save) && view.machineEditorGeneration == generation
+                && view.machineEditorId == second && juce::JSON::toString(view.engine.session()) == savedPair);
+            view.setSize(1040, 608);
+            const auto tap = [&](const char* id, const juce::String& target)
+            {
+                if (!view.machineEditor) return false;
+                auto* button = dynamic_cast<juce::Button*>(view.machineEditor->effectKeys.findChildWithID(id));
+                if (!button || !reaches(*button)) return false;
+                button->triggerClick();
+                return pumpUntil([&]{return view.machineEditor && view.machineEditorId == target;})
+                    && view.machineEditor->effectKeys.isShowing() && reaches(view.machineEditor->machineChoice)
+                    && !view.engine.running && !view.engine.device && juce::JSON::toString(view.engine.session()) == savedPair;
+            };
+            view.setSize(844, 608);
+            const bool firstOpened = tap("effect-order-01", first);
+            const bool secondOpened = firstOpened && tap("effect-order-02", second);
+            view.setSize(1040, 608);
+            check("switching by name opens the actual first and second editor without reordering or saving",
+                firstOpened && secondOpened);
+            if (secondOpened)
+            {
+                view.setSize(844, 608);
+                const auto current = view.machineEditorGeneration;
+                const auto layout = [&]
+                {
+                    auto& panel = *view.machineEditor;
+                    return std::array{panel.close.getBounds(), panel.effectKeys.getBounds(), panel.effectPower.getBounds(),
+                                      panel.append.getBounds(), panel.machineChoice.getBounds()};
+                };
+                auto& panel = *view.machineEditor;
+                const auto fixed = layout();
+                const auto power = [&](bool off)
+                {
+                    if (!reaches(panel.effectPower)) return false;
+                    panel.effectPower.triggerClick();
+                    if (!pumpUntil([&]{ return view.machineEditorGeneration != current
+                        || panel.effectPower.getToggleState() == off; }) || view.machineEditorGeneration != current) return false;
+                    return fixed == layout() && panel.machineChoice.getSelectedId() == 2
+                        && bool(panel.machineChoice.getProperties()["auraEffectKeyOff"]) == off
+                        && panel.machineChoice.getItemText(1).contains(juce::String::fromUTF8("已关闭")) == off
+                        && !panel.nextMachine.isShowing() && !panel.previousMachine.isShowing()
+                        && panel.focusSlot && panel.focusSlot->bypass.getToggleState() == off
+                        && view.machineEditorId == second && !view.engine.running && !view.engine.device
+                        && desk.deskProjection().output.inserts == std::vector<juce::String>{first, second};
+                };
+                const bool off = power(true);
+                const bool dim = off && view.screenshot(evidence.getChildFile("daily-joined-off-844.png")).isEmpty();
+                const bool on = view.machineEditorGeneration == current && power(false);
+                check("the panel switch bypasses only the selected draft effect and restores its exact session",
+                    dim && on && juce::JSON::toString(view.engine.session()) == savedPair);
+                view.setSize(1040, 608);
+            }
+            auto* neighbour = secondOpened ? view.machineEditor->effectKeys.findChildWithID("effect-order-01") : nullptr;
+            if (neighbour) neighbour->grabKeyboardFocus();
+            const bool escaped = neighbour && neighbour->hasKeyboardFocus(false) && view.getPeer()
+                && view.getPeer()->handleKeyPress(juce::KeyPress(juce::KeyPress::escapeKey))
+                && pumpUntil([&]{return !view.machineEditor;});
+            check("Escape from a neighbouring effect returns to the same rack without changing the chain",
+                escaped && view.sessionTitle.isVisible() && !view.machineEditor && reaches(view.save)
+                && juce::JSON::toString(view.engine.session()) == savedPair);
+        }
+        if (picked && desk.insertAdd.isShowing()) desk.insertAdd.triggerClick();
+        const bool row = picked && choose("listening-library") && pumpUntil([&]{return view.machinePicker != nullptr;});
+        check("the add slot on the rack opens the full library through the same compact chooser",
+            row && view.machinePicker->currentGroup() != MachinePicker::Group::starter && !view.machineEditor
+            && juce::JSON::toString(view.engine.session()) == savedPair);
+        if (row && view.machinePicker)
+        {
+            auto& catalogue = view.machinePicker->list;
+            auto* viewport = catalogue.getViewport();
+            const int selected = catalogue.getSelectedRow();
+            const auto sendWheel = [&](float delta, bool smooth = false)
+            {
+                auto* hit = catalogue.getComponentAt(catalogue.getLocalBounds().getCentre());
+                if (!hit || hit == &catalogue || hit == viewport || !viewport->isParentOf(hit)) return false;
+                const auto p = hit->getLocalPoint(&catalogue, catalogue.getLocalBounds().getCentre()).toFloat();
+                const auto now = juce::Time::getCurrentTime();
+                const juce::MouseEvent e(juce::Desktop::getInstance().getMainMouseSource(), p, {},
+                                         0, 0, 0, 0, 0, hit, hit, now, p, now, 0, false);
+                juce::MouseWheelDetails wheel{};
+                wheel.deltaY = delta;
+                wheel.isSmooth = smooth;
+                hit->mouseWheelMove(e, wheel);
+                return true;
+            };
+            viewport->setViewPosition(0, 0);
+            const bool input = sendWheel(-.125f);
+            const int first = viewport->getViewPositionY();
+            const bool animated = hifi::ControlMotion::allowed();
+            const int stride = juce::roundToInt(catalogue.getRowHeight() * 1.75f);
+            const bool pickup = input && first > 0 && (animated ? first < stride && catalogue.motionActive() : first == stride);
+            const bool rest = pumpUntil([&]{return !catalogue.motionActive();});
+            check("wheel over an effect row moves immediately and settles on the intended row without selecting it",
+                  pickup && rest && viewport->getViewPositionY() == stride && catalogue.getSelectedRow() == selected);
+            sendWheel(-.125f);
+            const int ahead = viewport->getViewPositionY();
+            sendWheel(.125f);
+            const int reversed = viewport->getViewPositionY();
+            sendWheel(-.01f, true);
+            const int hand = viewport->getViewPositionY();
+            check("direction change starts at the displayed position and touchpad interrupts the glide",
+                  reversed < ahead && hand > reversed && !catalogue.motionActive() && catalogue.getSelectedRow() == selected);
+            if (juce::SystemStats::getEnvironmentVariable("YOURRACK_BROWSE_PROFILE", {}) == "1")
+            {
+                // Observe only this existing device-free native fixture.
+                // Do not force, screenshot, or repaint between wheel messages.
+                struct BrowsePaint final : juce::ComponentListener
+                {
+                    struct Frame { double at, cost; int position; };
+                    std::vector<Frame> samples;
+                    void componentPainted(juce::Component& list, const juce::ComponentPaintDiagnostics& d) override
+                    {
+                        samples.push_back({juce::Time::getMillisecondCounterHiRes(),
+                            d.totalPaintDuration.get<std::chrono::duration<double, std::milli>>(),
+                            static_cast<BrowseList&>(list).getViewport()->getViewPositionY()});
+                    }
+                } trace;
+                trace.samples.reserve(512);
+                viewport->setViewPosition(0, 0);
+                catalogue.addComponentListener(&trace);
+                const auto start = juce::Time::getMillisecondCounterHiRes();
+                int pulses = 0;
+                const bool settled = pumpUntil([&]
+                {
+                    const auto ms = juce::Time::getMillisecondCounterHiRes() - start;
+                    if (pulses < 16 && ms >= 64.0 * pulses)
+                    {
+                        sendWheel(pulses < 8 ? -.125f : .125f);
+                        ++pulses;
+                    }
+                    return pulses == 16 && ms >= 1200. && !catalogue.motionActive();
+                });
+                catalogue.removeComponentListener(&trace);
+                auto* obj = new juce::DynamicObject;
+                juce::var result(obj);
+                juce::Array<juce::var> frames;
+                for (const auto& frame : trace.samples)
+                    frames.add(juce::Array<juce::var>{frame.at - start, frame.cost, frame.position});
+                if (auto* peer = catalogue.getPeer())
+                    obj->setProperty("renderer", peer->getAvailableRenderingEngines()[peer->getCurrentRenderingEngine()]);
+                obj->setProperty("bounds", catalogue.getBounds().toString());
+                obj->setProperty("scale", juce::Component::getApproximateScaleFactorForComponent(&catalogue));
+                obj->setProperty("columns", "catalogue CPU completion ms, inclusive paint ms, scroll y; no forced paints, GPU or DWM FPS");
+                obj->setProperty("settled", settled); obj->setProperty("animated", animated);
+                obj->setProperty("frames", frames);
+                evidence.getChildFile("catalogue-motion.json").replaceWithText(juce::JSON::toString(result));
+            }
+            viewport->setViewPosition(0, 0);
+            sendWheel(-.125f);
+            view.machinePicker->search.setText("EQ", false);
+            view.machinePicker->search.onTextChange();
+            check("filtering immediately stops wheel travel without editing the chain",
+                  !catalogue.motionActive() && viewport->getViewPositionY() == 0
+                  && juce::JSON::toString(view.engine.session()) == savedPair);
+        }
+        if (view.machinePicker) view.machinePicker->cancel.triggerClick();
+        const bool returned = pumpUntil([&] {return view.machinePicker == nullptr;});
+        check("library cancel returns to the same stereo pair without starting a device",
+            row && returned && view.nodeCanvas->listeningTail() == second
+            && juce::JSON::toString(view.engine.session()) == savedPair && !view.engine.running && !view.engine.device);
+        if (auto* menu = dynamic_cast<juce::CallOutBox*>(juce::Component::getCurrentlyModalComponent()))
+        {
+            if (menu->getParentComponent() == &view) menu->dismiss();
+            pumpUntil([]{return !juce::Component::getCurrentlyModalComponent();});
+        }
+        view.setVisible(false); view.removeFromDesktop();
     }
     {
         auto owner = std::make_unique<RackView>(true, false);
@@ -12760,15 +14285,15 @@ juce::var RackView::insertDisclosureChecks(const juce::File& evidence)
         rack.nodeCanvas->refresh();
         check("guided switch reports actual bypass without changing the signal path",
             bypassed && first->bypass.getButtonText() == juce::String::fromUTF8("已关闭")
-            && cabinet.directSignalCaption(260, true) == juce::String::fromUTF8("3 台 · 1 台已关闭   ↓  拖动排序")
-            && cabinet.directSignalCaption(94, true) == juce::String::fromUTF8("1 台已关闭")
+            && cabinet.directSignalCaption(260) == juce::String::fromUTF8("3 台 · 1 台已关闭")
+            && cabinet.directSignalCaption(94) == juce::String::fromUTF8("1 台已关闭")
             && rack.engine.routingConnections() == routes && !slots[1]->bypass && !slots[2]->bypass
             && rack.screenshot(evidence.getChildFile("guided-effect-bypassed-1040.png")).isEmpty());
         first->bypass.triggerClick();
         const bool enabled = pumpUntil([&] { return !slots[0]->bypass.load(); });
         rack.nodeCanvas->refresh();
         check("same guided switch restores the same machine", enabled
-            && !cabinet.directSignalCaption(260, true).contains(juce::String::fromUTF8("已关闭"))
+            && !cabinet.directSignalCaption(260).contains(juce::String::fromUTF8("已关闭"))
             && first->bypass.getButtonText() == juce::String::fromUTF8("已开启")
             && slots[0]->processor.get() == processors[0]);
     }
@@ -13575,6 +15100,42 @@ juce::var RackView::newMachineCameraChecks(const juce::File& evidence)
         && std::abs(cabinet.nodeViewScale() - fineTarget) < .0001f
         && (fineAnchor * cabinet.nodeViewScale() - cabinet.nodeCameraPosition()).getDistanceFrom(zoomOrigin) < .05f
         && rack.engine.routingConnections() == wheelRoutes && juce::JSON::toString(rack.engine.session()) == wheelDocument);
+    {
+        const auto base = cabinet.nodeViewScale();
+        const auto pan = cabinet.nodeCameraPosition();
+        for (int i = 0; i != 3; ++i) cabinet.wheelCameraAt(zoomOrigin, detent);
+        cabinet.advanceNodeCameraAt(cabinet.cameraStartedAt + 13.);
+        const auto shown = cabinet.nodeViewScale();
+        const auto pixel = zoomOrigin + juce::Point<float>(35.f, 18.f);
+        const auto fixed = (cabinet.nodeCameraPosition() + pixel) / shown;
+        auto reverse = detent; reverse.deltaY *= -1;
+        cabinet.wheelCameraAt(pixel, reverse);
+        const bool kept = cabinet.nodeViewScale() == shown;
+        cabinet.advanceNodeCameraAt(cabinet.cameraStartedAt + 16.);
+        const bool turned = cabinet.nodeViewScale() > shown
+            && (fixed * cabinet.nodeViewScale() - cabinet.nodeCameraPosition()).getDistanceFrom(pixel) < .05f;
+        cabinet.advanceNodeCameraAt(cabinet.cameraStartedAt + 181.);
+        check("reversing a queued zoom follows the new pointer on its first frame without an old-direction tail",
+            shown < base && kept && turned && !cabinet.nodeCameraAnimating()
+            && (fixed * cabinet.nodeViewScale() - cabinet.nodeCameraPosition()).getDistanceFrom(pixel) < .05f);
+        cabinet.requestNodeCamera(base, pan / base, {}, false);
+        auto across = detent; across.deltaX = detent.deltaY; across.deltaY = 0;
+        for (int i = 0; i != 3; ++i) cabinet.wheelCameraAt(zoomOrigin, across);
+        cabinet.advanceNodeCameraAt(cabinet.cameraStartedAt + 10.);
+        const auto strip = cabinet.nodeCameraPosition();
+        across.deltaX = -across.deltaX;
+        cabinet.wheelCameraAt(zoomOrigin, across);
+        cabinet.advanceNodeCameraAt(cabinet.cameraStartedAt + 16.);
+        const auto turning = cabinet.nodeCameraPosition();
+        across.isSmooth = true; across.deltaX = -.01f;
+        cabinet.wheelCameraAt(zoomOrigin, across);
+        const auto finger = cabinet.nodeCameraPosition();
+        check("horizontal reversal and trackpad handoff start at the displayed pose without adding inertia",
+            strip.x > pan.x && turning.x < strip.x && std::abs(finger.x - turning.x - 3.2f) < .02f
+            && std::abs(finger.y - turning.y) < .02f && !cabinet.nodeCameraAnimating()
+            && rack.engine.routingConnections() == wheelRoutes && juce::JSON::toString(rack.engine.session()) == wheelDocument);
+        cabinet.requestNodeCamera(base, pan / base, {}, false);
+    }
     // Start at an intentionally distant manual pan, choose a machine, then
     // resize the real window while the drawer owns the shorter viewport.
     cabinet.setReducedCameraMotion(false);
@@ -15260,6 +16821,19 @@ juce::var RackView::mixerUsabilityChecks(const juce::File& evidence)
                     && !drag.readout.isEmpty() && view->getViewArea().contains(drag.readout);
             };
             check("drop readout identifies the original machine and its final slot", showsDrop(0, 7));
+            auto* middle = console.card(initial[4]);
+            const auto mid = view->getLocalPoint(middle, juce::Point<float>{20.f, float(middle->getHeight()/2 + 3)});
+            source->handle.mouseDrag(event(mid, true));
+            const auto badge = console.insertDrag.readout;
+            const bool shifted = showsDrop(0, 4) && rackdrop::shift(1, 0, 4) == -1
+                && rackdrop::shift(4, 0, 4) == -1 && !rackdrop::shift(5, 0, 4) && !rackdrop::shift(0, 0, 4);
+            source->handle.mouseDrag(event(mid.translated(9.f, 6.f), true));
+            check("lifted plate follows the hand inside one gap without moving hit areas or changing signal order",
+                shifted && showsDrop(0, 4) && console.insertDragCurrent()
+                && console.insertDrag.readout == badge.translated(0, 6)
+                && console.insertDrag.readout.getX() < view->getViewArea().getCentreX()
+                && order() == initial && commits == 0);
+            source->handle.mouseDrag(event(destination, true));
             check("drag previews a distant slot while preserving the actual graph until release",order()==initial
                 && target.graphRevision==revision && juce::JSON::toString(target.engine.session())==original);
             check("grabbed machine and its insertion marker render",target.screenshot(evidence.getChildFile("mixer-insert-drag-preview.png")).isEmpty());
@@ -15280,6 +16854,11 @@ juce::var RackView::mixerUsabilityChecks(const juce::File& evidence)
             const auto firstSlot=view->getLocalPoint(console.card(initial.front()),juce::Point<float>{20.f,10.f});
             press();source->handle.mouseDrag(event(firstSlot,true));
             check("upward drag keeps the first-slot readout inside the rack", showsDrop(7, 0));
+            check("only neighbours displaced by the upward drop point down toward the old slot",
+                  rackdrop::shift(0, 7, 0) == 1 && rackdrop::shift(6, 7, 0) == 1 && !rackdrop::shift(7, 7, 0));
+            const juce::Rectangle<int> tight(0, 410, 174, 38);
+            check("a short view clips the badge inside the scrolled board at either edge",
+                  tight.contains(rackdrop::badge(tight, 20.f, 0.f)) && tight.contains(rackdrop::badge(tight, 157.f, 37.f)));
             source->handle.mouseDrag(event({-12.f,firstSlot.y},true));
             check("leaving the rack clears the drop readout before release", console.insertDrag.readout.isEmpty());
             source->handle.mouseDrag(event(firstSlot,true));
@@ -16155,7 +17734,11 @@ juce::var RackView::mixerUsabilityChecks(const juce::File& evidence)
         const auto* createdBranch = console.deskProjection().strips.empty() ? nullptr
             : console.card(console.deskProjection().strips.front().id);
         check("the branch notice stays scoped after selecting the master in the wired desk",
-            createdBranch && createdBranch->state.name.isNotEmpty() && target.notice.contains(createdBranch->state.name)
+            createdBranch && createdBranch->state.name == "CHANNEL 1"
+            && createdBranch->deskFaceName() == juce::String::fromUTF8("通道 1")
+            && target.notice.contains(juce::String::fromUTF8("「通道 1」"))
+            && std::any_of(console.deskApron().legends.begin(), console.deskApron().legends.end(),
+                [&](const auto& legend) { return legend.text == createdBranch->deskFaceName(); })
             && console.channelSelect.guidedChannel == juce::String::fromUTF8("主输出")
             && output && output->deskFaceName() == console.channelSelect.guidedChannel);
         check("embedded minimum-height Mixer render writes",target.screenshot(evidence.getChildFile("embedded-mixer-1040x560.png")).isEmpty());
@@ -16419,13 +18002,16 @@ juce::var RackView::mixerUsabilityChecks(const juce::File& evidence)
         check(linear ? "linear Add selects a real interior draft point" : "minimum Add selects a real interior draft point",
             wanted.points.size()==3 && editor->selectedCurvePoint()==1 && wantedHz>20 && wantedHz<20000
             && wanted.points[1].gainDb==-2 && original->curve().points.size()==2);
+        auto* details=button("curveDetails");
+        if (linear && details) details->onClick();
         juce::Component::SafePointer<GraphicEqEditor> oldEditor(editor);
         auto* apply=button("curveApply");if(apply)apply->onClick();
         const bool queued=slot.processor.get()==original;
         const bool applied=apply && pumpUntil([&]{return target.engine.lanes[0]->slots[0]->processor.get()!=original && editorNow();});
         editor=editorNow();gain=dial("curveGain");hz=dial("curveFrequency");
         check(linear ? "linear Apply restores the interior point and both numeric displays" : "minimum Apply restores the interior point and both numeric displays",
-            queued && applied && !oldEditor && editor && editor->selectedCurvePoint()==1 && editor->draftCurve()==wanted
+            queued && applied && !oldEditor && editor && editor->isDetailView()==linear
+            && editor->selectedCurvePoint()==1 && editor->draftCurve()==wanted
             && editor->draftPhase()==wantedPhase && hz && hz->getValue()==wantedHz && gain && gain->getValue()==-2 && !editor->hasUnappliedDraft());
         if(!applied || !editor || !gain || !hz)continue;
         auto* actual=dynamic_cast<GraphicEqProcessor*>(target.engine.lanes[0]->slots[0]->processor.get());
@@ -17696,6 +19282,25 @@ juce::var RackView::drawerNavigationChecks(const juce::File& evidence)
         reversal->setProperty("delayMs", reversalDelay);
         reversal->setProperty("beforeX", reversing);
         reversal->setProperty("afterX", afterReverse);
+        reset();wheel(-.234375f);wheel(-.234375f);wheel(-.234375f);
+        view.advanceWheelAt(view.wheelStartedAt+10.);
+        const auto showing=view.getViewPositionX();
+        wheel(.234375f);
+        const auto turn=view.wheelStartedAt;
+        const bool heldPosition=view.getViewPositionX()==showing;
+        view.advanceWheelAt(turn+14.);
+        const bool followsHand=view.getViewPositionX()<showing;
+        view.advanceWheelAt(turn+150.);
+        check("one reverse notch immediately turns a queued Mixer burst at the visible strip",
+            showing>0 && heldPosition && followsHand && view.getViewPositionX()==juce::jmax(0,showing-75)
+            && !view.wheelMotionActive());
+        view.setViewPosition(extent-30, 0);wheel(-.234375f);
+        const auto edgeStart=view.wheelStartedAt;
+        wheel(-.234375f);wheel(-.234375f);
+        const bool noRestart=view.wheelStartedAt==edgeStart;
+        view.advanceWheelAt(edgeStart+141.);
+        check("extra wheel events cannot postpone the last strip at the boundary",
+            noRestart && !view.wheelMotionActive() && view.getViewPositionX()==extent);
         reset();for(int i=0;i<8;++i)wheel(-.001f,true);
         check("small smooth Mixer wheel events accumulate fractional travel immediately",view.getViewPositionX()==3);
         reset();for(int i=0;i<8;++i)wheel(-.001f);
@@ -17771,6 +19376,17 @@ juce::var RackView::drawerNavigationChecks(const juce::File& evidence)
         check("effect rack detent follows intermediate native poses and keeps its original destination", seeded
             && first > 0 && first <= 6 && settled && std::any_of(positions.begin(), positions.end(),
                 [&](int pos) { return pos > first && pos < step; }));
+        rack.setViewPosition(0, 0);
+        for (int k = 0; k != 3; ++k) wheel(-.234375f);
+        rack.advanceWheelAt(rack.wheelStartedAt + 10.);
+        const auto stripe = rack.getViewPositionY();
+        wheel(.234375f);
+        rack.advanceWheelAt(rack.wheelStartedAt + 16.);
+        const auto following = rack.getViewPositionY();
+        rack.advanceWheelAt(rack.wheelStartedAt + 145.);
+        check("vertical rack slots also follow a reversal before a burst has settled",
+            stripe > 0 && following < stripe && rack.getViewPositionY() == juce::jmax(0, stripe - step)
+            && !rack.wheelMotionActive());
         rack.setViewPosition(0, 0); wheel(-.234375f); wheel(-.02f, true);
         const auto direct = rack.getViewPositionY();
         check("effect rack precise scroll cancels detent easing immediately", direct > 0 && direct < step && !rack.isTimerRunning());
@@ -17985,8 +19601,16 @@ juce::var RackView::drawerNavigationChecks(const juce::File& evidence)
         check("same-channel selection refreshes mutable insert-provider controls",absent && add->isVisible() && add->isEnabled());
         const auto first=desk.deskProjection().output.inserts.empty()?juce::String():desk.deskProjection().output.inserts.front();auto* firstFx=desk.card(first);
         auto* rackView=firstFx?dynamic_cast<juce::Viewport*>(firstFx->getParentComponent()->getParentComponent()->getParentComponent()):nullptr;
+        // All ten compact faces can now fit at 720 px. Exercise both
+        // a complete bank and a real scroll range without changing the graph.
+        if (rackView) rackView->setViewPosition(0,10000);
+        check("the extended guided bank fits all ten compact faces at 720 without a phantom scroll range",
+              rackView && rackView->getViewPositionY()==0 && desk.rackIds.size()==10
+              && rackView->getViewArea().getHeight() >= 460);
+        target.setSize(1040,580);
         if(rackView)rackView->setViewPosition(0,10000);const auto tail=rackView?rackView->getViewPosition():juce::Point<int>();desk.select("OUTPUT");
         check("same-channel selection preserves the actual long insert-rack scroll position",rackView && tail.y>0 && rackView->getViewPosition()==tail);
+        target.setSize(1040,720);
         if(sent)
         {
             desk.select(strips[0].id);desk.showSendRack();const auto sends=desk.deskProjection().sends;const auto sendId=sends.empty()?juce::String():sends.front().id;auto* send=desk.card(sendId);
@@ -18947,18 +20571,34 @@ juce::var RackView::drawerNavigationChecks(const juce::File& evidence)
             ==MachineDrawerLayout::in(target.authoringCabinetBounds(true)).cabinet.getHeight() && target.machineCabinetHeight<0);
         target.closeRoomDesigner();
         target.setSize(1280,528);target.editSlot(0,1,true);editor=target.machineEditor.get();
-        const bool fallbackEditor=editor && NativeEditorViewport::minimumOwnedEditorSize(*editor->content).isOrigin();
-        if(editor)
+        // Warmth now fills the available bay. Exercise the fixed content
+        // contract explicitly, retaining its real processor and native editor.
+        check("Warmth uses the adaptive hardware face in a short split", editor
+            && NativeEditorViewport::minimumOwnedEditorSize(*editor->content) == juce::Point<int>(640, 270));
+        bool fixedFits = false;
+        if (editor)
         {
-            // Exercise the non-opt-in natural-size path without claiming a
-            // third-party vendor qualification or creating a processor stub.
-            editor->compactNaturalSize={};editor->content->setSize(300,80);
+            auto natural = editor->compactNaturalSize;
+            auto adaptive = std::move(editor->content);
+            adaptive->setVisible(false);
+            editor->content = std::make_unique<juce::Component>();
+            editor->content->setSize(300, 80);
+            editor->editorBoard.addAndMakeVisible(*editor->content);
+            editor->compactNaturalSize = {};
+            for (const auto& id : chain) if (auto* row = desk.card(id)) row->utilitiesOpen = true;
+            target.machineCabinetHeight = -1;
+            target.resized();
+            fixedFits = NativeEditorViewport::minimumOwnedEditorSize(*editor->content).isOrigin()
+                && target.authoringCabinetBounds().getHeight() == 458
+                && machineBrowseContextHeight(desk, target.machineEditorId) == 296
+                && target.nodeViewport.getHeight() == 80 && editor->content->getHeight() == 80
+                && editor->content->getWidth() == 300 && target.machineCabinetHeight < 0;
+            editor->content = std::move(adaptive);
+            editor->compactNaturalSize = natural;
+            editor->content->setVisible(true);
+            target.resized();
         }
-        for(const auto& id:chain)if(auto* row=desk.card(id))row->utilitiesOpen=true;
-        target.machineCabinetHeight=-1;target.resized();
-        check("small non-opt-in editor falls back instead of silently clipping the requested machine pair",fallbackEditor && editor
-            && target.authoringCabinetBounds().getHeight()==458 && machineBrowseContextHeight(desk,target.machineEditorId)==296
-            && target.nodeViewport.getHeight()==80 && editor->content->getHeight()==80 && target.machineCabinetHeight<0);
+        check("small fixed content falls back instead of silently clipping the requested machine pair", fixedFits);
         check("automatic context layout never starts an audio device",!target.engine.running && !target.engine.device);
     }
     {
@@ -19027,6 +20667,12 @@ juce::var RackView::drawerNavigationChecks(const juce::File& evidence)
             && target.engine.routingConnections()==routing && desk.leads==leads && !target.engine.running && !target.engine.device);
         bool rendered=target.screenshot(evidence.getChildFile("mixer-owner-effects-rack.png")).isEmpty();
         check("selected Mixer effect rack and its physical inlet render",rendered);
+        check("the tall rack has one glass bay framed by both full-height terminals",
+            desk.isGuidedEffectsRack() && desk.deskBounds.getBottom() == desk.getHeight()-6
+            && desk.inputBounds.getBottom() == desk.deskBounds.getBottom()
+            && desk.outputBounds.getBottom() == desk.inputBounds.getBottom()
+            && desk.rackBayBounds.getBottom() == desk.inspector.getBottom()-26
+            && desk.directSignalCaption(260) == juce::String::fromUTF8("2 台串联"));
         auto endpoints=desk.model;auto sidechainLeads=leads;
         for(auto& endpoint:endpoints)if(endpoint.id==ids.front())endpoint.inputPorts=2;
         sidechainLeads.push_back({"INPUT",ids.front(),0,0,1});sidechainLeads.push_back({"INPUT",ids.front(),1,1,1});
@@ -19128,7 +20774,7 @@ juce::var RackView::drawerNavigationChecks(const juce::File& evidence)
         auto* damage=new Damage;editor->setCachedComponentImage(damage);damage->full=0;damage->areas.clear();
         if(slider)slider->setValue(.25,juce::sendNotificationSync);
         effect->prepareToPlay(48000,256);
-        const bool tick=wait([&]{return status && status->getText()==juce::String::fromUTF8("正在调 A");},1000);
+        const bool tick=wait([&]{return status && status->getText()==juce::String::fromUTF8("正在调音");},1000);
         const auto settings=effect->settings();int otherDamage=damage->full;
         if(untouched)for(const auto& area:damage->areas)otherDamage+=area.intersects(untouched->getBounds().reduced(4));
         const bool compact=size.y==350;
@@ -19141,7 +20787,9 @@ juce::var RackView::drawerNavigationChecks(const juce::File& evidence)
         auto expected=IntuitiveProcessor::Settings{};expected[0]=.25f;
         check(compact?"compact Voicing timer retains immediate parameter value and prepared status":"natural Voicing timer retains immediate parameter value and prepared status",
             tick && settings==expected && slider && std::abs(slider->getValue()-.25)<.00001 && effect->isPrepared());
-        if(b && b->onClick)b->onClick();const bool second=effect->settings()==IntuitiveProcessor::Settings{} && b && b->getToggleState();
+        auto* tools=dynamic_cast<juce::TextButton*>(editor->findChildWithID("voicingComparisonTools"));
+        if(tools && tools->isVisible() && tools->onClick)tools->onClick();
+        if(b && b->isVisible() && b->onClick)b->onClick();const bool second=effect->settings()==IntuitiveProcessor::Settings{} && b && b->getToggleState();
         if(a && a->onClick)a->onClick();const bool returned=effect->settings()==expected && a && a->getToggleState();
         if(neutral && neutral->onClick)neutral->onClick();const bool zero=effect->settings()==IntuitiveProcessor::Settings{} && neutral
             && neutral->getButtonText()==juce::String::fromUTF8("撤销归零");
@@ -20598,8 +22246,10 @@ juce::var RackView::compactMachineDrawerChecks(const juce::File& evidence)
         && rack.machineEditor->getHeight() == 318 && rack.nodeViewport.getHeight() >= 200
         && rack.machineEditor->content->getHeight() == 270 && rack.machineEditor->viewport.getViewHeight() >= 270
         && rack.machineCabinetHeight == -1);
-    check("compact drawer retains the original fixed faceplate width", rack.machineEditor
-        && rack.machineEditor->content->getWidth() == 680);
+    check("the compact drawer fills the rail without any horizontal travel", rack.machineEditor
+        && rack.machineEditor->content->getWidth() == rack.machineEditor->viewport.getViewWidth()
+        && rack.machineEditor->content->getWidth() > 680
+        && !rack.machineEditor->viewport.getHorizontalScrollBar().isVisible());
     if (rack.machineEditor)
     {
         const auto editorBounds = rack.machineEditor->getBounds(); const auto contextBounds = rack.nodeViewport.getBounds();
@@ -20633,13 +22283,17 @@ juce::var RackView::compactMachineDrawerChecks(const juce::File& evidence)
     check("clicking the pull twice restores the hand-set authoring split", manualFolded
         && rack.machineCabinetHeight == 128 && rack.nodeViewport.getHeight() == 128);
     rack.machineCabinetHeight = -1; rack.setSize(700, 766);
-    check("narrow compact drawer reserves a horizontal scrollbar without resizing the faceplate", rack.machineEditor
-        && rack.machineEditor->content->getWidth() == 680 && rack.machineEditor->content->getHeight() == 270
-        && rack.machineEditor->viewport.getViewHeight() >= 270 && rack.machineEditor->viewport.getHorizontalScrollBar().isVisible());
+    const auto fillsShortDrawer = [&]
+    {
+        return rack.machineEditor && rack.machineEditor->content->getWidth() == rack.machineEditor->viewport.getViewWidth()
+            && rack.machineEditor->content->getWidth() == 640 && rack.machineEditor->content->getHeight() == 270
+            && rack.machineEditor->viewport.getViewHeight() == 270
+            && !rack.machineEditor->viewport.getHorizontalScrollBar().isVisible()
+            && !rack.machineEditor->viewport.getVerticalScrollBar().isVisible();
+    };
+    check("narrow compact drawer fits the whole warmth face in a 700-wide window", fillsShortDrawer());
     rack.editSlot(0, 2, true);
-    check("wide high-pass faceplate retains its natural size and reachable bottom", rack.machineEditor
-        && rack.machineEditor->content->getWidth() == 900 && rack.machineEditor->content->getHeight() == 270
-        && rack.machineEditor->viewport.getViewHeight() >= 270);
+    check("high-pass uses the same short drawer with no extra scrolling", fillsShortDrawer());
     check("narrow compact production drawer renders", rack.screenshot(evidence.getChildFile("compact-machine-narrow.png")).isEmpty());
     rack.setSize(1280, 766); rack.closeMachineEditor();
     check("closing restores the original overview scale and viewport positions", !rack.machineEditor
@@ -20989,7 +22643,7 @@ juce::var RackView::offlineMachineChecks(const juce::File& evidence)
             {
                 check("drawer names distinguish duplicate machines by channel and ordinal",
                     navigation.machineEditor->machineChoice.getItemText(0)!=navigation.machineEditor->machineChoice.getItemText(2)
-                    &&navigation.machineEditor->machineChoice.getItemText(3).contains("OUTPUT"));
+                    &&navigation.machineEditor->machineChoice.getItemText(3).startsWith(juce::String::fromUTF8("主输出 / 01 · ")));
                 check("machine selector native hardware drawer renders",navigation.screenshot(evidence.getChildFile("machine-navigation.png")).isEmpty());
                 navigation.machineEditor->machineChoice.setSelectedId(1,juce::sendNotificationSync);
                 ++navigation.graphRevision;dispatch();
@@ -21475,7 +23129,12 @@ juce::var RackView::authoringNodePreview(const juce::File& evidence, const juce:
             juce::RangedAudioParameter* lowParameter = nullptr;
             for (auto* p : spectral->getParameters())
                 if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*>(p); ranged && ranged->getParameterID() == "lowHz") lowParameter = ranged;
-            const auto point = low->getLocalBounds().getCentre().toFloat();
+            // Precision controls use horizontal rails now. Start on the actual
+            // thumb so the press cannot masquerade as a successful drag.
+            const bool rail = low->getSliderStyle() == juce::Slider::LinearHorizontal;
+            const auto point = rail ? juce::Point<float>(low->getPositionOfValue(low->getValue()), float(low->getHeight()) * .5f)
+                                    : low->getLocalBounds().getCentre().toFloat();
+            const auto dragPoint = rail ? point.translated(24.f, 0.f) : point.translated(0.f, -25.f);
             const auto now = juce::Time::getCurrentTime();
             auto event = [&](juce::Point<float> position, int clicks)
             {
@@ -21485,13 +23144,14 @@ juce::var RackView::authoringNodePreview(const juce::File& evidence, const juce:
             };
             const auto beforeDrag = low->getValue();
             low->mouseDown(event(point, 1));
-            low->mouseDrag(event(point.translated(0, -25), 1));
-            check("native knob drag updates actual processor before mouse release", lowParameter
-                && low->getValue() != beforeDrag
+            const auto pressed = low->getValue();
+            low->mouseDrag(event(dragPoint, 1));
+            check("native frequency drag updates actual processor before mouse release", lowParameter
+                && low->getValue() != pressed && low->getValue() != beforeDrag
                 && std::abs(lowParameter->convertFrom0to1(lowParameter->getValue()) - low->getValue()) < .01);
-            low->mouseUp(event(point.translated(0, -25), 1));
+            low->mouseUp(event(dragPoint, 1));
             low->mouseDoubleClick(event(point, 2));
-            check("native knob double click restores actual processor default", lowParameter
+            check("native frequency double click restores actual processor default", lowParameter
                 && std::abs(lowParameter->getValue() - lowParameter->getDefaultValue()) < 1.0e-6f);
             low->setValue(2000, juce::sendNotificationSync); high->setValue(1000, juce::sendNotificationSync);
             juce::String captureError; const auto invalid = juce::JSON::toString(draft.engine.session(&captureError));
@@ -22204,8 +23864,34 @@ juce::var RackView::authoringNodePreview(const juce::File& evidence, const juce:
             imported.rememberMachinePickerImport(context, false, action, false);
             imported.machinePicker.reset();
         };
-        suspend("not in the current library", insert);
-        imported.startScan(juce::File(AURA_CLAP_FIXTURE_PATH));
+        const auto target = juce::String::fromUTF8("串联插入 · 主输出");
+        imported.showMachinePicker(target, false, insert);
+        imported.machinePicker->search.setText("AuraClapProbe", false);
+        imported.machinePicker->search.onTextChange();
+        const auto preview = [&]
+        {
+            imported.showLocalPluginFiles(LocalPluginFiles{{juce::File(AURA_CLAP_FIXTURE_PATH)}, false},
+                imported.capturePluginImportReturn(target, false, insert, false, {}));
+        };
+        preview();
+        imported.machinePicker->list.selectRow(0);
+        imported.machinePicker->search.onReturnKey();
+        dispatch();
+        check("local filename search and Return never scan or insert",
+            imported.machinePicker && imported.machinePicker->isLocalFileList() && !imported.scanBusy
+            && imported.scanLaunchedCount == 0 && imported.machinePicker->add.isEnabled()
+            && juce::JSON::toString(imported.engine.session()) == initial);
+        if (imported.machinePicker) { imported.machinePicker->cancel.onClick(); dispatch(); }
+        check("return from file preview restores the library search without loading",
+            imported.machinePicker && !imported.machinePicker->isLocalFileList()
+            && imported.machinePicker->search.getText() == "AuraClapProbe" && imported.scanLaunchedCount == 0);
+        if (imported.machinePicker)
+        {
+            preview();
+            imported.machinePicker->list.selectRow(0);
+            imported.machinePicker->add.onClick();
+            dispatch();
+        }
         const auto scanUntil = GetTickCount64() + 60000;
         while (imported.scanBusy && GetTickCount64() < scanUntil)
         { imported.timerCallback(); if (!dispatch()) break; Sleep(20); }

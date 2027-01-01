@@ -1,5 +1,6 @@
 #include "SystemControlView.h"
 #include "NativeEditorWake.h"
+#include "PanelKeyImage.h"
 #include "transport/PlaybackVolumeWatch.h"
 #include "transport/InputTestTone.h"
 #include "../../tests/LiveEditorUiaProbe.h"
@@ -11,6 +12,8 @@
 #include "EffectSwitchFace.h"
 #include "StarterEffects.h"
 #include "LiveAddMenu.h"
+#include "FirstEffectTray.h"
+#include "ListeningGuide.h"
 #include "ListeningStart.h"
 #include "Branding.h"
 #include "MixerReturnFocus.h"
@@ -1108,7 +1111,6 @@ juce::String asioReadoutFormat(int bits, int container, bool floating)
     const bool packed = container == 32 && (bits == 16 || bits == 18 || bits == 20 || bits == 24);
     return full || packed ? "PCM" + juce::String(bits) + (bits == container ? juce::String() : "/" + juce::String(container)) : juce::String();
 }
-constexpr double firstListeningGainDb = -30.0;
 constexpr auto wiringPlaybackChangedNotice = "Windows 默认播放已变化。请核对当前接线，再开始监听。";
 constexpr auto wiringPreparationCancelledNotice = "已取消检查，尚未开始监听。";
 constexpr auto wiringShortcutChanged = "未接通，请重新核对 Windows 播放设备。";
@@ -1151,7 +1153,7 @@ AudioRecovery describeRouteFailure(const juce::var& status)
 }
 juce::String prepareCabinetInput(const juce::File& source, const juce::File& destination, bool createNew, uint32_t selectedBaseRate,
     const std::function<void(juce::var&)>& inheritLayout = {}, bool openInMixer = false, const juce::String& newTitle = "Clean start",
-    double newMasterGainDb = 0, bool newMasterMute = false, const juce::var* searchedSession = nullptr)
+    std::optional<double> listeningGain = {}, bool newMasterMute = false, const juce::var* searchedSession = nullptr)
 {
     juce::var document;
     if(createNew)
@@ -1159,7 +1161,7 @@ juce::String prepareCabinetInput(const juce::File& source, const juce::File& des
         ProcessGraph empty;empty.renameSession(newTitle);
         empty.setRoutingConnections({{"INPUT",0,"OUTPUT",0,0},{"INPUT",1,"OUTPUT",1,0}});
         document=empty.session();
-        if (newMasterGainDb != 0) document["master"].getDynamicObject()->setProperty("gainDb", newMasterGainDb);
+        if (listeningGain) document["master"].getDynamicObject()->setProperty("gainDb", *listeningGain);
         if (newMasterMute) document["master"].getDynamicObject()->setProperty("mute", true);
     }
     else if(readGraphFile(source,document)) return "Cannot read the selected session.";
@@ -1168,7 +1170,7 @@ juce::String prepareCabinetInput(const juce::File& source, const juce::File& des
     // effect in the replacement or silently turn into a new empty rack.
     if (searchedSession && (createNew || !searchedSession->isObject()
         || juce::JSON::toString(document) != juce::JSON::toString(*searchedSession)))
-        return juce::String::fromUTF8("预设已更改，请重新选择后查找听感。");
+        return juce::String::fromUTF8("预设已更改，请重新选择后再试。");
     const auto previousAudio=document["audio"];
     const auto validNumber=[](const juce::var& value,double low,double high)
     { return (value.isInt()||value.isInt64()||value.isDouble())&&std::isfinite(double(value))&&double(value)>=low&&double(value)<=high; };
@@ -1189,11 +1191,12 @@ juce::String prepareCabinetInput(const juce::File& source, const juce::File& des
     audio.getDynamicObject()->setProperty("block",int(transport::frames));
     document.getDynamicObject()->setProperty("audio",audio);
     if (!createNew && inheritLayout) inheritLayout(document);
-    if (openInMixer)
+    if (openInMixer || (createNew && listeningGain))
     {
         auto presentation = document["cabinetPresentation"];
         if (!presentation.isObject()) presentation = juce::var(new juce::DynamicObject());
-        presentation.getDynamicObject()->setProperty("mode", "mixer");
+        if (openInMixer) presentation.getDynamicObject()->setProperty("mode", "mixer");
+        if (createNew && listeningGain) presentation.getDynamicObject()->setProperty("quietMasterReset", true);
         document.getDynamicObject()->setProperty("cabinetPresentation", presentation);
     }
     SessionSnapshot snapshot;auto error=snapshot.reserve(destination);
@@ -1201,6 +1204,10 @@ juce::String prepareCabinetInput(const juce::File& source, const juce::File& des
     return error;
 }
 const auto background = hifi::base, ink = hifi::ink, muted = hifi::muted, amber = hifi::accent;
+juce::String systemSetupCaption(bool compact)
+{
+    return juce::String::fromUTF8(compact ? "设置输入和输出" : "设置系统声音");
+}
 const juce::Colour card(0xff242b2e), border(0xff465054);
 const juce::Colour choice(0xffd6b176);
 constexpr const char* oversamplingHelp = "Oversampling：整条声路升采样处理，再降回输出采样率。随声音会话保存，原文件保留。运行中先保存当前调音，再准备并切换；有淡出淡入，延迟增加时可能短暂静音。新链准备失败则继续原声音，不自动降低倍率。增加延迟与处理负担，倍率越高不一定更好。不替代入口 SRC，也不关闭插件自身过采样；第三方插件的高采样率支持仍需实际验证。";
@@ -1319,7 +1326,7 @@ juce::String wiringPresetLevel(const juce::var& state)
 }
 constexpr const char* liveGainHelp = "MASTER 输出增益 · 随拖动实时平滑调节，数字跟随旋钮；松手后显示已确认值。双击恢复 0 dB。范围 −60 至 +18 dB，正增益可能过载。滚轮不改音量；不会改变 Windows 设备音量。";
 constexpr const char* firstGainHelp = "接通前可先调低主音量。双击回到 −30 dB，改动后保存在本机。不会改变 Windows 音量。";
-constexpr const char* storedGainHelp = "MASTER 输出增益 · 已保存 · 未运行。松手后随声音会话保存，原文件保留；下次启动生效。范围 −60 至 +18 dB，正增益可能过载。不会改变 Windows 设备音量。";
+constexpr const char* storedGainHelp = "主音量已保存，未运行。双击回到 0 dB。松手后另存会话，保留原文件。下次接通时生效。正增益可能过载。不会改变 Windows 音量。";
 constexpr const char* monitorNumberHelp = "点击输入主输出 dB，Enter确认，Esc或移开焦点取消。无效或越界输入保留当前值；切换声路后不采用旧输入。";
 constexpr const char* draftGainHelp = "打开「效果架」，用右侧「输出」推子调节音量。应用机柜设置后可单独开机。";
 constexpr const char* stoppedDraftSavedNotice = "机柜已保存，仍未开机。";
@@ -1536,17 +1543,14 @@ void revealLiveEditorMachine(CabinetContextViewport& outer, SignalCabinet& cabin
 }
 struct ListeningLayout
 {
-    int width, sourceWidth, presetX, presetWidth, gainX, gainWidth, outputX, outputWidth;
+    int width;
     float scale;
     juce::Rectangle<int> box(int x, int y, int w, int h) const
     { return {x, int(y * scale), w, int(h * scale)}; }
 };
 ListeningLayout listeningLayout(int width, int height)
 {
-    const int content = width - 64, sourceWidth = int(content * .22f), presetWidth = int(content * .24f);
-    const int gainWidth = juce::jlimit(212, 260, int(content * .22f));
-    const int presetX = 32 + sourceWidth + 24, gainX = presetX + presetWidth + 24, outputX = gainX + gainWidth + 24;
-    return {width, sourceWidth, presetX, presetWidth, gainX, gainWidth, outputX, width - 32 - outputX, float(height) / 720.0f};
+    return {width, float(height) / 720.0f};
 }
 // Front-panel controls keep their physical target size as the cabinet grows.
 struct ListeningCabinetLayout
@@ -1602,15 +1606,28 @@ MonitorPanelLayout monitorPanelLayout(const ListeningCabinetLayout& c)
 // very same MASTER controls. Keep the dial and step keys at their desk x positions.
 struct WiringMonitorLayout
 {
+    static constexpr int minimumHeight = 160, panelGap = 3, footer = 85;
     juce::Rectangle<int> plate, recess, gain, quieter, louder, number, mute;
 };
 WiringMonitorLayout wiringMonitorLayout(juce::Rectangle<int> panel, int height)
 {
-    const int top = panel.getBottom() + 3, available = height - 85 - top;
-    if (panel.getWidth() < 704 || available < 168) return {};
-    const auto row = monitorPanelLayout(listeningCabinetLayout(panel.getWidth() + 88, 720));
+    const int top = panel.getBottom() + WiringMonitorLayout::panelGap;
+    const int available = height - WiringMonitorLayout::footer - top;
+    // Preserve the step keys, mute and readout at full size even on short laptop screens.
+    if (panel.getWidth() < 704 || available < 128) return {};
+    auto row = monitorPanelLayout(listeningCabinetLayout(panel.getWidth() + 88, 720));
     const juce::Rectangle<int> plate(panel.getX(), top, row.recess.getRight() + 42 - panel.getX(),
                                      juce::jmin(available, 264));
+    const int tighten = juce::jmax(0, WiringMonitorLayout::minimumHeight - available);
+    if (tighten > 0)
+    {
+        const int dial = row.gain.getWidth() - tighten;
+        row.recess.setHeight(row.recess.getHeight() - tighten);
+        row.gain = row.gain.withSizeKeepingCentre(dial, dial).withY(row.gain.getY());
+        row.readout.translate(0, -tighten);
+        row.quieter.translate(0, -tighten);
+        row.louder.translate(0, -tighten);
+    }
     const int dy = plate.getCentreY() - row.recess.getCentreY();
     return {plate, row.recess.translated(0, dy), row.gain.translated(0, dy), row.quieter.translated(0, dy),
             row.louder.translated(0, dy), row.readout.translated(0, dy),
@@ -1833,7 +1850,7 @@ void indexSavedProgramme(ProgrammeReadout::Data& data, const juce::var& state, b
             byId.emplace(machine.savedInstance, &machine);
         }
     }
-    if (byId.size() < 2) return;
+    if (byId.size() < 2 && version != 3) return;
     // In an automatic rack each row is already its own insert bank. Never
     // flatten a parallel dry return and an output insert into that bank.
     if (version == 2) { data.savedGroups = true; return; }
@@ -1870,6 +1887,7 @@ void indexSavedProgramme(ProgrammeReadout::Data& data, const juce::var& state, b
     }
     std::vector<MonoPatchPanel::Cable> cables;
     std::set<std::tuple<juce::String, int, int>> occupied;
+    if (!state["routing"]["connections"].isArray()) return;
     for (const auto& wire : *state["routing"]["connections"].getArray())
     {
         if (!wire["source"].isString() || !wire["destination"].isString() || !wire["sourceChannel"].isInt()
@@ -1885,11 +1903,22 @@ void indexSavedProgramme(ProgrammeReadout::Data& data, const juce::var& state, b
     const auto desk = DeskProjection::derive(endpoints, cables);
     serial &= !desk.output.complex && desk.output.channels == 3 && desk.output.inputSourceId == "INPUT"
         && desk.output.inserts.size() == byId.size() && cables.size() == 2 * (byId.size() + 1);
+    // Offer a fixed insertion point only when every saved machine is
+    // accounted for in the same, unbranched stereo path to OUTPUT.
+    data.appendAtOutput = serial && (lanes.size() < int(control::maxLanes)
+        || state["master"]["slots"].getArray()->size() < int(control::maxSlots)
+        || std::any_of(lanes.begin(), lanes.end(), [](const auto& lane)
+            { return lane["slots"].getArray()->size() < int(control::maxSlots); }));
+    if (byId.size() == 1)
+    {
+        data.rows.front().orderedOutput = serial;
+        return;
+    }
     std::vector<Row> groups;
     const auto group = [&](const auto& members, juce::String label, int channel = 0, bool master = false)
     {
         Row row;
-        row.name = label; row.savedChannel = channel; row.master = master; row.orderedOutput = master && serial;
+        row.name = label; row.channelNumber = channel; row.master = master; row.orderedOutput = master && serial;
         if (master || channel > 0)
         {
             const auto bank = master ? state["master"] : lanes[channel - 1];
@@ -1927,7 +1956,7 @@ ProgrammeReadout::Data savedProgrammeData(const juce::var& state)
         const auto* slots = lane["slots"].getArray();
         if (!slots || slots->size() > 8) { data.rows.clear(); return data; }
         ProgrammeReadout::Row row; row.master = index == lanes->size();
-        if (!row.master) row.savedChannel = index + 1;
+        if (!row.master) row.channelNumber = index + 1;
         row.name = row.master ? "MASTER" : lane["name"].toString().replaceCharacters("\r\n\t", "   ").trim().substring(0, 80);
         if (row.name.isEmpty()) row.name = "CH " + juce::String(index + 1);
         row.muted = bool(lane["mute"]); row.solo = bool(lane["solo"]);
@@ -1982,7 +2011,7 @@ ProgrammeReadout::Data savedProgrammeData(const juce::var& state)
     }
     if (data.rows.size() == 1 && data.rows.front().machines.size() == 1)
         data.singleSavedBuiltin = std::move(savedBuiltin);
-    else indexSavedProgramme(data, state, visibleChannels);
+    indexSavedProgramme(data, state, visibleChannels);
     if (state["factoryPreset"]["description"].isString())
         data.presetDetail = state["factoryPreset"]["description"].toString().substring(0, 1024)
             .replaceCharacters("\r\n\t", "   ").trim();
@@ -2053,60 +2082,114 @@ juce::String appliedStarterId(const juce::var& state, const juce::var& hint)
     if (const auto* lanes = state["lanes"].getArray())
         for (const auto& bank : *lanes) inspect(bank);
     if (matches != 1 || builtin.isEmpty()) return {};
-    for (const auto& starter : starterEffects)
-        if (builtin == (std::strcmp(starter.id, "__curve_minimum__") == 0 ? "graphic-eq" : starter.id))
-            return id;
+    if (builtin == "graphic-eq" || (builtin != "__curve_minimum__" && listeningInsert(builtin))) return id;
     return {};
 }
 
-// Only collapse a completely proven INPUT -> inserts -> OUTPUT stereo path.
-// A single extra wire, missing processor or branch retains the channel view.
-std::vector<ProgrammeReadout::Target> programmeChain(const topology::Snapshot& graph)
+// Use the same cable projection as the mixer and live search. Keep the
+// location in the prepared worker separate from the number painted on a key.
+std::vector<ProgrammeStrip> programmeStripLayout(const topology::Snapshot& graph)
 {
-    if (graph.connections.size() < 6) return {};
+    using Kind = PatchGraph::Kind;
+    using Target = ProgrammeReadout::Target;
     const auto desk = programmeDesk(graph);
-    const auto& rack = desk.output;
-    if (rack.complex || rack.channels != 3 || rack.inputSourceId != "INPUT" || rack.inserts.size() < 2
-        || graph.connections.size() != 2 * (rack.inserts.size() + 1)) return {};
-    std::vector<ProgrammeReadout::Target> result;
-    result.reserve(rack.inserts.size());
-    for (const auto& id : rack.inserts)
+    std::map<juce::String, Target> unassigned;
+    bool seen[control::maxLanes + 1][control::maxSlots]{};
+    for (const auto& endpoint : graph.endpoints)
     {
-        const auto e = std::find_if(graph.endpoints.begin(), graph.endpoints.end(), [&](const auto& item) { return item.id == id; });
-        if (e == graph.endpoints.end() || e->kind != PatchGraph::Kind::processor || e->offlineExcluded
-            || e->lane < -1 || e->lane >= int(control::maxLanes) || e->slot < 0 || e->slot >= int(control::maxSlots)) return {};
-        const ProgrammeReadout::Target address{e->lane < 0 ? int(control::masterLane) : e->lane, e->slot};
-        if (std::find(result.begin(), result.end(), address) != result.end()) return {};
-        result.push_back(address);
+        if (endpoint.kind != Kind::processor || endpoint.offlineExcluded) continue;
+        if (endpoint.lane < -1 || endpoint.lane >= int(control::maxLanes)
+            || !juce::isPositiveAndBelow(endpoint.slot, int(control::maxSlots))) return {};
+        const Target address{endpoint.lane < 0 ? int(control::masterLane) : endpoint.lane, endpoint.slot};
+        if (endpoint.id.isEmpty() || seen[address.lane][address.slot]
+            || !unassigned.emplace(endpoint.id, address).second) return {};
+        seen[address.lane][address.slot] = true;
     }
-    return result;
+    std::vector<ProgrammeStrip> layout;
+    const auto add = [&](const auto& ids, juce::String name, int number = 0, bool master = false)
+    {
+        ProgrammeStrip strip{std::move(name), number, master};
+        for (const auto& id : ids)
+        {
+            const auto found = unassigned.find(id);
+            if (found == unassigned.end()) continue; // Custom wiring also contains mix nodes.
+            strip.slots.push_back(found->second);
+            unassigned.erase(found);
+        }
+        if (!strip.slots.empty()) layout.push_back(std::move(strip));
+    };
+    for (const auto& channel : desk.strips)
+        for (const auto& endpoint : graph.endpoints)
+            if (endpoint.id == channel.id && endpoint.kind == Kind::mixer
+                && juce::isPositiveAndBelow(endpoint.lane, int(control::maxLanes)))
+            {
+                add(channel.inserts, endpoint.displayName.replaceCharacters("\r\n\t", "   ").trim().substring(0, 80),
+                    endpoint.lane + 1);
+                break;
+            }
+    std::sort(layout.begin(), layout.end(), [](const auto& a, const auto& b) { return a.channelNumber < b.channelNumber; });
+    const auto& rack = desk.output;
+    add(rack.inserts, "OUTPUT", 0, true);
+    add(desk.external, juce::String::fromUTF8("自定义接线"));
+    add(desk.waiting, juce::String::fromUTF8("未连接"));
+    if (!unassigned.empty()) return {};
+    // Only collapse a proven INPUT -> inserts -> OUTPUT stereo path.
+    if (layout.size() == 1 && layout.front().master && !rack.complex && rack.channels == 3
+        && rack.inputSourceId == "INPUT" && rack.inserts.size() >= 2 && layout.front().slots.size() == rack.inserts.size()
+        && graph.connections.size() == 2 * (rack.inserts.size() + 1))
+        layout.front().orderedOutput = true;
+    return layout;
 }
 
-// Called after latency attribution (which still uses the original storage
-// indices). Everything moved to the single visual row keeps its command target.
-void orderProgrammeRow(ProgrammeReadout::Data& data, const std::vector<ProgrammeReadout::Target>& order)
+// Never partially re-label a graph during attachment. A missing or retired
+// slot leaves the original inventory intact until a matching snapshot arrives.
+void orderProgrammeRows(ProgrammeReadout::Data& data, const control::Snapshot& state,
+                        const std::vector<ProgrammeStrip>& layout)
 {
-    if (order.empty() || !data.chooseLiveEffect) return;
-    ProgrammeReadout::Machine* byAddress[control::maxLanes + 1][control::maxSlots]{};
+    if (layout.empty() || data.source != ProgrammeReadout::Source::live || data.rows.empty()) return;
+    const ProgrammeReadout::Machine* byAddress[control::maxLanes + 1][control::maxSlots]{};
     size_t count = 0;
-    for (auto& row : data.rows)
-        for (auto& machine : row.machines)
+    for (const auto& row : data.rows)
+        for (const auto& machine : row.machines)
         {
-            const auto target = machine.target;
-            if (target.lane < 0 || target.lane > int(control::masterLane) || target.slot < 0 || target.slot >= int(control::maxSlots)) return;
-            byAddress[target.lane][target.slot] = &machine;
+            const auto [lane, slot] = machine.liveSlot;
+            if (!juce::isPositiveAndBelow(lane, int(control::masterLane) + 1)
+                || !juce::isPositiveAndBelow(slot, int(control::maxSlots)) || byAddress[lane][slot]) return;
+            byAddress[lane][slot] = &machine;
             ++count;
         }
-    if (count != order.size()) return;
-    for (const auto address : order)
-        if (!byAddress[address.lane][address.slot]) return;
-    ProgrammeReadout::Row chain;
-    chain.name = "OUTPUT"; chain.master = true; chain.orderedOutput = true;
-    chain.machines.reserve(order.size());
-    for (const auto address : order)
-        chain.machines.push_back(std::move(*byAddress[address.lane][address.slot]));
-    data.rows.clear();
-    data.rows.push_back(std::move(chain));
+    std::vector<ProgrammeReadout::Row> rows;
+    rows.reserve(layout.size());
+    for (const auto& strip : layout)
+    {
+        auto& row = rows.emplace_back();
+        row.routed = true;
+        row.master = strip.master;
+        row.orderedOutput = strip.orderedOutput;
+        row.name = strip.name;
+        row.channelNumber = strip.channelNumber;
+        if (strip.master || strip.channelNumber)
+        {
+            const auto lane = strip.master ? control::masterLane : uint32_t(strip.channelNumber - 1);
+            if (!strip.master && (lane >= state.laneCount || lane >= control::maxLanes)) return;
+            const auto& channel = state.lanes[lane];
+            if (row.name.isEmpty()) row.name = juce::String::fromUTF8(channel.name, int(control::nameBytes));
+            row.muted = (channel.flags & 1u) != 0;
+            row.solo = (channel.flags & (2u | control::channelAuditionFlag)) != 0;
+        }
+        row.machines.reserve(strip.slots.size());
+        for (const auto [lane, slot] : strip.slots)
+        {
+            if (!juce::isPositiveAndBelow(lane, int(control::masterLane) + 1)
+                || !juce::isPositiveAndBelow(slot, int(control::maxSlots))) return;
+            auto& machine = byAddress[lane][slot];
+            if (!machine) return;
+            row.machines.push_back(*machine);
+            machine = nullptr;
+            --count;
+        }
+    }
+    if (!count) data.rows = std::move(rows);
 }
 
 // Presentation only. The worker snapshot keeps its native names for identity
@@ -2154,17 +2237,19 @@ ProgrammeReadout::Data liveProgrammeData(const control::Snapshot& state, bool al
         const auto& lane = state.lanes[row.master ? control::masterLane : index];
         row.name = row.master ? "MASTER" : juce::String::fromUTF8(lane.name, control::nameBytes);
         if (row.name.isEmpty()) row.name = "CH " + juce::String(index + 1);
-        row.muted = (lane.flags & 1) != 0; row.solo = (lane.flags & 2) != 0;
+        row.muted = (lane.flags & 1) != 0;
+        row.solo = (lane.flags & (2u | control::channelAuditionFlag)) != 0;
         machineCount += lane.slotCount;
         for (uint32_t slot = 0; slot < lane.slotCount; ++slot)
         {
             row.machines.push_back({juce::String::fromUTF8(lane.slots[slot].name, control::nameBytes),
                 (lane.slots[slot].flags & 1) != 0});
+            row.machines.back().liveSlot = {int(row.master ? control::masterLane : index), int(slot)};
             if (!row.machines.back().bypassed) ++enabledCount;
             if (allowEditors && programmeSlotEditable(lane.slots[slot]))
             {
                 ++editableCount;
-                row.machines.back().target = {int(row.master ? control::masterLane : index), int(slot)};
+                row.machines.back().target = row.machines.back().liveSlot;
             }
         }
         if (!row.machines.empty()) data.rows.push_back(std::move(row));
@@ -2258,32 +2343,41 @@ std::vector<ProgrammeDelayRow> programmeDelays(const ProgrammeReadout::Data& dat
 {
     std::vector<ProgrammeDelayRow> rows;
     if (data.source != ProgrammeReadout::Source::live || control::validateSnapshot(state)) return rows;
-    size_t rowIndex = 0;
+    // The display can combine slots from different storage lanes or show
+    // them in reverse order. Read each reported latency from its own slot,
+    // but label it with the position the listener sees on the rack.
+    size_t remaining = 0;
     for (uint32_t i = 0; i <= state.laneCount; ++i)
+        remaining += state.lanes[i == state.laneCount ? control::masterLane : i].slotCount;
+    bool seen[control::maxLanes + 1][control::maxSlots]{};
+    for (const auto& row : data.rows)
     {
-        const auto lane = i == state.laneCount ? control::masterLane : i;
-        const auto& strip = state.lanes[lane];
-        if (!strip.slotCount) continue;
-        if (rowIndex >= data.rows.size()) return {};
-        const auto& row = data.rows[rowIndex++];
-        if (row.master != (lane == control::masterLane) || row.machines.size() != strip.slotCount) return {};
-        const auto channel = row.master ? juce::String::fromUTF8("主输出")
-            : row.name.replaceCharacters("\r\n\t", "   ").trim().substring(0, 24);
-        for (uint32_t slot = 0; slot < strip.slotCount; ++slot)
+        const auto channel = row.stripLabel().replaceCharacters("\r\n\t", "   ").trim().substring(0, 32);
+        int position = 0;
+        for (const auto& machine : row.machines)
         {
-            const auto& machine = row.machines[slot];
-            const auto& active = strip.slots[slot];
+            ++position;
+            const auto address = machine.liveSlot;
+            const auto [lane, slot] = address;
+            if ((!juce::isPositiveAndBelow(lane, int(state.laneCount)) && lane != int(control::masterLane))
+                || !juce::isPositiveAndBelow(slot, int(state.lanes[lane].slotCount))
+                || !remaining || seen[lane][slot]) return {};
+            --remaining;
+            seen[lane][slot] = true;
+            const auto& active = state.lanes[lane].slots[slot];
             if (!(active.flags & 2u)) continue;
             const auto name = machine.name.replaceCharacters("\r\n\t", "   ").trim().substring(0, 48);
             const auto label = programmeSlotDelay(active.latency, internalRate) + "    "
                 + (name.isEmpty() ? juce::String::fromUTF8("效果") : name)
-                + juce::String::fromUTF8((active.flags & 1u) ? " [旁通]  ·  " : "  ·  ")
-                + channel + " / " + juce::String(slot + 1).paddedLeft('0', 2);
-            const ProgrammeReadout::Target address{int(lane), int(slot)};
+                + juce::String::fromUTF8((active.flags & 1u) ? " [旁通]" : "")
+                + juce::String::fromUTF8(row.muted ? " [静音]" : row.solo ? " [独听]" : "")
+                + juce::String::fromUTF8("  ·  ")
+                + channel + " / " + juce::String(position).paddedLeft('0', 2);
             rows.push_back({machine.target == address && programmeSlotEditable(active) ? address : ProgrammeReadout::Target{},
                 active.latency, label});
         }
     }
+    if (remaining) return {};
     std::stable_sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.frames > b.frames; });
     return rows;
 }
@@ -2313,6 +2407,20 @@ juce::String outputModePurpose(int mode)
         : mode == 3
         ? "共享 RAW：请求减少 Windows 流处理，需设备支持。仍可能保留音效，切换后电平也可能变化。"
         : "共享：其他应用也能使用耳机 / 音箱；第一次接通先选这个。");
+}
+// Missing buffer telemetry must not turn a running exclusive route
+// into the explanation for a different, saved shared-mode request.
+juce::String outputDeviceNote(bool ownsRoute, const juce::var& status, int minimum, int requestedMode)
+{
+    if (ownsRoute)
+    {
+        const auto active = readOpenWasapiOutput(status);
+        if (!active) return juce::String::fromUTF8("输出格式待确认");
+        return active->modeLabel() + juce::String::fromUTF8("输出  ·  设备缓冲待确认");
+    }
+    if (minimum > 0) return juce::String::fromUTF8("本次启动需要至少 ")
+        + juce::String(minimum) + juce::String::fromUTF8(" 帧处理余量");
+    return outputModePurpose(requestedMode);
 }
 juce::String chainCaption(bool live, int buses, int inserts, int master, int bypassed)
 {
@@ -3130,12 +3238,53 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     setLookAndFeel(&theme);
     for (auto* component : std::initializer_list<juce::Component*>{&source, &output, &mode, &rate, &sampleFormat, &inputReceptionControl, &inputRateControl, &oversampling, &period, &reserve, &prefill,
         &refresh, &sessionButton, &start, &sessionLabel, &feedback, &chainSummary, &sourceActivity, &inputTestButton, &outputActivity, &mixerButton, &signalButton, &soundSettings, &monitorMute, &monitorReference, &monitorMatch, &monitorMatchStatus, &monitorQuieter, &monitorLouder, &monitorGain, &setupButton, &listeningSetup, &newButton, &editButton, &saveButton, &dither, &startupReserve, &clockTracking, &stayInTray, &globalMuteOption, &globalMuteChordChoice}) addAndMakeVisible(component);
+    faceToggle.setComponentID("listening-face-toggle");
+    faceToggle.setTooltip(juce::String::fromUTF8("在简洁和完整面板之间切换。声音和设备保持不变。"));
+    faceToggle.setWantsKeyboardFocus(true);
+    faceToggle.onClick = [this]
+    {
+        if (closing || workspacePending || !faceToggle.isVisible()) return;
+        if (inspection == Inspection::wiring && systemWiring && systemWiring->canFoldConnection())
+        {
+            detailedConnection = !detailedConnection;
+            updateControls();
+        }
+        else if (listeningRack() || listeningEditor())
+        {
+            rackToolsOpen = !rackToolsOpen;
+            if (mixerOpen) updateControls();
+            else layoutWorkspaceHeader();
+            repaint();
+        }
+        else if (onListeningFace())
+            setListeningFace(simpleListening() ? ListeningFace::expanded : ListeningFace::compact);
+        else return;
+        if (faceToggle.isShowing()) faceToggle.grabKeyboardFocus();
+    };
+    addChildComponent(faceToggle);
+    frontStatus.setBorderSize(juce::BorderSize<int>(0));
+    frontStatus.setJustificationType(juce::Justification::centredLeft);
+    frontStatus.setFont(juce::Font(juce::FontOptions(15.f)));
+    frontStatus.setColour(juce::Label::textColourId, hifi::copper);
+    frontStatus.setColour(juce::Label::outlineColourId, juce::Colours::transparentBlack);
+    frontStatus.setColour(juce::Label::backgroundColourId, juce::Colours::transparentBlack);
+    addChildComponent(frontStatus);
+    frontDevice.setComponentID("listening-output-device");
+    frontDevice.setWantsKeyboardFocus(true);
+    frontDevice.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    frontDevice.onClick = [this] { openFrontDevice(); };
+    addChildComponent(frontDevice);
+    frontStatus.setTitle(juce::String::fromUTF8("听音状态"));
     soundSettings.setComponentID("sound-settings-disclosure");
     soundSettings.setWantsKeyboardFocus(true);
     soundSettings.setTitle(juce::String::fromUTF8("展开或收起高级声音设置"));
     soundSettings.setTooltip(juce::String::fromUTF8("查看输出模式、缓冲与处理余量。展开或收起只改变界面，不更改音频设置；运行期间仍可查看。"));
     soundSettings.onClick = [this]
     {
+        // The compact face has a dedicated Audio settings key, including
+        // before setup. A queued second press must not toggle the page shut.
+        if (simpleListening()) { openFrontDevice(false); return; }
+        if (dailySettings() && !soundSettings.isVisible()) return;
         const auto action = firstStartGuidance().action;
         if (action == FirstStartGuidance::Action::settings
             || (action == FirstStartGuidance::Action::connection && asioSelected()))
@@ -3166,7 +3315,7 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     };
     inputTestButton.setComponentID("inputTestSignal");
     inputTestButton.setTitle(juce::String::fromUTF8("停止本次测试音"));
-    inputTestButton.setBufferedToImage(true);
+    hifi::PanelKeyImage::install(inputTestButton);
     inputTestButton.onClick = [this] { if (inputTest.active()) { inputTest.requestStop(); updateControls(); } };
     addChildComponent(inputTestStart);
     inputTestStart.setComponentID("input-test-start"); inputTestStart.setWantsKeyboardFocus(true);
@@ -3190,7 +3339,19 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
         button->setTooltip(juce::String::fromUTF8("切换设置分组；不改动参数。左右方向键切换分组。"));
     }
     addChildComponent(bufferDetails); bufferDetails.setWantsKeyboardFocus(true);
+    addChildComponent(processingPreset);
+    processingPreset.setComponentID("settings-choose-preset");
+    processingPreset.setWantsKeyboardFocus(true);
+    processingPreset.getProperties().set("auraButtonRole", "preset");
+    processingPreset.setTooltip(juce::String::fromUTF8("选择已有或内置预设，再设置这套效果的过采样。不会启动播放。"));
+    processingPreset.onClick = [this]
+    {
+        if (offersProcessingPreset() && processingPreset.isShowing() && processingPreset.isEnabled()
+            && !juce::Component::getCurrentlyModalComponent())
+            pickSession(false, &processingPreset);
+    };
     addChildComponent(deviceTiming);
+    addChildComponent(deviceSetupDisplay);
     deviceTiming.setComponentID("settings-effect-delays");
     deviceTiming.setWantsKeyboardFocus(true);
     deviceTiming.setTooltip(juce::String::fromUTF8("按延迟查看效果器，选择一台打开面板。并联支路已对齐，延迟不能直接相加。"));
@@ -3260,8 +3421,8 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     bufferDetails.setComponentID("settings-buffer-details");
     bufferDetails.onClick = [this]
     {
-        bufferDetailsOpen = !bufferDetailsOpen; settingsCabinetSurface = {};
-        resized(); repaint();
+        bufferDetailsOpen = !bufferDetailsOpen;
+        refreshSettingsSection();
     };
     sourceActivity.setComponentID("sourceActivity");
     sourceActivity.getProperties().set("auraPixelDisplay", true);
@@ -3336,7 +3497,7 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     monitorPeaks.setTooltip(monitorPeaks.getTooltip() + juce::String::fromUTF8(
         "\n点击查看峰值余量与整数削波记录。近期越限时可选择降低主输出。真峰值为量化、抖动和 DAC 之前的估计。"));
     monitorQuieter.setComponentID("monitor-master-quieter"); monitorLouder.setComponentID("monitor-master-louder");
-    monitorQuieter.setBufferedToImage(true); monitorLouder.setBufferedToImage(true);
+    hifi::PanelKeyImage::install(monitorQuieter); hifi::PanelKeyImage::install(monitorLouder);
     monitorQuieter.setButtonText(juce::String::fromUTF8("−")); monitorLouder.setButtonText("+");
     monitorQuieter.setTitle(juce::String::fromUTF8("主输出减小1dB")); monitorLouder.setTitle(juce::String::fromUTF8("主输出增大1dB"));
     monitorQuieter.setTooltip(juce::String::fromUTF8("MASTER 增益减小1dB，最低−60dB；与混音台同步，显示已确认数值。不会改变 Windows 设备音量。"));
@@ -3439,16 +3600,16 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     sessionButton.getProperties().set("auraButtonRole", "preset");
     // Meter damage can reach adjacent controls. Keep the stable preset face
     // and programme lettering rasterized until their own appearance changes.
-    sessionButton.setBufferedToImage(true);
+    hifi::PanelKeyImage::install(sessionButton);
     programmeReadout.setBufferedToImage(true);
-    // Let the meter and knob repaint directly. Buffer only adjacent static
-    // controls, whose own state changes invalidate their cached surfaces.
+    // The meter and knob repaint directly. Promote neighbouring static
+    // contacts only if the same face is repeatedly exposed.
     for (auto* button : std::initializer_list<juce::TextButton*>{&signalButton, &soundSettings, &setupButton, &programmeActions,
-                         &workspaceNodes, &inputActions, &inputPairPlayback, &inspectPlayback, &listeningSetup,
+                         &workspaceNodes, &inputActions, &inputPairPlayback, &repeatPlayer, &inspectPlayback, &listeningSetup,
                          &monitorMute, &monitorReference, &workspaceSystem, &workspaceMixer})
-        button->setBufferedToImage(true);
+        hifi::PanelKeyImage::install(*button);
     start.getProperties().set("auraButtonRole", "power");
-    start.setBufferedToImage(true);
+    hifi::PanelKeyImage::install(start);
     monitorMute.setColour(juce::TextButton::textColourOnId, ink);
     monitorReference.setColour(juce::TextButton::textColourOnId, ink);
     monitorMute.setTitle(juce::String::fromUTF8("主输出静音"));
@@ -3486,7 +3647,7 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     addChildComponent(deskManualPair);
     deskManualPair.setComponentID("first-manual-devices");
     deskManualPair.setWantsKeyboardFocus(true);
-    deskManualPair.setBufferedToImage(true);
+    hifi::PanelKeyImage::install(deskManualPair);
     deskManualPair.setTooltip(juce::String::fromUTF8("在这里分别选择输入和输出。展开或收起不会切换 Windows 设备。"));
     deskManualPair.onClick = [this]
     {
@@ -3585,7 +3746,7 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     mode.addItem(juce::String::fromUTF8("共享输出 · 日常"), 1); mode.addItem(juce::String::fromUTF8("独占输出 · 专用"), 2); mode.addItem(juce::String::fromUTF8("共享 RAW · 进阶"), 3); mode.addItem(juce::String::fromUTF8("ASIO 输出"), 4); mode.setSelectedId(1, juce::dontSendNotification);
     mode.setTitle(juce::String::fromUTF8("耳机 / 音箱输出模式"));
     mode.setTooltip(juce::String::fromUTF8("共享：与其他应用共用听音设备。独占：YourRack 请求独占该设备，其他应用直接使用它可能受限。共享 RAW：共享设备并请求减少 Windows 流处理，需设备支持；驱动 / 硬件处理可能保留。这里只影响最终输出；输入默认共享，在听音配置的进阶菜单可请求独占 PCM24 接收。实际模式以启动结果为准，不承诺 bit-perfect。")); period.setTitle(juce::String::fromUTF8("输出 buffer")); reserve.setTitle(juce::String::fromUTF8("处理余量")); prefill.setTitle(juce::String::fromUTF8("入口预填充"));
-    period.setTextWhenNothingSelected(juce::String::fromUTF8("选择 DAC 后可用"));
+    period.setTextWhenNothingSelected(juce::String::fromUTF8("选择播放设备后可用"));
     rate.setTitle(juce::String::fromUTF8("输出采样率"));
     rate.setTextWhenNothingSelected(juce::String::fromUTF8("选择可用采样率"));
     rate.makeMenu = [this]
@@ -3650,7 +3811,7 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
         }
         return menu;
     };
-    oversampling.setTextWhenNothingSelected(juce::String::fromUTF8("先选择可用会话"));
+    oversampling.setTextWhenNothingSelected(juce::String::fromUTF8("未选择效果架"));
     oversampling.setTooltip(juce::String::fromUTF8(oversamplingHelp));
     oversampling.onChange = [this]
     {
@@ -4039,7 +4200,8 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
         : juce::String::fromUTF8("自动设备通知不可用，请手动刷新。HRESULT 0x")
             + juce::String::toHexString(static_cast<uint32_t>(endpointNotifications.error())).paddedLeft('0', 8));
     source.customPopup = [this] { return showMainInputPopup(); };
-    source.lookupPending = [this] { return installedIngressScan && installedIngressMenuOrigin == InstalledIngressOrigin::mainInput; };
+    source.lookupPending = [this] { return installedIngressScan && installedIngressMenuOrigin
+        && *installedIngressMenuOrigin != InstalledIngressOrigin::wiring; };
     source.customPopupVisible = [this]
     {
         return installedIngressPopup && installedIngressPopup->isVisible() && installedIngressPopup->isCurrentlyModal(false);
@@ -4051,13 +4213,16 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
         refreshLiveOutputChoices();
         if (!safe) return;
         const bool switching = outputSwitchReady();
-        const auto current = switching ? configuration() : juce::var();
+        const bool stoppedChoices = canEditSettingsDevices();
+        const auto current = switching || stoppedChoices ? configuration() : juce::var();
+        const auto selectedInput = current["sourceId"].toString();
         for (int index = 0; index < output.getNumItems(); ++index)
         {
             const auto id = output.getItemId(index);
             if (id <= 0 || size_t(id) > endpoints.size()) continue;
             const auto target = juce::String(endpoints[size_t(id - 1)].id.c_str());
             output.setItemEnabled(id, !confirmedSilentSinkIds.contains(target, true)
+                && (!stoppedChoices || !inputConflictsWithOutput(selectedInput, sourceFlow(), target, wiringPlaybackTarget))
                 && (!switching || !outputSwitchConflictsWithInput(target, current)));
         }
     };
@@ -4120,27 +4285,17 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     globalMuteChordChoice.addItem("Ctrl+Alt+M", 1);
     globalMuteChordChoice.addItem("Ctrl+Alt+Shift+M", 2);
     globalMuteChordChoice.setSelectedId(1, juce::dontSendNotification);
-    globalMuteChordChoice.setTooltip(juce::String::fromUTF8("组合键被占用时可另选；更改先关闭原快捷键，再勾选开启。不会自动切换，不随声音预设保存。"));
+    globalMuteChordChoice.setTooltip(juce::String::fromUTF8("组合键被占用时可另选；更改后需重新开启快捷键。不会自动切换，不随声音预设保存。"));
     globalMuteChordChoice.onChange = [this] { setGlobalMuteHotkey(false); };
     globalMuteOption.setComponentID("global-master-mute-hotkey");
     globalMuteOption.setWantsKeyboardFocus(true);
     globalMuteOption.setTooltip(juce::String::fromUTF8("本次开启所选组合键：在其他软件或托盘中静音正在运行且已确认的 YourRack MASTER。重复按不会解除静音；解除仍用输出静音键。忙碌或连接未确认时会显示未执行，不自动启动或停止设备，不改系统音量。每次打开默认关闭；组合键被占用时不开启。"));
     globalMuteOption.onClick = [this] { setGlobalMuteHotkey(globalMuteOption.getToggleState()); };
+    stayInTray.setDetail(juce::String::fromUTF8("开启后隐藏到系统托盘，声音处理继续"));
+    globalMuteOption.setDetail(juce::String::fromUTF8("仅本次运行有效，需手动解除静音"));
     addChildComponent(appearanceButton);
-    appearanceButton.setComponentID("interfaceAppearance"); appearanceButton.setWantsKeyboardFocus(true);
-    appearanceButton.setTooltip(juce::String::fromUTF8("切换机柜材质；停止处理并关闭编辑器后可选。不改变声音或接线。"));
-    appearanceButton.onClick = [this]
-    {
-        if (!appearanceChangeReady()) return;
-        juce::PopupMenu menu;
-        menu.addItem(1, juce::String::fromUTF8("模拟 · 木饰 / 金属"), true, appearanceSkin == hifi::Skin::analog);
-        menu.addItem(2, juce::String::fromUTF8("钛银 · 现代金属"), true, appearanceSkin == hifi::Skin::titanium);
-        menu.addItem(3, juce::String::fromUTF8("现代 · 陶瓷 / 午夜玻璃"), true, appearanceSkin == hifi::Skin::modern);
-        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&appearanceButton),
-            [safe = juce::Component::SafePointer<SystemControlView>(this)](int id)
-            { if (safe && id >= 1 && id <= 3) safe->setAppearance(id == 3 ? hifi::Skin::modern
-                : id == 2 ? hifi::Skin::titanium : hifi::Skin::analog); });
-    };
+    appearanceButton.setComponentID("interfaceAppearance");
+    appearanceButton.onChoose = [this](hifi::Skin skin) { setAppearance(skin); };
     startupReserve.setWantsKeyboardFocus(true);
     startupReserve.setTooltip(juce::String::fromUTF8("默认关闭；停止后修改。原启动参考未采用时，可在采集稳定、缓冲足够时保留最多一包、且不超过 10 ms 的参考偏移，以减少启动音高校正；延迟可能变化，不是设备校准或实测总延迟，也不保证音质改善。"));
     startupReserve.onClick = [this] { notice.clear(); savePreferences(); updateControls(); };
@@ -4164,7 +4319,7 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     {
         addAndMakeVisible(*display);
         display->getProperties().set("auraPixelDisplay", true);
-        display->setFont(juce::Font(juce::FontOptions(11.0f)));
+        display->setFont(juce::Font(juce::FontOptions(display == &srcPlanReadout ? 15.f : 13.f)));
         display->setInterceptsMouseClicks(true, false);
     }
     srcPlanReadout.setComponentID("srcPlanReadout");
@@ -4241,6 +4396,11 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     systemConnect.setTooltip(juce::String::fromUTF8("本次把 Windows 常规及媒体输出送入明确选择的虚拟播放端。停止时恢复原输出；不改通信、录音或音量。不自动猜测播放端与录音入口的配对。"));
     systemConnect.onClick = [this] { chooseSystemOutput(true); };
     addChildComponent(inputPairPlayback);
+    addChildComponent(repeatPlayer);
+    repeatPlayer.setComponentID("reconnect-player");
+    repeatPlayer.setWantsKeyboardFocus(true);
+    repeatPlayer.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+    repeatPlayer.onClick = [this] { repeatPlayerConnection(); };
     addChildComponent(inspectPlayback);
     inspectPlayback.setComponentID("inspect-playback-destination");
     inspectPlayback.setWantsKeyboardFocus(true);
@@ -4253,6 +4413,12 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     inputPairPlayback.setTitle(juce::String::fromUTF8("系统接线硬件面板"));
     inputPairPlayback.onClick = [this]
     {
+        if (dailySettings() && !displayedHeldEndpoint)
+        {
+            if (needsSettingsConnection() && inputPairPlayback.isShowing() && !juce::Component::getCurrentlyModalComponent())
+                showFirstWiringChoices();
+            return;
+        }
         if (!asioSelected() && firstStartGuidance().action == FirstStartGuidance::Action::connection)
         { followFirstStartGuidance(); return; }
         if (displayedHeldEndpoint) { selectHeldEndpoint(); return; }
@@ -4286,6 +4452,14 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
             // first-effect action and the child's outstanding reply token.
             if (workspacePending && requestedWorkspace == target && requestedAccessory == WorkspaceAccessory::none)
                 return;
+            if (target == Workspace::system && reviewingSettingsConnection())
+            {
+                // Give the visible Back key the same destination and
+                // pending preparation behaviour as Escape.
+                if (!workspacePending && !isCurrentlyBlockedByAnotherModalComponent()
+                    && !cancelSystemWiringPreparation()) returnFromInspection();
+                return;
+            }
             requestWorkspace(target, target == Workspace::mixer && !session.existsAsFile());
         };
     };
@@ -4296,6 +4470,13 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     workspaceNodes.setButtonText(juce::String::fromUTF8("高级接线"));
     workspaceNodes.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff181b1b));
     programmeReadout.onAppend = [this](uint64_t epoch) { appendFromProgramme(epoch); };
+    programmeReadout.onSavedAppend = [this]
+    {
+        const auto& display = programmeReadout.data();
+        if (!display.savedSeries() || !display.appendAtOutput || !canNavigateStoppedProgramme()) return;
+        if (auto* key = programmeReadout.findChildWithID("programme-append-saved"); key && offerListeningEffects(false, key)) return;
+        requestWorkspace(Workspace::mixer, true, {{}, {}, false, true});
+    };
     programmeReadout.onDraftSearch = [this] { showProgrammeSearch(); };
     programmeReadout.onSavedStrip = [this](const juce::String& first, juce::Component& anchor)
     {
@@ -4394,10 +4575,16 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
             && ownsAuthoring() && surfaceAccepted && authoringHost.reportedView(wasMixer) && !wasMixer;
         auto& destination = resumeNodes ? workspaceNodes : workspaceMixer;
         if (!destination.isEnabled()) return;
-        if (programmeReadout.offersFirstEffect() || programmeReadout.data().singleSavedBuiltin.isNotEmpty())
+        if (programmeReadout.data().singleSavedInsert() && canNavigateStoppedProgramme())
+        {
+            const auto id = programmeReadout.data().rows.front().machines.front().savedInstance;
+            requestWorkspace(Workspace::mixer, true, {{}, id, false, false});
+        }
+        else if (programmeReadout.offersFirstEffect() || programmeReadout.data().singleSavedBuiltin.isNotEmpty())
         {
             const bool live = programmeReadout.data().source == ProgrammeReadout::Source::live;
             const bool choose = !live || (mixerTopologyCurrent() && WorkerMixer::isStereoPassThrough(mixerTargetTopology));
+            if (choose && simpleListening() && programmeReadout.offersFirstEffect() && offerListeningEffects(live)) return;
             if (live && choose && offerQuickAppend(programmeReadout, AddOrigin::programmeFirst)) return;
             requestWorkspace(Workspace::mixer, choose);
         }
@@ -4496,6 +4683,12 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     editorAppend.onClick = [this] { if (editorAppend.isShowing() && editorAppend.isEnabled()) editRackFromLiveEditor(EditorRackChange::append); };
     addChildComponent(liveMachinePrevious); addChildComponent(liveMachineNext);
     addChildComponent(liveMachineRail);
+    addChildComponent(liveEffectKeys);
+    liveEffectKeys.onSelect = [this](int id)
+    {
+        if (liveEditorAccepted && listeningEditor() && !rackToolsOpen && liveMachineNavigationReady())
+            (void)navigateLiveMachine(id);
+    };
     liveMachineChoice.setComponentID("live-machine-choice");
     liveMachineChoice.setTitle(juce::String::fromUTF8("查找效果和听感"));
     liveMachineChoice.setTooltip(juce::String::fromUTF8("点击查找和切换效果。Ctrl+F 查找听感，F6 进入当前面板。"));
@@ -4618,8 +4811,12 @@ SystemControlView::SystemControlView(bool rememberSettings, bool developerContro
     stateRoot = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("AURA/Routes");
     signalButton.setTooltip(juce::String::fromUTF8("查看格式、各段延迟量与传输状态；不会启动音频或改动设置。"));
     signalButton.onClick = [this] { requestWorkspaceAccessory(WorkspaceAccessory::signal); };
-    setupButton.setTooltip(juce::String::fromUTF8("查看入口格式、Windows 默认输出角色和系统声音配置指引。"));
-    setupButton.onClick = [this] { requestWorkspaceAccessory(WorkspaceAccessory::source); };
+    setupButton.setTooltip(juce::String::fromUTF8("查看主音量、连接与效果操作。播放时直接查看接线排查。"));
+    setupButton.onClick = [this]
+    {
+        if (closing || juce::Component::getCurrentlyModalComponent()) return;
+        if (!showListeningGuide()) requestWorkspaceAccessory(WorkspaceAccessory::source);
+    };
     // JUCE binds shortcuts to this top-level window, checks enabled/modal
     // state, and triggers on key release. Reuse the existing guarded actions.
     auto shortcut = [](juce::TextButton& button, const juce::KeyPress& key, const char* caption)
@@ -5458,12 +5655,18 @@ void SystemControlView::DailyPreparation::run(const InputQuery& queryMix, const 
         const bool additionalBlock = capacity.exclusive && preparedInput.sampleRate != preparedOutput.sampleRate
             && suggested <= transport::maximumReservedQuanta && contains(reserveChoices, int(suggested));
         if (additionalBlock) bufferAlternative = int(suggested);
+        const auto catchUp = capacity.exclusive ? 0u
+            : sharedCatchUpReserveQuanta(capacity.requestedPeriodFrames, capacity.bufferFrames);
+        if (catchUp > required && contains(reserveChoices, int(catchUp))) bufferAlternative = int(catchUp);
         auto detail = juce::String::fromUTF8(burst == capacity.bufferFrames ? "实际输出缓冲 " : "单次输出需要 ") + juce::String(burst)
             + juce::String::fromUTF8(" 帧，当前处理余量 ") + juce::String(dailyQuanta * transport::frames)
             + juce::String::fromUTF8(" 帧不足。");
         if (additionalBlock)
             detail += juce::String::fromUTF8("跨采样率独占建议比启动下限多留 ")
                 + juce::String(transport::frames) + juce::String::fromUTF8(" 帧。");
+        if (catchUp && bufferAlternative == int(catchUp) && catchUp > required)
+            detail += juce::String::fromUTF8("为连续输出留出处理时间，建议使用 ")
+                + juce::String(catchUp * transport::frames) + juce::String::fromUTF8(" 帧。");
         return refuse(detail, WiringRepair::reserve);
     }
     const auto minimumFill = WasapiBackend::requiredPrefill(burst, preparedInput.sampleRate, preparedOutput.sampleRate, qualitySrc);
@@ -5828,6 +6031,7 @@ SystemControlView::SrcPlan SystemControlView::srcPlan() const
         return problem(juce::String::fromUTF8("输出格式未确认"), juce::String::fromUTF8("请刷新设备，并为当前模式选择可用采样率和 buffer。"));
     if (!precise)
     {
+        plan.regularReady = true;
         plan.caption += juce::String::fromUTF8(" · 常规 SRC");
         plan.detail = plan.preciseFormatAvailable
             ? juce::String::fromUTF8(outHz == 48000 ? "此组合可选择 96 / 192→48 精密 SRC 预览；需独占输入与输出，缓冲预算仍需核对。" : "此格式组合可选择精密 SRC；缓冲预算仍需核对。")
@@ -10504,7 +10708,22 @@ void SystemControlView::pickSession(bool management, juce::Component* anchor)
         && inspection == Inspection::none && !advancedSettingsOpen && workspace == Workspace::system;
     auto menu = sessionMenu(management, fromWiring, combined);
     auto action = sessionMenuSelection(management, fromWiring);
-    if (combined)
+    if (anchor == &processingPreset)
+    {
+        // This narrow shortcut may only fill an empty, stopped rack. A late
+        // menu reply cannot replace another preset or switch a live output.
+        if (management || !offersProcessingPreset()) return;
+        action = [safe = juce::Component::SafePointer<SystemControlView>(this), select = std::move(action)](int id)
+        {
+            if (!safe || id <= 0 || !safe->offersProcessingPreset()
+                || !safe->processingPreset.isShowing() || !safe->processingPreset.isEnabled()) return;
+            select(id);
+            if (safe && safe->dailySettings() && safe->oversampling.isShowing() && safe->oversampling.isEnabled()
+                && !juce::Component::getCurrentlyModalComponent())
+                safe->oversampling.grabKeyboardFocus();
+        };
+    }
+    else if (combined)
     {
         // Keep the two original admission paths. The combined menu must not
         // confer save/import rights on a selector in wiring or in an editor.
@@ -12558,7 +12777,7 @@ juce::var SystemControlView::appearanceChecks(const juce::File& evidence)
         int travelCases = 0, travelErrors = 0, smallerDamage = 0, printErrors = 0;
         std::array<MonitorPeakPaper, 2> papers;
         for (const auto bounds : {box, juce::Rectangle<int>(0, 0, 287, 65)})
-            for (const float dpi : {1.f, 1.25f, 1.5f, 2.f})
+            for (const float dpi : {1.f, 1.25f, 1.5f, 1.75f, 2.f})
                 for (const bool output : {false, true})
                 {
                     const auto size = (bounds.toFloat() * dpi).getSmallestIntegerContainer();
@@ -12605,8 +12824,8 @@ juce::var SystemControlView::appearanceChecks(const juce::File& evidence)
                         if (!matches(stale, exposed)) ++printErrors;
                     }
                 }
-        check("both meter rows reconstruct the full needle and printed scale at four display densities",
-            travelCases == 96 && travelErrors == 0 && smallerDamage == 48);
+        check("both meter rows reconstruct the full needle and printed scale at five display densities",
+            travelCases == 120 && travelErrors == 0 && smallerDamage == 60);
         check("partial exposure retains names, units and scale text while stale", printErrors == 0);
         const auto faceFrame = [&](bool live, bool warm)
         {
@@ -12778,6 +12997,44 @@ juce::var SystemControlView::appearanceChecks(const juce::File& evidence)
         && !view.appearanceButton.getBounds().intersects(view.globalMuteOption.getBounds())
         && !view.appearanceButton.getBounds().intersects(view.globalMuteChordChoice.getBounds()));
     check("settings appearance snapshot", view.screenshot(evidence.getChildFile("titanium-settings.png")).isEmpty());
+    {
+        const auto visible = view.isVisible();
+        view.addToDesktop(juce::ComponentPeer::windowIsTemporary);
+        view.setVisible(true);
+        auto& panel = view.appearanceButton;
+        const auto named = [&](const char* token)
+        {
+            return dynamic_cast<juce::Button*>(panel.findChildWithID(juce::String("finish-") + token));
+        };
+        const auto hit = [&](juce::Button* key)
+        {
+            return key && key->isShowing() && key->isEnabled() && key->getWidth() >= 128
+                && view.getComponentAt(view.getLocalArea(key, key->getLocalBounds()).getCentre()) == key;
+        };
+        auto* first = named("analog");
+        auto* silver = named("titanium");
+        auto* last = named("modern");
+        const bool direct = hit(first) && hit(silver) && hit(last) && silver->getToggleState();
+        if (direct) last->onClick();
+        check("a visible finish selects, lights and persists in one click without an audio edit",
+            direct && !first->getToggleState() && !silver->getToggleState() && last->getToggleState()
+            && juce::JSON::parse(view.preferencesFile)["interfaceSkin"] == juce::var("modern")
+            && hifi::currentSkin() == hifi::Skin::modern && juce::JSON::toString(view.configuration()) == audio
+            && view.screenshot(evidence.getChildFile("modern-preferences.png")).isEmpty());
+        view.sessionExportPending = true;
+        view.updateControls();
+        if (direct) first->onClick();
+        check("a busy surface cannot consume a queued appearance click",
+            direct && !first->isEnabled() && last->getToggleState() && hifi::currentSkin() == hifi::Skin::modern);
+        view.sessionExportPending = false;
+        view.updateControls();
+        if (direct) silver->onClick();
+        check("the same keys restore the original finish and audio configuration",
+            direct && silver->getToggleState() && !last->getToggleState() && hifi::currentSkin() == hifi::Skin::titanium
+            && juce::JSON::toString(view.configuration()) == audio);
+        view.setVisible(visible);
+        view.removeFromDesktop();
+    }
     for (const auto skin : {hifi::Skin::analog, hifi::Skin::titanium, hifi::Skin::modern})
     {
         check("shared material skin switch", hifi::setSkin(skin));
@@ -16294,6 +16551,46 @@ juce::var SystemControlView::inputTestControlsChecks(const juce::File& evidence)
                     && view.inputActions.getButtonText().contains(juce::String::fromUTF8("播放去向"))
                     && text.contains("Virtual playback") && text.contains("Other playback")
                     && text.contains(juce::String::fromUTF8("播放器输出怎么选")));
+                {
+                    const juce::ScopedValueSetter<std::optional<SystemOutputBinding>> selected(view.processingOnlyInputPlayback,
+                        SystemOutputBinding{"test-ingress", "test-ingress", "test-output", "loopback"});
+                    const auto direct = view.currentPlaybackPath();
+                    auto waiting = view.inputActionPresentation();
+                    waiting.testReady = true;
+                    view.layoutInputActions(waiting);
+                    check("an admitted player has one input menu and keeps an unsolicited tone off the desk",
+                        direct && direct->playerOnly() && direct->playerEntry == "Virtual playback" && !direct->viaReceiver
+                        && view.inputActions.isVisible() && !view.inputTestStart.isVisible() && !view.inputTestStart.isEnabled()
+                        && menuText().contains(juce::String::fromUTF8("发送测试音")) && !view.inputTest.active());
+                    waiting.testing = true; waiting.testReady = false;
+                    view.layoutInputActions(waiting);
+                    check("an active input test keeps its own stop button", view.inputTestButton.isVisible()
+                        && view.inputTestButton.isEnabled() && !view.inputTestStart.isVisible());
+                    view.source.setSelectedId(3, juce::dontSendNotification);
+                    live.setProperty("sourceId", "test-receiver"); live.setProperty("sourceMode", "capture");
+                    check("a different receiver cannot inherit a loopback player diagram", !view.currentPlaybackPath());
+                    view.processingOnlyInputPlayback = SystemOutputBinding{"test-receiver", "test-ingress", "test-output"};
+                    const auto receiver = view.currentPlaybackPath();
+                    ConnectionGuide chart({}, {});
+                    chart.update(view.endpoints[2], view.endpoints[1], {}, {}, 48000, 480, 2,
+                        true, {}, {}, false, false, "Virtual playback", false, receiver);
+                    const auto summary = chart.playerPathSummary();
+                    check("the player chooses the paired render end, separate from its capture and Windows default",
+                        receiver && receiver->playerOnly() && receiver->viaReceiver && chart.playerPathVisible()
+                        && summary.startsWith(juce::String::fromUTF8("播放器输出选 Virtual playback"))
+                        && summary.contains("Virtual receiver") && summary.contains("Other playback")
+                        && menuText().contains(juce::String::fromUTF8("播放器输出 → Virtual playback"))
+                        && chart.screenshot(evidence.getChildFile("path-player-receiver.png")).isEmpty());
+                    chart.update(view.endpoints[2], view.endpoints[1], {}, {}, 48000, 480, 2,
+                        true, {}, {}, false, false, "Other playback", false, receiver);
+                    check("a mismatched render end never remains in the player diagram", !chart.playerPathVisible());
+                    view.defaultOutputs[1].id = L"test-ingress";
+                    check("a Windows role now feeding the receiver retires independent player guidance", !view.currentPlaybackPath());
+                    view.defaultOutputs[1].id = L"test-other";
+                    view.source.setSelectedId(1, juce::dontSendNotification);
+                    live.setProperty("sourceId", "test-ingress"); live.setProperty("sourceMode", "loopback");
+                }
+                view.layoutInputActions();
                 auto stale = view.inputActionsSelection();
                 view.defaultOutputs[1].id = L"test-output";
                 const auto split = menuText();
@@ -17560,25 +17857,90 @@ juce::var SystemControlView::inputTestIntegrationChecks(const juce::File& input,
             const bool received = started && await([&] { return !view.ownsRoute()
                 || juce::int64(view.observed.routeStatus["srcFramesRendered"]) >= minFrames; }, 12000);
             const auto status = view.observed.routeStatus.clone();
-            const bool silent = received && view.audioRunning() && view.processingOnlyInputPlayback
-                && view.processingOnlyInputPlayback->target == target && status["sourceId"] == settings["sourceId"]
-                && status["outputId"] == settings["outputId"] && status["outputMode"] == settings["outputMode"]
-                && int(status["outputClientRate"]) == outputRate && bool(status["renderEverStarted"])
-                && juce::int64(status["srcFramesRendered"]) >= minFrames
-                && (!firstPlayerSetup || (view.reserve.getSelectedId() > 7 && view.prefill.getSelectedId() == 2048
-                    && int(status["workerReserveFrames"]) == view.reserve.getSelectedId() * int(transport::frames)))
-                && status.hasProperty("renderSignalEnergy") && double(status["renderSignalEnergy"]) == 0
-                && status.hasProperty("renderSamplePeak") && double(status["renderSamplePeak"]) == 0
-                && status.hasProperty("renderEncodedSignalFrames") && juce::int64(status["renderEncodedSignalFrames"]) == 0
-                && !view.takeoverRequested && !view.defaultLease.active() && view.inspection == Inspection::none;
+            const auto verifiedSilence = [&](const juce::var& step, int frames)
+            {
+                return view.audioRunning() && view.processingOnlyInputPlayback && view.processingOnlyInputPlayback->target == target
+                    && step["sourceId"] == settings["sourceId"] && step["outputId"] == settings["outputId"]
+                    && step["outputMode"] == settings["outputMode"] && int(step["outputClientRate"]) == outputRate
+                    && bool(step["renderEverStarted"]) && juce::int64(step["srcFramesRendered"]) >= frames
+                    && (!firstPlayerSetup || (view.reserve.getSelectedId() > 7 && view.prefill.getSelectedId() == 2048
+                        && view.reserve.getSelectedId() >= int(sharedCatchUpReserveQuanta(
+                            uint32_t(int(step["requestedOutputPeriodFrames"])), uint32_t(int(step["renderBufferFrames"]))))
+                        && int(step["workerReserveFrames"]) == view.reserve.getSelectedId() * int(transport::frames)))
+                    && step.hasProperty("renderSignalEnergy") && double(step["renderSignalEnergy"]) == 0
+                    && step.hasProperty("renderSamplePeak") && double(step["renderSamplePeak"]) == 0
+                    && step.hasProperty("renderEncodedSignalFrames") && juce::int64(step["renderEncodedSignalFrames"]) == 0
+                    && !view.takeoverRequested && !view.defaultLease.active() && view.inspection == Inspection::none;
+            };
+            const bool silent = received && verifiedSilence(status, minFrames);
             report->setProperty("started", started);
             report->setProperty("route", status);
             report->setProperty("notice", view.notice);
+            const bool quiet = quietMasterReset(scene["cabinetPresentation"]);
+            const bool liveReset = view.monitorGain.getDoubleClickReturnValue() == (quiet ? firstListeningGainDb : 0);
+            report->setProperty("liveMasterReset", view.monitorGain.getDoubleClickReturnValue());
+            if (silent && quiet)
+                report->setProperty("playingImage", view.screenshot(evidence.getChildFile("player-running.png")).isEmpty());
             if (view.ownsRoute()) view.requestRouteStop();
             const bool cleaned = await([&] { return !view.ownsRoute(); }, 20000)
                 && view.observed.cleanupComplete && view.defaultLease.canClose();
             report->setProperty("cleanupComplete", cleaned);
-            report->setProperty("passed", silent && cleaned);
+            const auto settledAfterStop = [&] { return view.snapshotAccepted && !view.deviceQueriesPending()
+                && !view.defaultRolesPending && !view.endpointDeviceListChangesPending; };
+            const bool settled = cleaned && await(settledAfterStop, 6500);
+            if (cleaned) view.updateControls();
+            const bool retained = cleaned && view.snapshotAccepted && view.session != juce::File{}
+                && quietMasterReset(view.savedProcessingSession["cabinetPresentation"]) == quiet
+                && quietMasterReset(juce::JSON::parse(view.session)["cabinetPresentation"]) == quiet
+                && view.monitorGain.getDoubleClickReturnValue() == (quiet ? firstListeningGainDb : 0);
+            report->setProperty("masterResetRetained", retained);
+            report->setProperty("settled", settled);
+            report->setProperty("stoppedMasterReset", view.monitorGain.getDoubleClickReturnValue());
+            if (cleaned && quiet)
+            {
+                report->setProperty("stoppedImage", view.screenshot(evidence.getChildFile("player-stopped.png")).isEmpty());
+                report->setProperty("stoppedFeedback", view.feedback.getText());
+                report->setProperty("stoppedPower", view.start.getButtonText());
+            }
+            const bool passed = silent && cleaned && liveReset && retained;
+            if (settings["silentPlayerRepeatProbe"].equalsWithSameType(juce::var(true)))
+            {
+                const auto previous = view.routeDirectory;
+                auto& repeat = view.repeatPlayer;
+                const auto canRepeat = [&] { return selected() && repeat.isShowing() && repeat.isEnabled()
+                    && view.getComponentAt(repeat.getBounds().getCentre()) == &repeat && !view.inputPairPlayback.isVisible()
+                    && !view.firstStartAction.isVisible() && view.playerRepeatReady(); };
+                const bool offeredRepeat = passed && settled && quiet && canRepeat();
+                report->setProperty("repeatOffered", offeredRepeat);
+                report->setProperty("repeatCaption", repeat.getButtonText());
+                const auto saved = juce::JSON::parse(view.session);
+                const auto* savedLanes = saved["lanes"].getArray();
+                if (!offeredRepeat || !savedLanes || savedLanes->size() != 2 || !savedMasterGain(saved)
+                    || *savedMasterGain(saved) > -42 || saved["master"]["mute"] != juce::var(true)
+                    || !std::all_of(savedLanes->begin(), savedLanes->end(),
+                        [](const auto& lane) { return lane["mute"] == juce::var(true); })) return result;
+                repeat.triggerClick();
+                const bool restarted = await([&] { return view.ownsRoute(); }, 10000);
+                const bool complete = restarted && await([&] { return !view.ownsRoute()
+                    || juce::int64(view.observed.routeStatus["srcFramesRendered"]) >= 2 * outputRate; }, 8000);
+                const auto second = view.observed.routeStatus.clone();
+                const auto path = view.currentPlaybackPath();
+                const bool confirmed = complete && view.routeDirectory != previous && !repeat.isVisible()
+                    && view.manualWasapiRoute && path && path->playerOnly()
+                    && verifiedSilence(second, 2 * outputRate) && view.monitorGain.getDoubleClickReturnValue() == firstListeningGainDb;
+                report->setProperty("repeatRoute", second);
+                report->setProperty("repeatConfirmed", confirmed);
+                report->setProperty("repeatNotice", view.notice);
+                if (view.ownsRoute()) view.requestRouteStop();
+                const bool closed = await([&] { return !view.ownsRoute(); }, 20000) && view.observed.cleanupComplete
+                    && view.defaultLease.canClose() && !view.takeoverRequested && await(settledAfterStop, 6500);
+                if (closed) view.updateControls();
+                const bool reusable = closed && canRepeat();
+                report->setProperty("repeatStopped", closed);
+                report->setProperty("repeatReusable", reusable);
+                report->setProperty("passed", confirmed && reusable);
+            }
+            else report->setProperty("passed", passed);
             return result;
         }
     }
@@ -22645,13 +23007,13 @@ juce::var SystemControlView::inputTestIntegrationChecks(const juce::File& input,
                     if (drafting)
                         edited = liveParallelEffectDraft
                             ? juce::JSON::parse(view.authoringDirectory.getChildFile("authoring.json"))["initialParallelEffect"] == juce::var(true)
-                                && invoke("insertParallelWarmth", "让声音更暖")
+                                && invoke("insertParallelWarmth", "温暖染色")
                             : liveParallelDraft
                             ? invoke("openRackOperations", "机架操作")
                                 && invoke("createParallel", "新建并联通道 · 初始静音", true, UIA_MenuItemControlTypeId)
                                 && invoke("unmuteParallel", "取消静音")
                             : (!liveEmptyDraftApply || startsInFullLibrary || invoke("openDraftPicker", "+ 添加效果"))
-                                && invoke("insertEffect", "让声音更暖") && invoke("returnFromEffect", "收起面板");
+                                && invoke("insertEffect", "温暖染色") && invoke("returnFromEffect", "收起面板");
                 }
                 if (liveEmptyDraftApply)
                 {
@@ -22707,7 +23069,7 @@ juce::var SystemControlView::inputTestIntegrationChecks(const juce::File& input,
                     };
                     probe->setProperty("saveQpc", stamp());
                     if (applyReplacement)
-                        edited = appendContinues && invoke("stageReplacement", "调整整体音色 · 在草稿中更换")
+                        edited = appendContinues && invoke("stageReplacement", "透明音色 · 在草稿中更换")
                             && sameWorker() && view.authoringForRunning && view.mixerTargetTopology.connections == originalConnections;
                     else if (liveQuickAppend)
                     {
@@ -22730,7 +23092,7 @@ juce::var SystemControlView::inputTestIntegrationChecks(const juce::File& input,
                     }
                     else if (liveStarterApply)
                         edited = appendContinues && (!(startsInFullLibrary || liveMachineAppendProbe) || invoke("openCommonEffects", "返回常用效果"))
-                            && invoke("applyStarter", liveAppendTone ? "调整整体音色 · 添加并应用" : "让声音更暖 · 添加并应用", false);
+                            && invoke("applyStarter", liveAppendTone ? "透明音色 · 添加并应用" : "温暖染色 · 添加并应用", false);
                     if (liveStarterListen)
                         edited = liveQuickStarter ? opened
                             : juce::JSON::parse(view.authoringDirectory.getChildFile("authoring.json"))["initialStarterEffect"] == juce::var("Warmth");
@@ -23128,7 +23490,7 @@ juce::var SystemControlView::inputTestIntegrationChecks(const juce::File& input,
                         && !view.workspacePending && view.authored.phase == RouteProcess::Phase::active; }, 12000);
                     const auto config = juce::JSON::parse(view.authoringDirectory.getChildFile("authoring.json"));
                     const bool correctDraft = childReady && config["initialMixerChannel"] == juce::var(branch);
-                    const bool inserted = correctDraft && invoke("insertParallelWarmth", "让声音更暖", false)
+                    const bool inserted = correctDraft && invoke("insertParallelWarmth", "温暖染色", false)
                         && view.audioRunning() && view.controls.attachedPid() == previousWorker && view.session == before
                         && view.pendingGraphSequence == previousSequence;
                     probe->setProperty("parallelInsertDraft", inserted);
@@ -23396,7 +23758,7 @@ juce::var SystemControlView::inputTestIntegrationChecks(const juce::File& input,
                             && (programmeAppend ? programmeExitKeys() : button.getButtonText() == juce::String::fromUTF8("收起面板"))
                             && (programmeAppend || liveQuickRack || view.mixerViewport.getHeight() == appendHeight)
                             && view.currentLiveMachineEndpoint() == view.liveInsertUndo->effect
-                            && view.currentLiveMachineEndpoint() != appendSource && view.programmeOutputChain.size() == 2;
+                            && view.currentLiveMachineEndpoint() != appendSource && view.programmeOutputCount() == 2;
                         probe->setProperty("appendOpenedCorrectEditor", matches);
                         if (matches) button.triggerClick();
                         returned = matches && awaitUi([&]
@@ -27133,7 +27495,7 @@ SystemControlView::FirstStartGuidance SystemControlView::firstStartGuidance(bool
         && observed.phase != RouteProcess::Phase::faulted)
         return {Action::offlineOutput, juce::String::fromUTF8("选择听音输出")};
     if (!asioSelected() && session == juce::File{})
-        return {Action::connection, juce::String::fromUTF8("设置系统声音")};
+        return {Action::connection, systemSetupCaption(simpleListening())};
     if (!session.existsAsFile()) return {Action::rack, juce::String::fromUTF8("使用直通预设")};
     if (wiringPrefillFaultCurrent() && !preparedSystemWiringCurrent())
         return {Action::connection, juce::String::fromUTF8("检查系统接线")};
@@ -27149,7 +27511,7 @@ SystemControlView::FirstStartGuidance SystemControlView::firstStartGuidance(bool
     if (missingInput || missingOutput)
     {
         if (missingInput && missingOutput && noListeningDevicesChosen())
-            return {Action::connection, juce::String::fromUTF8("设置系统声音")};
+            return {Action::connection, systemSetupCaption(simpleListening())};
         const auto label = missingInput && missingOutput ? "连接输入与输出"
             : missingInput ? "选择音频输入" : "选择听音输出";
         return {Action::connection, juce::String::fromUTF8(label)};
@@ -27357,6 +27719,9 @@ void SystemControlView::layoutFirstStartGuidance()
         const bool inspectCaptureBuffer = !asioSelected() && observed.phase == RouteProcess::Phase::faulted
             && observed.cleanupComplete && AudioRecovery::captureBufferTransferFailed(observed.routeStatus);
         const auto wiringCaption = inspectCaptureBuffer ? juce::String::fromUTF8("检查系统接线…")
+            : needsSettingsConnection() ? juce::String::fromUTF8(source.getNumItems() && output.getNumItems() ? "接线向导…"
+                : output.getSelectedId() ? "选择输入…"
+                : source.getSelectedId() ? "选择播放设备…" : "选择输入和输出…")
             : guidance.action == Action::connection && !asioSelected() && !firstPowerAvailable
                 ? guidance.caption + juce::String::fromUTF8("…") : juce::String::fromUTF8("系统接线…");
         inputPairPlayback.setButtonText(wiringCaption);
@@ -27364,7 +27729,8 @@ void SystemControlView::layoutFirstStartGuidance()
     }
     auto* target = guidance.action == Action::connection ? (asioSelected() ? &soundSettings : &inputPairPlayback)
         : guidance.action == Action::settings ? &soundSettings : nullptr;
-    const bool onPanel = firstPowerAvailable || (target && target->isVisible() && target->isEnabled());
+    const bool onPanel = firstPowerAvailable || (target && target->isVisible() && target->isEnabled())
+        || (target == &inputPairPlayback && repeatPlayer.isVisible());
     // Match the actual available action. The status paint must not re-query
     // devices or re-open a preset to rediscover the highlighted button.
     highlightedConnectionStep = onPanel && target == &inputPairPlayback && !displayedHeldEndpoint
@@ -27381,15 +27747,19 @@ void SystemControlView::layoutFirstStartGuidance()
         }
         else if (button->isColourSpecified(id)) button->removeColour(id);
     }
-    firstStartAction.setButtonText(guidance.caption + juce::String::fromUTF8("  ›"));
-    firstStartAction.setTitle(juce::String::fromUTF8("下一步：") + guidance.caption);
-    firstStartAction.setTooltip(guidance.action == Action::rack
-        ? juce::String::fromUTF8("使用没有效果器的立体声机架，仍使用所选流格式、音量与输出保护。随后确认输入与输出，此操作保持停机。")
-        : guidance.action == Action::draft
-            ? juce::String::fromUTF8("应用当前机柜设置，保持停机。返回系统页后可点击「启动处理」。") : nextAction());
+    const bool parked = guidance.action == Action::draft && simpleDraftReview();
+    const auto caption = parked ? juce::String::fromUTF8("保存修改") : guidance.caption;
+    firstStartAction.setButtonText(parked ? caption : caption + juce::String::fromUTF8("  ›"));
+    firstStartAction.setTitle(juce::String::fromUTF8("下一步：") + caption);
+    firstStartAction.setTooltip(parked ? juce::String::fromUTF8("保存效果架。不会自动启动处理或切换播放设备。")
+        : guidance.action == Action::rack
+            ? juce::String::fromUTF8("使用没有效果器的立体声机架，仍使用所选流格式、音量与输出保护。随后确认输入与输出，此操作保持停机。")
+            : guidance.action == Action::draft
+                ? juce::String::fromUTF8("应用当前机柜设置，保持停机。返回系统页后可点击「启动处理」。") : nextAction());
     const bool separateAction = guidance.action != Action::none && guidance.action != Action::offlineOutput && !onPanel;
     firstStartAction.setVisible(separateAction);
     firstStartAction.setEnabled(separateAction);
+    if (parked) return; // Placed beside Continue on the listening face.
     const auto cabinet = listeningCabinetLayout(getWidth(), getHeight());
     const auto monitor = monitorPanelLayout(cabinet);
     const juce::Rectangle<int> nearPower{monitor.power.getX(), monitor.power.getBottom() + 8, monitor.power.getWidth(), 34};
@@ -27399,6 +27769,28 @@ void SystemControlView::layoutFirstStartGuidance()
     firstStartAction.setBounds(nearPower.getBottom() <= monitor.feedback.getY() - 8
         ? nearPower : cabinet.control(getWidth() - 284, 80, 236, 30));
 }
+void SystemControlView::showFirstWiringChoices()
+{
+    // The first, explicit setup press may open a recommendation that is
+    // already known. Never advance the screen when a later scan finishes
+    // or when the user is choosing endpoints by hand.
+    const bool preview = inspection == Inspection::none && firstSetupOnInterface
+        && deviceChoice == DeviceChoice::automatic
+        && noListeningDevicesChosen() && !passiveIngressScan && latestInstalledIngresses
+        && pendingDefaultRecovery.message.isEmpty() && !installedIngressMenuOrigin
+        && (notice.isEmpty() || notice == juce::String::fromUTF8(stoppedDraftSavedNotice));
+    const auto revision = systemOutputBindingRevision;
+    juce::Component::SafePointer<SystemControlView> safe(this);
+    showSystemWiring(inspection == Inspection::signal);
+    if (preview && safe && inspection == Inspection::wiring && systemWiring
+        && revision == systemOutputBindingRevision && systemWiring->previewCable.isVisible())
+    {
+        // Apply the same pair, revision and modal checks as the preview
+        // button. Neither path may select devices, prepare or play.
+        systemWiring->previewCable.onClick();
+    }
+}
+
 void SystemControlView::onPowerPressed(bool fromWiringListen)
 {
     if (speakerSignal.active()) return;
@@ -27428,7 +27820,7 @@ void SystemControlView::onPowerPressed(bool fromWiringListen)
     { notice = nextAction(); updateControls(); return; }
     if (!fromWiringListen && firstPowerOpensWiring())
     {
-        showSystemWiring(inspection == Inspection::signal);
+        showFirstWiringChoices();
         return;
     }
     // This is only the user's main power key. Internal starts and recovery
@@ -27527,6 +27919,9 @@ void SystemControlView::startProcessingOnly()
         if (currentPrepared)
         {
             safe->processingOnlyInputPlayback = currentPrepared->binding;
+            // startStop() treats a carried input as a recovery candidate.
+            // A newly checked player start has its own routing decision.
+            safe->manualWasapiRoute = !alreadyRouted;
             if (alreadyRouted)
             {
                 safe->processingOnlyRestartWiring = currentPrepared;
@@ -28299,8 +28694,20 @@ void SystemControlView::launchAuthoring(bool createNew, const juce::File& input,
     const bool openInMixer = requestedWorkspace == Workspace::mixer;
     const auto& draftVoicing = focus.voicing;
     const bool selecting = !authoringForRunning && openInMixer && workspaceOpenFirstEffect;
+    const bool quickChoice = focus.firstChoice.isNotEmpty();
+    const bool appendFader = focus.appendSaved && focus.firstChoice == "intuitive-voicing"
+        && draftListeningTarget(draftVoicing).id.isNotEmpty();
+    if (quickChoice && (!selecting || listeningFace != ListeningFace::compact
+        || (!focus.appendSaved && !programmeReadout.offersFirstEffect())
+        || input != session || createNew != (session == juce::File{})
+        || (draftVoicing.isNotEmpty() && !appendFader) || focus.instance.isNotEmpty()
+        || (focus.firstChoice != "library" && !listeningInsert(focus.firstChoice)))) return;
+    const bool adding = selecting && !createNew && input == session && focus.appendSaved
+        && savedProgramme.savedSeries() && savedProgramme.appendAtOutput
+        && (draftVoicing.isEmpty() || appendFader) && focus.instance.isEmpty();
+    if (focus.appendSaved && (!adding || (quickChoice && savedProgramme.rows.front().machines.back().savedInstance.isEmpty()))) return;
     const bool savedKey = selecting && !createNew && input == session && focus.instance.isNotEmpty()
-        && savedProgramme.hasSavedFinder()
+        && (savedProgramme.hasSavedFinder() || savedProgramme.singleSavedInsert())
         && std::any_of(savedProgramme.rows.begin(), savedProgramme.rows.end(), [&](const auto& row)
         {
             return std::any_of(row.machines.begin(), row.machines.end(),
@@ -28308,7 +28715,7 @@ void SystemControlView::launchAuthoring(bool createNew, const juce::File& input,
         });
     if (focus.instance.isNotEmpty() && !savedKey) return;
     const bool followFader = selecting && draftVoicing.isNotEmpty() && draftListeningTarget(draftVoicing).id.isNotEmpty()
-        && (savedKey || programmeReadout.data().canFindStoppedFader());
+        && (savedKey || appendFader || programmeReadout.data().canFindStoppedFader());
     const bool layoutRequested = authoringForRunning && !createNew && cabinetReturn.pending;
     const bool newListeningRack = createNew && input == juce::File{} && session == juce::File{}
         && !authoringForRunning && (usesQuietRackDefault() || noListeningDevicesChosen());
@@ -28317,8 +28724,8 @@ void SystemControlView::launchAuthoring(bool createNew, const juce::File& input,
         :authoringDirectory.createDirectory().wasOk()?prepareCabinetInput(input,cabinetInput,createNew,selectedBase,[this,&layoutInherited](juce::var& document) {
             layoutInherited = inheritRunningCabinetPresentation(document);
         }, openInMixer, newListeningRack ? juce::String::fromUTF8("我的效果架") : juce::String("Clean start"),
-    newListeningRack ? firstListeningGainDb : 0.0, false,
-    (savedKey || followFader) && session != juce::File{} ? &savedProcessingSession : nullptr):juce::String("Cannot create the editing directory.");
+    newListeningRack ? std::optional<double>(firstListeningGainDb) : std::nullopt, false,
+        (quickChoice || adding || savedKey || followFader) && session != juce::File{} ? &savedProcessingSession : nullptr):juce::String("Cannot create the editing directory.");
     if(inputError.isNotEmpty())
     {
         if(graphFlow==GraphFlow::editing) graphFlow=GraphFlow::idle;
@@ -28336,8 +28743,19 @@ void SystemControlView::launchAuthoring(bool createNew, const juce::File& input,
         authoringForRunning = false;
         notice = juce::String::fromUTF8("机柜显示区域未能建立，请保持主窗口打开后重试。"); updateControls(); return;
     }
-    authoringHost.place(*this, {0, 76, getWidth(), juce::jmax(1, getHeight() - 160)});
+    // Stopped authoring admits the taller panel. Set its first requested
+    // size before the process is started, including a cold first insert.
+    const bool quietLaunch = !authoringForRunning && !ownsRoute() && !outputSwitch && !bufferPreparing && !closing;
+    authoringHost.place(*this, {0, 76, getWidth(), juce::jmax(1, getHeight() - (quietLaunch ? 112 : 160))});
     object->setProperty("embeddedHost", authoringHost.description());
+    if (listeningFace == ListeningFace::compact) object->setProperty("focusedPanel", true);
+    if (quickChoice)
+    {
+        object->setProperty("firstListeningChoice", focus.firstChoice);
+        if (focus.firstChoice == "library" && validEffectFilter(focus.libraryFilter))
+            object->setProperty("initialInsertSearch", focus.libraryFilter);
+        if (adding) object->setProperty("afterListeningInsert", savedProgramme.rows.front().machines.back().savedInstance);
+    }
     if (authoringForRunning) object->setProperty("liveDraft", true);
     if (!authoringForRunning && !createNew && !openInMixer && input == routeSessionAtStart
         && observed.phase == RouteProcess::Phase::faulted && AudioRecovery::missingPluginAtStartup(observed.routeStatus))
@@ -28349,7 +28767,7 @@ void SystemControlView::launchAuthoring(bool createNew, const juce::File& input,
         object->setProperty("initialSavedInstance", focus.instance);
         if (focus.locateOnly) object->setProperty("locateSavedOnly", true);
     }
-    else if (selecting)
+    else if (selecting && !adding)
         if (const auto& builtin = programmeReadout.data().singleSavedBuiltin; builtin.isNotEmpty())
             object->setProperty("initialSavedBuiltin", builtin);
     const bool starterPreview = authoringForRunning && openInMixer && workspaceOpenFirstEffect && cabinetReturn.starterEffect.isNotEmpty();
@@ -28378,7 +28796,8 @@ void SystemControlView::launchAuthoring(bool createNew, const juce::File& input,
     }
     if (authoringForRunning && openInMixer && layoutInherited && workspaceOpenFirstEffect && cabinetReturn.openFullLibrary)
         object->setProperty("initialFullLibrary", true);
-    if (authoringForRunning && openInMixer && workspaceOpenFirstEffect && cabinetReturn.insertSearch.isNotEmpty())
+    if (authoringForRunning && openInMixer && workspaceOpenFirstEffect && cabinetReturn.insertSearch.isNotEmpty()
+        && (!cabinetReturn.openFullLibrary || layoutInherited))
         object->setProperty("initialInsertSearch", cabinetReturn.insertSearch);
     if (!config.replaceWithText(juce::JSON::toString(settings)))
     {
@@ -28391,10 +28810,17 @@ void SystemControlView::launchAuthoring(bool createNew, const juce::File& input,
         ? juce::String::fromUTF8(starterPreview ? "应用前仍播放原机柜。" : "原机架继续播放。可存为预设，或应用修改来切换。")
         : juce::String::fromUTF8("正在装入听音机柜；保存后可接通系统声音。");
     if (layoutRequested && !layoutInherited) notice += juce::String::fromUTF8(" 当前机位未能带入，草稿沿用已保存布局。");
+    // Name only a known, explicitly requested destination. A query, file
+    // or third-party identifier is not a confirmed effect selection.
+    openingSubject.clear();
+    if (focus.firstChoice == "library" || object->hasProperty("initialFullLibrary"))
+        openingSubject = juce::String::fromUTF8("效果库");
+    else if (auto* effect = listeningInsert(starterPreview ? cabinetReturn.starterEffect : focus.firstChoice))
+        openingSubject = juce::String::fromUTF8(effect->title);
     authoring.launchAuthoring(juce::File::getSpecialLocation(juce::File::currentExecutableFile), config, status, 12000, 5000, true);
     authored = authoring.snapshot(); embeddedCabinet = !authored.cleanupComplete; surfaceAccepted = false;
     authoringVisible = requestedWorkspace != Workspace::system;
-    if (!embeddedCabinet) authoringHost.clear();
+    if (!embeddedCabinet) { openingSubject.clear(); authoringHost.clear(); }
     resized(); updateControls();
 }
 bool SystemControlView::acceptAuthoredSession()
@@ -28491,6 +28917,14 @@ bool SystemControlView::returnRetiredAuthoringPresentation()
     {
         notice = juce::String::fromUTF8("正在返回系统页。");
         requestWorkspace(Workspace::system);
+        // The child has relinquished focus. Do not let traversal choose
+        // the next unrelated tool (such as Measure) when its HWND goes.
+        // Only restore it on this immediate return, never at a later ACK.
+        if (!workspacePending && !authoringVisible && workspace == Workspace::system && getPeer()
+            && workspaceSystem.isShowing() && workspaceSystem.isEnabled()
+            && !juce::Component::getCurrentlyModalComponent()
+            && GetForegroundWindow() == static_cast<HWND>(getPeer()->getNativeHandle()))
+            workspaceSystem.grabKeyboardFocus();
     }
     return !authoringVisible && workspace == Workspace::system;
 }
@@ -29020,7 +29454,7 @@ void SystemControlView::timerCallback()
     {
         if (authoringHost.accepts(authored.routeStatus["surface"], authored.processId))
         {
-            surfaceAccepted = true;
+            surfaceAccepted = true; openingSubject.clear();
             if (authoringVisible) authoringHost.show(); else authoringHost.hide();
             // Surface acceptance ends the transient launch notice. Current
             // guidance follows the visible cabinet or parked System page.
@@ -29031,7 +29465,7 @@ void SystemControlView::timerCallback()
     if (embeddedCabinet && authored.cleanupComplete)
     {
         cancelParkedApply();
-        authoringHost.clear(); embeddedCabinet = surfaceAccepted = authoringVisible = false;
+        authoringHost.clear(); openingSubject.clear(); embeddedCabinet = surfaceAccepted = authoringVisible = false;
         resized();
     }
     if (!authoringOutcomeHandled && authoring.terminal() && !authored.cleanupPending)
@@ -29365,17 +29799,18 @@ juce::String SystemControlView::listeningState(const SessionFileObservation& pre
     if (deviceQueriesPending() && noListeningDevicesChosen() && firstSetupOnInterface)
         return juce::String::fromUTF8(preset.exists() && notice == juce::String::fromUTF8(stoppedDraftSavedNotice)
             ? "机柜已保存 · 正在确认设备" : "正在确认设备");
+    if (firstConnectionPending && noListeningDevicesChosen() && advancedSettingsOpen)
+        return juce::String::fromUTF8("尚未连接 · Windows 输出保持不变");
     if (firstConnectionPending && noListeningDevicesChosen())
-        return juce::String::fromUTF8(firstSetupOnInterface
-            ? "先点「设置系统声音」核对设备，确认前不会切换输出"
-            : "先点「设置系统声音」核对设备");
+        return juce::String::fromUTF8("先点「") + systemSetupCaption(simpleListening())
+            + juce::String::fromUTF8(firstSetupOnInterface ? "」核对设备，确认前不会切换输出" : "」核对设备");
     if (preset.exists() && notice == juce::String::fromUTF8(stoppedDraftSavedNotice))
         return juce::String::fromUTF8("机柜已保存 · 未开机");
     if (highlightedConnectionStep.isNotEmpty() && workspace == Workspace::system && !advancedSettingsOpen
         && inspection == Inspection::none && !workspacePending && !asioSelected())
     {
         if (firstSetupOnInterface && noListeningDevicesChosen())
-            return juce::String::fromUTF8("先点「设置系统声音」选择输入和输出");
+            return juce::String::fromUTF8("先点「") + systemSetupCaption(simpleListening()) + juce::String::fromUTF8("」核对设备");
         return juce::String::fromUTF8("已停止 · 请点「") + highlightedConnectionStep + juce::String::fromUTF8("」");
     }
     if (!asioSelected() && session == juce::File{}) return juce::String::fromUTF8("已停止 · 未添加效果");
@@ -29438,7 +29873,9 @@ juce::String SystemControlView::nextAction(const SessionFileObservation& preset)
             ? (cabinetReturn.starterEffect.isNotEmpty() ? "「应用并试听」接通新效果。"
                 : "「应用修改」更新当前机架。「存为预设」留待稍后选用。")
             : retainedStoppedDraftCurrent() ? "点击「应用修改」更新机柜设置；仍保持停机。"
+            : listeningFace == ListeningFace::compact ? "保存不会自动接通系统声音。"
             : "调节完成后点击「保存并返回」，应用机柜设置；仍保持停机。");
+        if (simpleDraftReview()) return juce::String::fromUTF8("保存后不会自动启动处理。");
         return juce::String::fromUTF8(authoringForRunning
             ? "打开「效果架」可继续编辑保留的机柜。"
             : "应用机柜设置后可开机。也可在「声音组合」继续调音。");
@@ -29488,11 +29925,11 @@ juce::String SystemControlView::nextAction(const SessionFileObservation& preset)
         // The compact display ends at the first separator. The header
         // already identifies the setup button when neither device is chosen.
         if (noListeningDevicesChosen())
-            return juce::String::fromUTF8("接入系统声音后，停止时需手动恢复直出 · 点「设置系统声音」核对设备。停止后保留入口，Windows 可能无声。");
-        return juce::String::fromUTF8("点「设置系统声音」核对设备 · 停止后保留入口，需手动恢复直出");
+            return juce::String::fromUTF8("接入系统声音后，停止时需手动恢复直出 · 点「") + systemSetupCaption(simpleListening()) + juce::String::fromUTF8("」核对设备。停止后保留入口，Windows 可能无声。");
+        return juce::String::fromUTF8("点「") + systemSetupCaption(simpleListening()) + juce::String::fromUTF8("」核对设备 · 停止后保留入口，需手动恢复直出");
     }
     if (!asioSelected() && session == juce::File{})
-        return juce::String::fromUTF8("接通后可先听原声，无需添加效果 · 点「设置系统声音」核对输入和输出。");
+        return juce::String::fromUTF8("接通后可先听原声，无需添加效果 · 点「") + systemSetupCaption(simpleListening()) + juce::String::fromUTF8("」核对输入和输出。");
     if (!preset.exists()) return juce::String::fromUTF8("可添加效果，也可先用直通预设确认接线。");
     if (asioInputSelected())
     {
@@ -30392,7 +30829,7 @@ void SystemControlView::updateListeningVolume()
         auto& button = listeningVolume->mixer;
         const auto name = playbackDeviceName(listeningVolume->watch.endpoint, endpoints);
         button.setComponentID("listeningEntryVolume");
-        button.setBufferedToImage(true);
+        hifi::PanelKeyImage::install(button);
         button.setWantsKeyboardFocus(true);
         button.setButtonText(juce::String::fromUTF8("打开 Windows 音量混合器  ›"));
         button.setTitle(juce::String::fromUTF8("在 Windows 音量混合器中检查 ") + name);
@@ -30758,9 +31195,13 @@ void SystemControlView::updateInputSignal(uint64_t now)
     updateListeningVolume();
     beforeEncodingActivity.update(observed, running && observed.routeStatus.hasProperty("renderEncodedSignalFrames"),
         "outputId", "renderEverStarted", "renderSignalFrames", now);
-    const bool separatePlayback = separatePlayerPlayback().has_value();
-    inputActions.setButtonText(juce::String::fromUTF8(separatePlayback ? "播放去向 ⋯" : "输入  ⋯"));
-    inputActions.setTooltip(juce::String::fromUTF8(separatePlayback
+    const auto path = manualWasapiRoute && !processingOnlyRestartWiring && !defaultLease.active()
+        ? currentPlaybackPath() : std::nullopt;
+    const bool separatePlayback = path && !path->feedsRack();
+    const bool player = separatePlayback && path->playerOnly();
+    inputActions.setButtonText(juce::String::fromUTF8(separatePlayback && !player ? "播放去向 ⋯" : "接线和试音 ⋯"));
+    inputActions.setTooltip(juce::String::fromUTF8(player ? "查看播放器接线、测试音和左右声道。打开菜单不会发送声音。"
+        : separatePlayback
         ? "查看机架输入和 Windows 默认播放设备，或查看播放器接线方法。打开菜单不改接线。"
         : "输入辅助操作：手动配对、测试音和 Windows 声音设置。"));
     auto caption = inputSignal == InputSignal::present ? juce::String::fromUTF8(separatePlayback
@@ -30862,6 +31303,8 @@ void SystemControlView::updateInputSignal(uint64_t now)
             caption = juce::String::fromUTF8("曲间静音 · 等待输入");
             tooltip = idle.detail;
         }
+        else if (player) tooltip = juce::String::fromUTF8("播放器输出选「") + path->playerEntry
+            + juce::String::fromUTF8("」。送到这个入口的应用都会经过机架。点「接线图」查看完整路径。");
         else if (separatePlayback) tooltip = juce::String::fromUTF8(
             "播放器可以单独送入声音。跟随 Windows 默认设备的声音未经过此输入。点「播放去向」核对设备。电平表无法识别具体应用。");
         else tooltip = juce::String::fromUTF8(sourceFlow() == EndpointFlow::capture
@@ -30927,7 +31370,7 @@ void SystemControlView::updateInputSignal(uint64_t now)
             else if (const auto guidance = waitingPlaybackGuidance(inputTestTarget(), defaultOutputs, defaultRolesPending, endpoints);
                 guidance.caption.isNotEmpty())
             {
-                caption = guidance.caption;
+                caption = player ? juce::String::fromUTF8("等待播放器信号") : guidance.caption;
                 tooltip = guidance.detail + "\n" + tooltip;
             }
         }
@@ -31034,11 +31477,18 @@ void SystemControlView::layoutInputActions() { layoutInputActions(inputActionPre
 void SystemControlView::layoutInputActions(const InputActionPresentation& state)
 {
     const bool page = !(embeddedCabinet && authoringVisible) && inspection == Inspection::none && !mixerOpen;
-    inputActions.setVisible(page && state.auxiliary); inputActions.setEnabled(!closing);
+    const bool desk = page && !advancedSettingsOpen;
+    const bool compact = simpleListening();
+    const auto playback = desk && (compact || defaultIngress.isVisible()) ? currentPlaybackPath() : std::nullopt;
+    const bool player = playback && playback->playerOnly();
+    // A read-only check is the first action on a player connection. A tone
+    // is an explicit choice in the input menu. Never hide an active Stop.
+    const bool showTest = state.testReady && (!player || inputTestResultForCurrentRoute());
+    inputActions.setVisible(!compact && page && state.auxiliary); inputActions.setEnabled(!closing);
     inputTestButton.setVisible(page && state.testing);
-    inputTestStart.setVisible(page && state.testReady);
-    inputTestStart.setEnabled(page && state.testReady);
-    if (page && state.testReady)
+    inputTestStart.setVisible(!compact && page && showTest);
+    inputTestStart.setEnabled(page && showTest);
+    if (page && showTest)
     {
         const bool retry = inputTestHighPeak && inputTestPattern == InputTestSignal::Pattern::both
             && inputTestResultForCurrentRoute();
@@ -31051,12 +31501,11 @@ void SystemControlView::layoutInputActions(const InputActionPresentation& state)
     inputTestButton.setTooltip(juce::String::fromUTF8("停止本次测试信号；当前处理继续。"));
     // While the active lease follows Power, the old relay key did exactly
     // the same thing. Show the consequence of Stop in that position instead.
-    const bool desk = page && !advancedSettingsOpen;
-    const auto playback = desk && defaultIngress.isVisible() ? currentPlaybackPath() : std::nullopt;
     const bool policy = desk && state.urgent && state.steadyPlayback;
     const auto manualStop = playback && !state.urgent && !state.held && !state.fallback
         && start.isVisible() && start.isEnabled()
-        ? playback->manualStopCaption() : juce::String{};
+        ? (player && !playback->holdsDefault && inputSignal == InputSignal::present
+            ? juce::String::fromUTF8("直听前先调低音量，再切回耳机或音箱") : playback->manualStopCaption()) : juce::String{};
     stopPolicyReadout.setVisible(policy || manualStop.isNotEmpty());
     if (policy)
     {
@@ -31069,14 +31518,24 @@ void SystemControlView::layoutInputActions(const InputActionPresentation& state)
         // This session never changed the Windows defaults. In particular,
         // a saved preference for managed sessions does not apply here.
         const auto detail = manualStop + juce::String::fromUTF8("。停止处理不会切换 Windows 播放设备。")
-            + juce::String::fromUTF8(playback->holdsDefault
+            + juce::String::fromUTF8(player
+                ? "请先调低设备音量，再在播放器里改选耳机或音箱。直听会绕过机架主音量。"
+                : playback->holdsDefault
                 ? "请先调低耳机或音箱音量。解除独占后，直出会绕过机架主音量。"
                 : "若要直接听，请先调低设备音量，停止后在 Windows 中选择耳机或音箱。");
         stopPolicyReadout.setText(manualStop, juce::dontSendNotification);
         stopPolicyReadout.setTooltip(detail);
     }
     systemConnect.setVisible(page && state.urgent && !policy);
-    const bool showSetup = page && state.setup && (!advancedSettingsOpen || state.held) && (!state.urgent || state.held);
+    // Keep one consistent first-connection key across the three daily tabs.
+    // Away from Devices it must fit in the inactive power slot. Never take
+    // room from an actionable switch, test, recovery or device handover.
+    const bool needsSetup = page && state.setup && advancedSettingsOpen && needsSettingsConnection();
+    const bool useSetupFooter = needsSetup && inputPairPlayback.isEnabled() && !start.isEnabled()
+        && !state.held && !state.urgent && !state.testing && !state.testReady && !state.fallback
+        && !hasImmediatePrefillOffer();
+    const bool showSetup = page && state.setup && (!advancedSettingsOpen || state.held || useSetupFooter
+        || (needsSetup && settingsSection == SettingsSection::devices)) && (!state.urgent || state.held);
     const bool showMixer = showSetup && !state.held && !state.testing && listeningVolume
         && listeningVolume->alert.isNotEmpty() && listeningVolume->quiet(*this);
     if (listeningVolume)
@@ -31115,33 +31574,75 @@ void SystemControlView::layoutInputActions(const InputActionPresentation& state)
         && start.getProperties()["auraButtonRole"].toString() == "wiring"
         && noListeningDevicesChosen();
     const bool inactiveDuringPlayback = !state.held && audioRunning() && !inputPairPlayback.isEnabled();
-    inputPairPlayback.setVisible(showSetup && !showMixer && !showCheck && !setupOnStartKey && !inactiveDuringPlayback);
+    const bool parked = desk && compact && simpleDraftReview();
+    if (desk) start.setVisible(!parked);
+    const bool setupSlot = showSetup && !showMixer && !showCheck && !setupOnStartKey && !inactiveDuringPlayback
+        && !(parked && !state.held && !state.urgent && !inputPairPlayback.isEnabled());
+    const bool repeat = desk && setupSlot && !state.held && !state.urgent && !state.fallback && playerRepeatReady();
+    if (repeat)
+    {
+        const auto& pair = *processingOnlyInputPlayback;
+        repeatPlayer.bindPair(pair.target, pair.capture, pair.physical, systemOutputBindingRevision, wiringMasterMuted());
+        const auto label = juce::String::fromUTF8("重接播放器 · ") + wiringPresetLevel(savedProcessingSession);
+        repeatPlayer.setButtonText(label);
+        repeatPlayer.setTitle(label + juce::String::fromUTF8(" · Windows 默认输出不变"));
+        repeatPlayer.setTooltip(juce::String::fromUTF8("重新检查上次的输入和输出，通过后只接播放器。不会切换 Windows 默认输出。")
+            + (mode.getSelectedId() == 2 ? juce::String::fromUTF8("独占时其他应用可能无声。") : juce::String{}));
+    }
+    else repeatPlayer.bindPair({}, {}, {});
+    repeatPlayer.setEnabled(repeat);
+    repeatPlayer.setVisible(repeat);
+    inputPairPlayback.setVisible(setupSlot && !repeat);
     soundRecovery.setVisible(page && state.fallback);
     soundRecovery.setButtonText(juce::String::fromUTF8(state.directPlaybackInMonitor ? "打开声音设置…" : "Windows 声音设置…"));
     if (!page || advancedSettingsOpen) deskManualPair.setVisible(false);
     defaultIngress.offerPath(playback.has_value());
+    const bool setupFooter = useSetupFooter && inputPairPlayback.isVisible();
+    if (inputPairPlayback.getProperties().set("auraButtonRole", setupFooter ? "wiring" : "")) inputPairPlayback.repaint();
     if (!page) return;
-    auto* entryAction = showMixer ? &listeningVolume->mixer : &inputPairPlayback;
-    if (!advancedSettingsOpen) monitorMatch.setVisible(!state.directPlaybackInMonitor);
+    juce::Component* entryAction = repeat ? static_cast<juce::Component*>(&repeatPlayer)
+        : showMixer ? &listeningVolume->mixer : &inputPairPlayback;
+    if (!advancedSettingsOpen) monitorMatch.setVisible(!compact && !state.directPlaybackInMonitor);
     if (advancedSettingsOpen)
     {
         const auto l = listeningLayout(getWidth(), getHeight());
+        start.setVisible(!setupFooter);
+        if (setupFooter) inputPairPlayback.setBounds(start.getBounds());
+        const hifi::SettingsBands bands{settingsSection == SettingsSection::devices};
+        const auto band = bands.endpoints(setupFooter && !inputActions.isVisible());
+        if (bands.devices && band != settingsEndpointBand)
+        {
+            settingsEndpointBand = band;
+            repaint(l.box(48, bands.routeTop(), l.width - 96, bands.routeHeight()));
+        }
+        const auto row = bands.actionY();
         int x = 60;
-        if (inputActions.isVisible()) { inputActions.setBounds(l.box(x, 174, 132, 28)); x += 144; }
-        for (auto* button : {&systemConnect, &inputPairPlayback, &soundRecovery}) if (button->isVisible())
-        { button->setBounds(l.box(x, 174, 196, 28)); x += 208; }
+        if (inputActions.isVisible()) { inputActions.setBounds(l.box(x, row, 132, 28)); x += 144; }
+        // Reserve the test / stop key first. When recovery and a held
+        // connection coexist, shrink their keys before they reach Stop.
+        const std::array<juce::TextButton*, 3> choices{&systemConnect, &inputPairPlayback, &soundRecovery};
+        const auto inRow = [&](juce::TextButton* key)
+        { return key->isVisible() && !(setupFooter && key == &inputPairPlayback); };
+        const auto count = int(std::count_if(choices.begin(), choices.end(), inRow));
+        const int end = l.width - (state.testing || state.testReady ? 200 : 48);
+        const int step = juce::jlimit(13, 208, (end - x) / juce::jmax(1, count));
+        for (auto* key : choices) if (inRow(key))
+        {
+            key->setBounds(l.box(x, row, step - 12, 28));
+            x += step;
+        }
         if (state.testing || state.testReady)
         {
             auto& test = state.testing ? inputTestButton : inputTestStart;
-            test.setBounds(l.box(l.width - 200, 174, 140, 28));
+            test.setBounds(l.box(l.width - 200, row, 140, 28));
         }
     }
     else
     {
         const auto cabinet = listeningCabinetLayout(getWidth(), getHeight());
         if (state.directPlaybackInMonitor) soundRecovery.setBounds(monitorPanelLayout(cabinet).match);
-        const int extra = state.testing || state.testReady ? 100 : 0;
-        const int auxiliary = inputActions.isVisible() ? 100 : 0;
+        const int extra = state.testing || showTest ? 100 : 0;
+        const int auxiliary = state.auxiliary ? 100 : 0;
         // Group the only first-run action with the current Windows destination.
         // Never hide a recovery action, test, player check or one-sided selection.
         const bool onboarding = setupOnStartKey && !showMixer && !showCheck && !extra && !auxiliary
@@ -31152,7 +31653,7 @@ void SystemControlView::layoutInputActions(const InputActionPresentation& state)
         const bool foldable = firstConnectionPending || (!developerControlsEnabled && session != juce::File{});
         const auto choice = !onboarding || !foldable ? DeviceChoice::inlinePair
             : deskManualPair.getToggleState() ? DeviceChoice::manual : DeviceChoice::automatic;
-        deskManualPair.setVisible(choice != DeviceChoice::inlinePair);
+        deskManualPair.setVisible(!compact && choice != DeviceChoice::inlinePair);
         deskManualPair.setEnabled(!closing && !workspacePending && start.isEnabled());
         if (onboarding != firstSetupOnInterface || deviceChoice != choice)
         {
@@ -31165,6 +31666,9 @@ void SystemControlView::layoutInputActions(const InputActionPresentation& state)
             listeningCabinetSurface = {};
             repaint();
         }
+        // Keep recommendation eligibility identical on both listening faces.
+        // The compact face replaces the two selectors with one readout.
+        if (compact) return;
         source.setVisible(choice != DeviceChoice::automatic && !asioInputSelected());
         output.setVisible(choice != DeviceChoice::automatic && !asioSelected());
         sourceActivity.setVisible(!onboarding);
@@ -31322,6 +31826,89 @@ std::optional<ConnectionGuide::PlayerPlayback> SystemControlView::boundPlaybackP
         first.equalsIgnoreCase(second) ? juce::String{} : name(second), holdDirectOutput};
     return path;
 }
+juce::String SystemControlView::independentPlayerEntry(const AudioEndpoint& input, const AudioEndpoint& sink,
+                                                       const OrdinaryPlaybackDefaults& defaults) const
+{
+    // A remembered input choice alone cannot identify the device to select in
+    // a player. Use only the render end admitted for this exact WASAPI route.
+    if (!manualWasapiRoute || !processingOnlyInputPlayback || processingOnlyRestartWiring || defaultLease.active()
+        || input.name.empty() || sink.name.empty() || sink.flow != EndpointFlow::render) return {};
+    const auto& binding = *processingOnlyInputPlayback;
+    const auto& live = observed.routeStatus;
+    if (!systemOutputBindingIds(binding.capture, binding.target, binding.physical, binding.sourceMode)
+        || binding.sourceMode != (input.flow == EndpointFlow::render ? "loopback" : "capture")
+        || live["sourceMode"] != juce::var(binding.sourceMode)
+        || !binding.capture.equalsIgnoreCase(juce::String(input.id.c_str()))
+        || !binding.physical.equalsIgnoreCase(juce::String(sink.id.c_str()))
+        || !binding.capture.equalsIgnoreCase(live["sourceId"].toString())
+        || !binding.physical.equalsIgnoreCase(live["outputId"].toString())
+        || binding.target.equalsIgnoreCase(juce::String(defaults[0].c_str()))
+        || binding.target.equalsIgnoreCase(juce::String(defaults[1].c_str()))) return {};
+    return playbackDeviceName(binding.target.toWideCharPointer(), endpoints);
+}
+juce::String SystemControlView::stoppedPlayerEntry() const
+{
+    if (!processingOnlyInputPlayback || !snapshotAccepted || observed.phase != RouteProcess::Phase::stopped
+        || !observed.cleanupComplete || ownsRoute() || ownsAuthoring() || asioSelected() || systemSuspended
+        || !endpointNotifications.registered() || renderCatalogFailed || endpointDeviceListChangesPending
+        || observed.routeStatus["outputBackend"] != juce::var("wasapi")
+        || observed.routeStatus["renderEverStarted"] != juce::var(true)) return {};
+    const auto roles = confirmedOrdinaryPlayback(defaultOutputs, defaultRolesPending);
+    const int i = source.getSelectedId() - 1, o = output.getSelectedId() - 1;
+    if (!roles || !juce::isPositiveAndBelow(i, int(endpoints.size())) || !juce::isPositiveAndBelow(o, int(endpoints.size()))) return {};
+    return independentPlayerEntry(endpoints[size_t(i)], endpoints[size_t(o)], *roles);
+}
+juce::String SystemControlView::stoppedPlayerAdvice() const
+{
+    const auto entry = stoppedPlayerEntry();
+    if (entry.isEmpty()) return {};
+    const auto& sink = endpoints[size_t(output.getSelectedId() - 1)];
+    const auto u = [](const char* s) { return juce::String::fromUTF8(s); };
+    const auto target = sink.hardwareBacked ? juce::String(sink.name.c_str()) : u("日常耳机或音箱");
+    return u("直听前先调低音量，再把播放器切回耳机或音箱 · 若播放器仍选着「") + entry
+        + u("」，请在播放器里改选「") + target + u("」。直听绕过机架主音量，可能更响。");
+}
+bool SystemControlView::playerRepeatReady() const
+{
+    // This is a shortcut back through the full player check. It never
+    // retains a prepared route, a lease, or permission to change defaults.
+    if (!processingOnlyInputPlayback || !systemWiringRequiresPreparation || preparedSystemWiring
+        || !start.isVisible() || !start.isEnabled() || start.getProperties()["auraButtonRole"] != juce::var("wiring")
+        || workspace != Workspace::system || workspacePending || inspection != Inspection::none || advancedSettingsOpen
+        || !systemWiringEditable() || !canShowInspection() || deviceQueriesPending() || endpointChangesPending
+        || installedIngressScan || wiringPreparationJob || speakerSignal.active() || recoveryDue || recoveryArmed
+        || notice != juce::String::fromUTF8(stoppedSessionSavedNotice) || stoppedPlayerEntry().isEmpty()
+        || stoppedDefaultRoles().isNotEmpty() || hasStoppedCaptureIssue()) return false;
+    const auto& binding = *processingOnlyInputPlayback;
+    if (binding.sourceMode == "capture" && !binding.target.equalsIgnoreCase(wiringPlaybackTarget)) return false;
+    const auto& sink = endpoints[size_t(output.getSelectedId() - 1)];
+    if (!sink.hardwareBacked || confirmedSilentSinkIds.contains(binding.physical, true)
+        || (mode.getSelectedId() == 2 && ordinaryDefaultUses(binding.physical))) return false;
+    const auto worker = currentWorkerDirectory();
+    return worker != juce::File{} && session == worker.getChildFile("worker-session.aura")
+        && wiringPresetLevel(savedProcessingSession).isNotEmpty();
+}
+void SystemControlView::repeatPlayerConnection()
+{
+    if (!repeatPlayer.isShowing() || !repeatPlayer.isEnabled() || !playerRepeatReady()) return;
+    const auto revision = systemOutputBindingRevision;
+    const auto requested = configuration();
+    const auto target = processingOnlyInputPlayback->target;
+    const auto roles = confirmedOrdinaryPlayback(defaultOutputs, defaultRolesPending);
+    juce::Component::SafePointer<SystemControlView> safe(this);
+    showSystemWiring();
+    // Showing the panel can re-enter or reveal a device repair. Never carry
+    // the click into a different pair, a first-run suggestion or Windows.
+    if (!safe || inspection != Inspection::wiring || !systemWiring || !roles
+        || !systemWiring->playerOnly.isShowing() || !systemWiring->playerOnly.isEnabled()
+        || systemWiring->showsConnectionPreview() || revision != systemOutputBindingRevision
+        || !processingOnlyInputPlayback || processingOnlyInputPlayback->target != target
+        || (processingOnlyInputPlayback->sourceMode == "capture" && !target.equalsIgnoreCase(wiringPlaybackTarget))
+        || !sameOrdinaryPlayback(*roles, confirmedOrdinaryPlayback(defaultOutputs, defaultRolesPending))
+        || juce::JSON::toString(requested, true) != juce::JSON::toString(configuration(), true)
+        || !canCheckAndListen(WiringStart::playerOnly)) return;
+    startSystemWiringPreparation(WiringStart::playerOnly);
+}
 std::optional<ConnectionGuide::PlayerPlayback> SystemControlView::currentPlaybackPath() const
 {
     const bool managed = defaultLease.active();
@@ -31349,20 +31936,22 @@ std::optional<ConnectionGuide::PlayerPlayback> SystemControlView::currentPlaybac
     if (!names) return {};
     if (managed) return boundPlaybackPath(*lastSystemOutput, *names, &defaultLease.status());
     if (processingOnlyRestartWiring) return boundPlaybackPath(processingOnlyRestartWiring->binding, *names, nullptr);
-    if (from.flow != EndpointFlow::render) return {};
+    const auto entry = independentPlayerEntry(from, to, *names);
+    if (from.flow != EndpointFlow::render && entry.isEmpty()) return {};
     const auto label = [&](const std::wstring& id)
     {
         const auto name = playbackDeviceName(id, endpoints);
         return name.isEmpty() ? juce::String::fromUTF8("其他播放设备") : name;
     };
     const bool exclusive = observed.routeStatus["outputMode"] == juce::var("exclusive");
-    const auto feeds = ordinaryPlaybackAtIngress(defaultOutputs, false, juce::String(from.id.c_str()));
+    const auto feeds = ordinaryPlaybackAtIngress(defaultOutputs, false, entry.isEmpty()
+        ? juce::String(from.id.c_str()) : processingOnlyInputPlayback->target);
     const auto& ids = *names;
     return ConnectionGuide::PlayerPlayback{label(ids[0]),
         _wcsicmp(ids[0].c_str(), ids[1].c_str()) == 0 ? juce::String{} : label(ids[1]),
         exclusive, exclusive && (_wcsicmp(ids[0].c_str(), to.id.c_str()) == 0
                               || _wcsicmp(ids[1].c_str(), to.id.c_str()) == 0), feeds.console, feeds.media,
-        false, observed.routeStatus["outputMode"] == juce::var("shared-raw"), {}};
+        from.flow == EndpointFlow::capture, observed.routeStatus["outputMode"] == juce::var("shared-raw"), {}, entry};
 }
 std::optional<OrdinaryPlaybackDefaults> SystemControlView::separatePlayerPlayback() const
 {
@@ -31447,6 +32036,8 @@ juce::PopupMenu SystemControlView::inputActionsMenu()
             return name.isEmpty() ? juce::String::fromUTF8("其他播放设备") : name;
         };
         const auto& roles = *otherPlayback;
+        if (processingOnlyInputPlayback && sourceFlow() == EndpointFlow::capture)
+            menu.addSectionHeader(juce::String::fromUTF8("播放器输出 → ") + device(processingOnlyInputPlayback->target.toWideCharPointer()));
         menu.addSectionHeader(juce::String::fromUTF8("机架输入 → ") + device(endpoints[size_t(source.getSelectedId() - 1)].id));
         if (_wcsicmp(roles[0].c_str(), roles[1].c_str()) == 0)
             menu.addSectionHeader(juce::String::fromUTF8("Windows 默认播放 → ") + device(roles[0]));
@@ -31603,6 +32194,8 @@ bool SystemControlView::stoppedCaptureInput() const noexcept
 }
 void SystemControlView::updateControls(bool fromTimer)
 {
+    // A child workspace may be admitted asynchronously between resize events.
+    if (desktopArea.x > 0) refitDesktop(false);
     const SessionFileObservation preset(session);
     UiResponsivenessProfile::Scope profileControls(uiResponsivenessProfile.get(), UiResponsivenessProfile::updateControls);
     UiResponsivenessProfile::Scope profileStage(uiResponsivenessProfile.get(), UiResponsivenessProfile::deviceControls);
@@ -31625,8 +32218,8 @@ void SystemControlView::updateControls(bool fromTimer)
     // Set final page visibility once. Do not show listening controls only to
     // hide them again in layoutLiveMixer on every telemetry refresh.
     const bool listeningPage = !(embeddedCabinet && authoringVisible) && inspection == Inspection::none && !mixerOpen;
-    const bool monitorPanel = !(embeddedCabinet && authoringVisible) && (inspection != Inspection::none
-        || (mixerOpen && (liveEditorPanel || (mixer && audioRunning()))));
+    const bool mixerMonitor = !(embeddedCabinet && authoringVisible) && mixerOpen
+        && (liveEditorPanel || (mixer && audioRunning()));
     flushMonitorGain();
     if (monitorGainDraggingLive && !monitorGainGesture && !monitorGain.isMouseButtonDown())
         monitorGainDraggingLive = false;
@@ -31683,21 +32276,25 @@ void SystemControlView::updateControls(bool fromTimer)
             endpoints, defaultRolesPending, endpointNotifications.registered(), confirmedTarget, rememberedTarget,
             liveInput && manualWasapiRoute && inputEndpoint.flow == EndpointFlow::render
                 && !processingOnlyRestartWiring && !defaultLease.active() && windowsPlayback.caption.isEmpty());
-        defaultIngress.setText(windowsPlayback.caption.isNotEmpty() ? windowsPlayback.caption : defaults.caption, juce::dontSendNotification);
+        const auto player = liveInput && processingOnlyInputPlayback && windowsPlayback.caption.isEmpty()
+            ? currentPlaybackPath() : std::nullopt;
+        defaultIngress.setText(windowsPlayback.caption.isNotEmpty() ? windowsPlayback.caption
+            : player && player->playerOnly() ? juce::String::fromUTF8(player->holdsDefault
+                ? "播放器接线 · 独占默认设备" : "播放器接线 · Windows 另有输出") : defaults.caption,
+            juce::dontSendNotification);
         defaultIngress.setTooltip(windowsPlayback.detail.isNotEmpty() ? windowsPlayback.detail + "\n" + defaults.detail : defaults.detail);
     }
     source.setPlaybackCaption(source.getSelectedId(), playbackCaption);
     if (source.getProperties().set("auraLiveInput", liveInput)) source.repaint();
     defaultIngress.setColour(juce::Label::textColourId, windowsPlayback.redirected ? amber : hifi::ink);
     const bool lightFascia = listeningPage && !advancedSettingsOpen;
-    if (start.getProperties().set("auraLegendOnLight", lightFascia)) start.repaint();
+    const bool onLightPanel = lightFascia && !simpleListening();
+    if (start.getProperties().set("auraLegendOnLight", onLightPanel)) start.repaint();
     if (monitorMute.getProperties().set("auraLegendOnLight", lightFascia || inspection == Inspection::wiring))
         monitorMute.repaint();
     monitorReference.getProperties().set("auraLegendOnLight", lightFascia);
-    appearanceButton.setButtonText(juce::String::fromUTF8(appearanceSkin == hifi::Skin::modern ? "外观 · 现代"
-        : appearanceSkin == hifi::Skin::titanium ? "外观 · 钛银" : "外观 · 模拟"));
-    appearanceButton.setEnabled(appearanceChangeReady());
-    if (inputTestButton.getProperties().set("auraLegendOnLight", !advancedSettingsOpen)) inputTestButton.repaint();
+    appearanceButton.reflect(appearanceSkin, appearanceChangeReady());
+    if (inputTestButton.getProperties().set("auraLegendOnLight", !advancedSettingsOpen && !simpleListening())) inputTestButton.repaint();
     inputTestStart.getProperties().set("auraLegendOnLight", !advancedSettingsOpen);
     updateInputSignal(GetTickCount64());
     updateOutputActivity();
@@ -31730,11 +32327,13 @@ void SystemControlView::updateControls(bool fromTimer)
             : "停止 YourRack 处理并释放播放设备，再还原本次接入前的 Windows 常规及媒体输出。手动修改的播放器输出需自行还原。")
         : reconnectReprepare ? juce::String::fromUTF8("使用已保存的插件设置重新准备并联延迟对齐；YourRack 就绪后接回已确认的系统声路。停止时还原 Windows 常规及媒体输出；不改通信、录音或设备音量。这里只在点击后执行，不会自动重接；菜单中可另选入口。")
         : juce::String::fromUTF8("选择系统声音的播放端接线；也可选择「本次仅启动处理」，由播放器单独接线。主电源可直接使用已确认且仍匹配的系统接线。系统输出只在 YourRack 就绪后接入，停止时恢复。"));
-    systemConnect.getProperties().set("auraLegendOnLight", !advancedSettingsOpen && !(embeddedCabinet && authoringVisible) && !mixerOpen && inspection == Inspection::none);
+    if (systemConnect.getProperties().set("auraLegendOnLight", onLightPanel)) systemConnect.repaint();
     displayedHeldEndpoint = heldEndpointChoice();
     inputPairPlayback.setEnabled(asioSelected() ? !closing && !ownsRoute() && !ownsAuthoring() && !graphEditing() && !bufferPreparing
         && !sessionExportPending && !sessionFilePending && !eqTextImportPending && defaultLease.canClose() : systemWiringEditable());
-    inputPairPlayback.setTooltip(juce::String::fromUTF8("在同一硬件面板明确选择入口、虚拟播放端和实际耳机／音箱，按当前模式准备日常接线；主电源才启动并接入系统输出。手动播放器配对仍在教程的设备详情中。"));
+    inputPairPlayback.setTooltip(juce::String::fromUTF8(needsSettingsConnection()
+        ? "核对输入和播放设备。打开向导不会启动处理或更改 Windows 输出。"
+        : "在同一硬件面板明确选择入口、虚拟播放端和实际耳机／音箱，按当前模式准备日常接线；主电源才启动并接入系统输出。手动播放器配对仍在教程的设备详情中。"));
     if (asioSelected())
     {
         inputPairPlayback.setTooltip(juce::String::fromUTF8(asioInputSelected()
@@ -31837,7 +32436,7 @@ void SystemControlView::updateControls(bool fromTimer)
     listeningSetup.setEnabled((waitingForPrefillSilence ? canCancelOutputPreparation()
         : editable || canChangeLiveOutput || canChangeLiveProcessing || prefillTimedOut) && !eqTextImportPending);
     for (auto* control : std::initializer_list<juce::Component*>{&source, &mode, &sampleFormat, &reserve,
-            &refresh, &startupReserve, &clockTracking})
+            &refresh})
         control->setEnabled(editable);
     const auto& stream = observed.routeStatus;
     const bool confirmedFloat = audioRunning() && controls.current()
@@ -31845,7 +32444,9 @@ void SystemControlView::updateControls(bool fromTimer)
     const bool floatDitherUnavailable = confirmedFloat
         || (!ownsRoute() && !asioSelected() && selectedOutputFormat() == OutputSampleFormat::float32);
     dither.setEnabled(editable && !floatDitherUnavailable);
-    dither.setButtonText(juce::String::fromUTF8(floatDitherUnavailable ? "TPDF 抖动 · 浮点不适用" : "TPDF 抖动 · 整数输出"));
+    dither.setButtonText(juce::String::fromUTF8(floatDitherUnavailable ? "整数抖动 · 浮点不适用" : "整数输出抖动 · TPDF"));
+    dither.setDetail(juce::String::fromUTF8(floatDitherUnavailable
+        ? "已保留整数输出偏好" : "加入微弱噪声，减轻量化失真"));
     dither.setTooltip(juce::String::fromUTF8(floatDitherUnavailable
         ? "此浮点输出不应用整数抖动。整数输出偏好已保留。"
         : "只在最终转换为整数 PCM 时生效。加入低电平宽带噪声，以减弱和信号相关的量化杂散。停止后修改。"));
@@ -31860,7 +32461,7 @@ void SystemControlView::updateControls(bool fromTimer)
     prefill.setEnabled(editable && !asioInputSelected());
     // layoutInputActions controls both selectors on the desk. A blanket show
     // here would unhide and re-hide a folded selector at every meter tick.
-    if (!listeningPage || advancedSettingsOpen) source.setVisible(false);
+    if ((!listeningPage || advancedSettingsOpen) && !dailySettings()) source.setVisible(false);
     if (!advancedSettingsOpen) { asioInputLeft.setVisible(listeningPage && asioInputSelected()); asioInputRight.setVisible(listeningPage && asioInputSelected()); }
     inputReceptionControl.setEnabled(inputChannelSettingsEditable());
     inputRateControl.setEnabled(inputSettingsEditable() && exclusiveInput);
@@ -31884,7 +32485,6 @@ void SystemControlView::updateControls(bool fromTimer)
     {
         defaultIngress.setText(juce::String::fromUTF8(asioSystemMode
             ? (defaultLease.active() ? "ASIO · 系统已接入" : "ASIO · 系统接线") : "ASIO · 同驱动输入"), juce::dontSendNotification);
-        defaultIngress.setTooltip(srcPlan().detail);
     }
     inputRateControl.setTooltip(juce::String::fromUTF8("独占接收可独立请求输入率；共享接收和播放端回采显示 Windows 共享格式，只读。请求值不是已运行流；启动时重新核验。虚拟线缆内部率需在其官方面板核对。"));
     // The running graph and live oversampling edit use the worker's captured
@@ -31895,16 +32495,51 @@ void SystemControlView::updateControls(bool fromTimer)
     oversampling.setTooltip((oversamplingIssue.isNotEmpty() ? oversamplingIssue + "\n" : juce::String()) + juce::String::fromUTF8(oversamplingHelp));
     oversampling.setDescription(oversampling.getTooltip());
     const auto plan = srcPlan();
+    if (asioInputSelected()) defaultIngress.setTooltip(plan.detail);
+    // Only settings or device state can change this warning. Resizing
+    // the cabinet and switching tabs must not rebuild the conversion plan.
+    {
+        const bool problem = oversamplingIssue.isNotEmpty() || plan.attention;
+        settingsProcessing.setButtonText(juce::String::fromUTF8(problem ? "过采样与转换  !" : "过采样与转换"));
+        const auto captionColour = problem ? hifi::copper : ink;
+        for (const auto id : {juce::TextButton::textColourOffId, juce::TextButton::textColourOnId})
+            if (settingsProcessing.findColour(id) != captionColour) settingsProcessing.setColour(id, captionColour);
+        settingsProcessing.setTooltip(problem ? (oversamplingIssue.isNotEmpty() ? oversamplingIssue + "\n" : juce::String()) + plan.detail
+            : juce::String::fromUTF8("过采样、整数抖动和采样率转换。"));
+    }
     // Do not offer a known unsupported opt-in, but always let a stopped user
     // turn off an incompatible recalled selection. Unknown formats remain
     // configurable; the existing startup checks still verify device/budget.
     highQualitySrc.setEnabled(editable && (highQualitySrc.getToggleState()
         || (!asioSelected() && (!plan.formatKnown || plan.preciseFormatAvailable))));
-    srcPlanReadout.setText(plan.caption, juce::dontSendNotification);
-    srcPlanHelp.setText(plan.detail, juce::dontSendNotification);
-    srcPlanReadout.setColour(juce::Label::textColourId, plan.attention ? hifi::copper : muted);
-    srcPlanHelp.setColour(juce::Label::textColourId, plan.attention ? hifi::copper : muted);
+    const bool precise = highQualitySrc.getToggleState();
+    auto caption = plan.caption, help = plan.detail;
+    const bool regular = !precise && !asioSelected() && !asioInputSelected() && !developerControlsEnabled;
+    if (regular && !plan.formatKnown && !plan.attention)
+    {
+        caption = juce::String::fromUTF8("采样率转换 · 等待设备格式");
+        help = juce::String::fromUTF8(!source.getSelectedId() || !output.getSelectedId()
+            ? "在「设备与缓冲」里选择输入和播放设备，再查看可用的转换方式。"
+            : "在「设备与缓冲」里刷新设备，确认输入格式和输出采样率。");
+    }
+    else if (regular && plan.regularReady)
+    {
+        caption = plan.caption.replace("INPUT ", juce::String::fromUTF8("输入 "))
+            .replace("OUTPUT ", juce::String::fromUTF8("播放 ")).replace(juce::String::fromUTF8("常规 SRC"), juce::String::fromUTF8("常规转换"));
+        help = juce::String::fromUTF8(plan.preciseFormatAvailable
+            ? "可选精密转换。需要更多缓冲，启动时会核对设备实际支持的格式。"
+            : "此组合使用常规转换。精密转换仅支持部分高采样率输入和较低的输出采样率。");
+    }
+    highQualitySrc.setDetail(juce::String::fromUTF8(asioSelected() ? "ASIO 不支持精密转换"
+        : precise ? "启动时核对设备和缓冲"
+        : !plan.formatKnown ? "需要支持的输入和输出格式"
+        : plan.preciseFormatAvailable ? "需要更多缓冲，可能增加延迟" : "当前采样率或模式不支持"));
+    srcPlanReadout.setText(caption, juce::dontSendNotification);
+    srcPlanHelp.setText(help, juce::dontSendNotification);
+    srcPlanReadout.setColour(juce::Label::textColourId, plan.attention ? hifi::copper : hifi::ink);
+    srcPlanHelp.setColour(juce::Label::textColourId, plan.attention ? hifi::copper : hifi::accent);
     srcPlanReadout.setTooltip(plan.detail);
+    srcPlanHelp.setTooltip(plan.detail);
     srcPlanReadout.setDescription(plan.caption + ". " + plan.detail);
     startupReserve.setEnabled(editable && developerControlsEnabled && !highQualitySrc.getToggleState() && (!asioSelected() || startupReserve.getToggleState()));
     clockTracking.setEnabled(editable && developerControlsEnabled && !highQualitySrc.getToggleState() && (!asioSelected() || clockTracking.getToggleState()));
@@ -31912,32 +32547,35 @@ void SystemControlView::updateControls(bool fromTimer)
     sessionButton.getProperties().set("auraButtonRole", rackPresets && liveEditorPanel ? "" : "preset");
     sessionButton.setButtonText(juce::String::fromUTF8(rackPresets && liveEditorPanel ? "▾" : "预设  ▾"));
     const bool canResume = observed.phase == RouteProcess::Phase::faulted && snapshotAccepted && session == recoverySession;
-    start.setButtonText(systemRecoveryWaiting && !ownsRoute() ? juce::String::fromUTF8("取消接回") : ownsRoute() ? juce::String::fromUTF8("停止处理")
-        : canResume ? juce::String::fromUTF8("重新连接") : canReprepare ? juce::String::fromUTF8("重新启动") : juce::String::fromUTF8("启动处理"));
-    start.setTooltip(ownsRoute()
+    // Derive one final state before updating the physical key. Cycling its
+    // text or enabled state through intermediate choices invalidates the
+    // cached face and emits spurious accessibility changes on every tick.
+    auto powerLegend = systemRecoveryWaiting && !ownsRoute() ? juce::String::fromUTF8("取消接回") : ownsRoute() ? juce::String::fromUTF8("停止处理")
+        : canResume ? juce::String::fromUTF8("重新连接") : canReprepare ? juce::String::fromUTF8("重新启动") : juce::String::fromUTF8("启动处理");
+    auto powerHint = ownsRoute()
         ? juce::String::fromUTF8(defaultLease.canClose()
             ? "停止 YourRack 处理；手动送往虚拟入口的播放器或 Windows 输出需先改回日常设备。"
             : "停止 YourRack 处理并释放播放设备，再还原本次接入前的 Windows 常规及媒体输出。手动修改的播放器输出需自行还原。")
         : canResume ? juce::String::fromUTF8("使用中断后正常保存的会话重新启动，保留已确认的插件设置和 MASTER。设备与听音配置沿用当前选择，缺失声音无法还原。按已确认接线接入系统输出；配对变化时先选择播放端。播放器接线可在「输入接线」菜单单独启动。")
         : canReprepare ? juce::String::fromUTF8("使用已保存的插件设置重新准备并启动，重新建立并联延迟对齐。延迟以新准备的实际报告为准；随后接入已确认的系统输出；配对变化时先选择播放端。播放器接线可在「输入接线」菜单单独启动。")
-        : juce::String::fromUTF8("启动 YourRack 处理并接入 Windows 常规及媒体声音；配对已确认且仍匹配时直接使用，否则先选择播放端。就绪后才接入，停止处理后恢复。播放器单独接线可在「输入接线」菜单选择「本次仅启动处理」。"));
-    if (!ownsRoute() && oversamplingIssue.isNotEmpty()) start.setTooltip(oversamplingIssue);
-    if (asioSelected() && (asioSystemMode || !ownsRoute())) start.setTooltip(asioSystemMode
+        : juce::String::fromUTF8("启动 YourRack 处理并接入 Windows 常规及媒体声音；配对已确认且仍匹配时直接使用，否则先选择播放端。就绪后才接入，停止处理后恢复。播放器单独接线可在「输入接线」菜单选择「本次仅启动处理」。");
+    if (!ownsRoute() && oversamplingIssue.isNotEmpty()) powerHint = oversamplingIssue;
+    if (asioSelected() && (asioSystemMode || !ownsRoute())) powerHint = asioSystemMode
         ? juce::String::fromUTF8(ownsRoute() ? "停止当前 ASIO 处理并释放播放设备。"
             : "验证并接入已确认的系统接线；守护进程授权后才初始化 ASIO。")
             + asioRestorePolicyText(holdDirectOutput) + juce::String::fromUTF8("不改 MASTER、通信、录音或设备音量。")
-        : juce::String::fromUTF8("启动手动接线的 WASAPI 输入 → DSP → ASIO 输出。播放端入口回采同一端点；录音入口接收对应虚拟播放端。不会接管或更改 Windows 默认输出。"));
-    if (asioInputSelected()) start.setTooltip(juce::String::fromUTF8(ownsRoute()
+        : juce::String::fromUTF8("启动手动接线的 WASAPI 输入 → DSP → ASIO 输出。播放端入口回采同一端点；录音入口接收对应虚拟播放端。不会接管或更改 Windows 默认输出。");
+    if (asioInputSelected()) powerHint = juce::String::fromUTF8(ownsRoute()
         ? "停止同驱动 ASIO 输入与输出，排空处理并释放驱动，再按已确认策略恢复 Windows 输出。"
         : asioSystemMode ? "先接入已确认的 Windows 播放总线，再授权 ASIO 打开；故障按已有守护流程收尾。不更改声卡内部接线或音量。"
-        : "启动所选驱动的输入 → DSP → 输出；不更改 Windows 默认设备或驱动内部接线。"));
-    if (systemRecoveryWaiting && !ownsRoute()) start.setTooltip(juce::String::fromUTF8("取消设备返回后的自动接回，继续等待原默认输出恢复结果。"));
-    if (holdDirectOutput && !asioSelected()) start.setTooltip(juce::String::fromUTF8(ownsRoute()
+        : "启动所选驱动的输入 → DSP → 输出；不更改 Windows 默认设备或驱动内部接线。");
+    if (systemRecoveryWaiting && !ownsRoute()) powerHint = juce::String::fromUTF8("取消设备返回后的自动接回，继续等待原默认输出恢复结果。");
+    if (holdDirectOutput && !asioSelected()) powerHint = juce::String::fromUTF8(ownsRoute()
         ? "停止 YourRack 处理并释放播放设备，保留虚拟入口。恢复原输出需单独确认；直出绕过 MASTER，可能更响。"
-        : "手动启动并接入已确认的系统入口。停止、退出或故障后保留虚拟入口，需单独确认恢复原输出。"));
+        : "手动启动并接入已确认的系统入口。停止、退出或故障后保留虚拟入口，需单独确认恢复原输出。");
     if (audioRunning() && !asioSelected() && (manualWasapiRoute || processingOnlyRestartWiring) && !urgentInputAction())
-        start.setTooltip(juce::String::fromUTF8("停止处理并释放设备。本次不会切换 Windows 默认播放设备。直出会绕过主音量，请先调低设备音量。"));
-    if (!ownsRoute() && ownsAuthoring()) start.setTooltip(juce::String::fromUTF8("机柜已保留；先在系统页应用机柜设置，再按「启动处理」。"));
+        powerHint = juce::String::fromUTF8("停止处理并释放设备。本次不会切换 Windows 默认播放设备。直出会绕过主音量，请先调低设备音量。");
+    if (!ownsRoute() && ownsAuthoring()) powerHint = juce::String::fromUTF8("机柜已保留；先在系统页应用机柜设置，再按「启动处理」。");
     const auto startProblem = !ownsRoute() ? validation(preset) : juce::String();
     const bool powerOpensWiring = !ownsRoute() && !asioSelected() && (preparedSystemWiring || systemWiringRequiresPreparation)
         && !preparedSystemWiringCurrent() && systemWiringEditable() && startProblem.isEmpty();
@@ -31945,8 +32583,8 @@ void SystemControlView::updateControls(bool fromTimer)
     bool setupKey = powerOffersFirstSetup || (powerOpensWiring && !systemRecoveryWaiting);
     if (setupKey)
     {
-        start.setButtonText(juce::String::fromUTF8("设置系统声音"));
-        start.setTooltip(juce::String::fromUTF8("打开系统接线，核对输入和听音设备。确认前保持停止。"));
+        powerLegend = systemSetupCaption(simpleListening());
+        powerHint = juce::String::fromUTF8("打开系统接线，核对输入和听音设备。确认前保持停止。");
     }
     else if (!ownsRoute() && preparedSystemWiring && preparedSystemWiring->existingInputOnly && preparedSystemWiringCurrent())
     {
@@ -31954,19 +32592,19 @@ void SystemControlView::updateControls(bool fromTimer)
         const auto scope = ordinaryPlaybackAtIngress(defaultOutputs, defaultRolesPending, preparedSystemWiring->binding.target);
         if (scope.partial())
         {
-            start.setButtonText(scope.listenCaption());
+            powerLegend = scope.listenCaption();
             help = scope.listenCaption() + juce::String::fromUTF8(" · ")
                 + otherPlaybackDestination(scope, defaultOutputs, endpoints,
                     mode.getSelectedId() == 2 ? preparedSystemWiring->binding.physical : juce::String()) + "\n" + help;
         }
-        start.setTooltip(help);
+        powerHint = help;
     }
     const bool powerWaitingForDevices = !ownsRoute() && !systemRecoveryWaiting && deviceQueriesPending();
     const bool holdingSystemInput = !ownsRoute() && pendingRecovery && pendingDefaultRecovery.directRestoreConfirmationRequired;
-    start.setEnabled(!systemSuspended && (!eqTextImportPending || ownsRoute()) && !closing && !leaseStopPending && (systemRecoveryWaiting || ownsRoute() || defaultLease.canClose())
+    auto powerEnabled = !systemSuspended && (!eqTextImportPending || ownsRoute()) && !closing && !leaseStopPending && (systemRecoveryWaiting || ownsRoute() || defaultLease.canClose())
         && !powerWaitingForDevices && !bufferPreparing && (!(sessionExportPending || sessionFilePending) || ownsRoute())
         && (systemRecoveryWaiting || (ownsRoute() ? observed.phase != RouteProcess::Phase::stopping
-                                                : !ownsAuthoring() && (startProblem.isEmpty() || powerOffersFirstSetup))));
+                                                : !ownsAuthoring() && (startProblem.isEmpty() || powerOffersFirstSetup)));
     if (powerWaitingForDevices)
     {
         // A post-save device refresh must not move the disabled setup key
@@ -31975,42 +32613,45 @@ void SystemControlView::updateControls(bool fromTimer)
             && !advancedSettingsOpen && !mixerOpen && !embeddedCabinet && !liveEditorPanel && !outputSwitch
             && !parkedApply && connectionSetupEditable() && noListeningDevicesChosen()
             && (session == juce::File{} || preset.exists());
-        start.setButtonText(juce::String::fromUTF8("正在确认设备"));
-        start.setTooltip(holdingSystemInput ? nextAction(preset) : juce::String::fromUTF8("设备检查完成后，电源键会显示可用操作。"));
+        powerLegend = juce::String::fromUTF8("正在确认设备");
+        powerHint = holdingSystemInput ? nextAction(preset) : juce::String::fromUTF8("设备检查完成后，电源键会显示可用操作。");
     }
     if (holdingSystemInput && !powerWaitingForDevices)
     {
         setupKey = false;
         const bool resume = heldOutputResumeReady();
-        start.setButtonText(juce::String::fromUTF8(resume ? "重新连接" : "已停止")); start.setEnabled(resume);
-        start.setTooltip(displayedHeldEndpoint || draftDelaysDirectPlayback() ? nextAction(preset) : juce::String::fromUTF8(resume
+        powerLegend = juce::String::fromUTF8(resume ? "重新连接" : "已停止"); powerEnabled = resume;
+        powerHint = displayedHeldEndpoint || draftDelaysDirectPlayback() ? nextAction(preset) : juce::String::fromUTF8(resume
             ? "保留虚拟入口和当前接线，重新启动处理链。恢复直出仍需单独选择。"
-            : "保留入口与当前接线无法接续。可核对设备和独占模式，或单独选择「恢复直出…」；直出绕过 MASTER，可能更响。"));
+            : "保留入口与当前接线无法接续。可核对设备和独占模式，或单独选择「恢复直出…」；直出绕过 MASTER，可能更响。");
     }
     if (!ownsRoute() && recoveryArmed && recoveryDue && !closing && !systemSuspended
         && !sessionFilePending && !sessionExportPending && !eqTextImportPending && !bufferPreparing)
     {
         setupKey = false;
-        start.setButtonText(juce::String::fromUTF8("取消重连"));
-        start.setTooltip(juce::String::fromUTF8("取消这一次自动重连。之后可手动重新连接。"));
-        start.setEnabled(true);
+        powerLegend = juce::String::fromUTF8("取消重连");
+        powerHint = juce::String::fromUTF8("取消这一次自动重连。之后可手动重新连接。");
+        powerEnabled = true;
     }
     if (waitingForPrefillSilence && audioRunning() && !systemSuspended && !eqTextImportPending && !closing)
     {
-        start.setEnabled(true);
-        start.setButtonText(juce::String::fromUTF8("停止处理"));
-        start.setTooltip(juce::String::fromUTF8("停止播放和处理，并结束入口缓冲等待。"));
+        powerEnabled = true;
+        powerLegend = juce::String::fromUTF8("停止处理");
+        powerHint = juce::String::fromUTF8("停止播放和处理，并结束入口缓冲等待。");
     }
     else if (outputSwitch && !waitingForPrefillSilence && !systemSuspended && !eqTextImportPending && !closing)
     {
         // Cancellation must remain available during the silent gap, when the
         // old route is gone but its guardian deliberately stays alive.
         setupKey = false;
-        start.setEnabled(true); start.setButtonText(juce::String::fromUTF8("取消切换"));
-        start.setTooltip(juce::String::fromUTF8(outputSwitch->normalPolicy
+        powerEnabled = true; powerLegend = juce::String::fromUTF8("取消切换");
+        powerHint = juce::String::fromUTF8(outputSwitch->normalPolicy
             ? "取消输出交接，停止处理并按原策略恢复 Windows 输出。"
-            : "取消输出切换并停止；系统入口按原策略收尾。"));
+            : "取消输出切换并停止；系统入口按原策略收尾。");
     }
+    start.setButtonText(powerLegend);
+    start.setTooltip(powerHint);
+    start.setEnabled(powerEnabled);
     if (start.getProperties().set("auraButtonRole", setupKey ? "wiring" : "power")) start.repaint();
     profileStage.next(UiResponsivenessProfile::monitorControls);
     const bool canEditRunning = !sessionFilePending && audioRunning() && controls.current() && !controls.savePending() && !graphEditing() && !stopAfterControls && !mixerTargetsBusy() && !mixerSaveRequest && !unconfirmedAtStop
@@ -32035,7 +32676,8 @@ void SystemControlView::updateControls(bool fromTimer)
         : session == juce::File() ? ProgrammeReadout::Data{} : savedProgramme;
     programme.title = hasProgramme
         ? listeningProgrammeTitle(sessionLabel.getText(), programme, savedProcessingSession)
-        : juce::String::fromUTF8("未选择预设");
+        : juce::String::fromUTF8(simpleListening() && programme.source == ProgrammeReadout::Source::live
+            ? "我的效果架" : "未选择预设");
     if (ownsAuthoring() && !ownsRoute() && !authoringForRunning && embeddedCabinet && surfaceAccepted
         && authored.phase == RouteProcess::Phase::active && observed.cleanupComplete && !closing
         && !takeoverRequested && !outputSwitch && !systemRecoveryWaiting
@@ -32095,7 +32737,7 @@ void SystemControlView::updateControls(bool fromTimer)
             if (programme.resumeLiveEffect.isEmpty()) programme.resumeLiveEffect = juce::String::fromUTF8("效果");
         }
     if (programme.effectEpoch && programme.effectEpoch == mixerTopologyEpoch)
-        orderProgrammeRow(programme, programmeOutputChain);
+        orderProgrammeRows(programme, controls.snapshot(), programmeStrips);
     programme.directOutputPair = programme.source == ProgrammeReadout::Source::live && programme.rows.empty()
         && mixerTopologyCurrent() && WorkerMixer::isStereoPassThrough(mixerTargetTopology);
     if (programme.directOutputPair && programme.firstEffectAvailable && !preferFirstEffectDraft
@@ -32117,15 +32759,17 @@ void SystemControlView::updateControls(bool fromTimer)
     {
         const auto& adding = pendingInsertChange && pendingInsertChange->addFromSystem
             ? pendingInsertChange->firstEffect : cabinetReturn.addingFromSystem;
-        if (adding.isNotEmpty())
-            for (const auto& item : starterEffects) if (adding == item.id)
-            { programme.pendingEffect = juce::String::fromUTF8(item.title); break; }
+        if (const auto* item = listeningInsert(adding)) programme.pendingEffect = juce::String::fromUTF8(item->title);
     }
     programmeReadout.update(std::move(programme));
     programmeReadout.setPowerContext((signal.flags & control::comparisonAuditionFlags) != 0,
         signal.rms.wetTrimDb < 0 || signal.rms.referenceTrimDb < 0);
-    programmeReadout.setAppendAvailable(programmeReadout.data().appendAtOutput && insertChangeAllowed()
-        && !inputTest.active() && !inputTestReadbackDeadline);
+    const auto& displayedRack = programmeReadout.data();
+    programmeReadout.setAppendAvailable(displayedRack.appendAtOutput && (displayedRack.savedSeries()
+        ? editable && !graphEditing() && !embeddedCabinet && !outputSwitch && !takeoverRequested
+            && !inputTest.active() && !inputTestReadbackDeadline && !eqTextPaste && !eqTextImportPending && !wiringPreparationJob
+        : displayedRack.source == ProgrammeReadout::Source::live && insertChangeAllowed()
+            && !inputTest.active() && !inputTestReadbackDeadline));
     globalMuteOption.setEnabled(!closing);
     globalMuteChordChoice.setEnabled(!closing);
     globalMuteOption.setToggleState(globalMuteHotkey.enabled(), juce::dontSendNotification);
@@ -32163,7 +32807,8 @@ void SystemControlView::updateControls(bool fromTimer)
         && !isChannelAudition && (isReference || isDifference);
     liveAuditionStatus.setText(juce::String::fromUTF8(returningDraft ? "尚未开机 · 正在应用机柜"
         : stoppedDraft && showingCabinetStartup() ? "处理未启动"
-        : stoppedDraft ? "尚未开机 · 机柜待应用" : processingStopped ? "处理已停止" : !monitorCurrent ? "监听未确认"
+        : stoppedDraft ? (listeningFace == ListeningFace::compact ? "处理未启动" : "尚未开机 · 机柜待应用")
+        : processingStopped ? "处理已停止" : !monitorCurrent ? "监听未确认"
         : isMuted ? "输出已静音"
         : isChannelAudition ? "正在独听通道"
         : isDifference ? "正在监听差值" : isReference ? "已选原声" : directMonitor ? "直通监听" : "已选处理声")
@@ -32295,12 +32940,16 @@ void SystemControlView::updateControls(bool fromTimer)
             matchFace = juce::String::fromUTF8("整链响度匹配 · 尚未测量");
     }
     monitorMatchStatus.setText(matchFace, juce::dontSendNotification);
-    monitorMatchStatus.setVisible(monitorPanel || showSystemMatch);
+    // layoutInspection owns the final monitor strip. In particular the
+    // compact wiring face has a level dial but no loudness comparison.
+    // Do not flash its old readout on and off every lifecycle tick.
+    if (inspection == Inspection::none)
+        monitorMatchStatus.setVisible((mixerMonitor && showRackComparisonTools()) || showSystemMatch);
     monitorMatchStatus.setTooltip(isChannelAudition ? monitorMatch.getTooltip() : matchDetail + juce::String::fromUTF8("。")
         + (matchAdvice.isNotEmpty() ? " " + matchAdvice : juce::String())
         + juce::String::fromUTF8(" 手动测量结果 10 秒内有效。参数变化会撤销补偿。"));
     if (listeningPage && !advancedSettingsOpen)
-        liveAuditionStatus.setVisible(!monitorMatchStatus.isVisible());
+        liveAuditionStatus.setVisible(!simpleListening() && !monitorMatchStatus.isVisible());
     const auto liveGain = controls.snapshot().lanes[control::masterLane].gainDb;
     // WASAPI keeps an overload recent for two seconds. A gain acknowledgement
     // can arrive before that report expires. Wait for a fresh report after the
@@ -32344,9 +32993,12 @@ void SystemControlView::updateControls(bool fromTimer)
         || (monitorGainDraggingLive && monitorGainGestureReady()));
     const bool quietStart = storedGain && !monitorCurrent && !asioSelected()
         && (firstConnectionPending || usesQuietRackDefault());
-    const double resetLevel = quietStart ? firstListeningGainDb : 0.0;
-    if (monitorGain.getDoubleClickReturnValue() != resetLevel) monitorGain.setDoubleClickReturnValue(true, resetLevel, juce::ModifierKeys{});
+    const bool quietReset = quietStart || (monitorCurrent && mixerTopologyCurrent()
+        ? quietMasterReset(mixerTargetTopology.presentation) : quietMasterReset(savedProcessingSession["cabinetPresentation"]));
+    setMasterReset(monitorGain, quietReset);
     monitorGain.setTooltip(juce::String::fromUTF8(stoppedDraft ? draftGainHelp : quietStart ? firstGainHelp
+        : quietReset ? (monitorCurrent ? "主音量随拖动实时调整。双击回到 −30 dB。不会改变 Windows 音量。"
+            : "试听机架已保存，未运行。双击回到 −30 dB。下次接通时使用当前音量。")
         : storedGain && !monitorCurrent ? storedGainHelp : liveGainHelp));
     if (!monitorGain.isMouseButtonDown() && !monitorGainDraggingLive && !previewGain)
         monitorGain.setValue(monitorCurrent ? liveGain : storedGain ? *storedGain : -60, juce::dontSendNotification);
@@ -32488,7 +33140,7 @@ void SystemControlView::updateControls(bool fromTimer)
             else if (savedReprepare && inspection == Inspection::wiring && startProblem.isEmpty())
                 action = juce::String::fromUTF8("在本页核对设备，准备接线后开始监听。");
             else if (powerOpensWiring && start.isEnabled())
-                action = juce::String::fromUTF8("点「设置系统声音」核对接线后再启动处理。");
+                action = juce::String::fromUTF8("点「") + start.getButtonText() + juce::String::fromUTF8("」核对接线后再启动处理。");
             else if (!systemRecoveryWaiting && !outputSwitch && !ownsRoute() && start.isEnabled())
                 action = juce::String::fromUTF8("点击「") + start.getButtonText() + juce::String::fromUTF8("」。");
             else if (startProblem.isNotEmpty())
@@ -32651,11 +33303,12 @@ void SystemControlView::updateControls(bool fromTimer)
         && programmeReadout.isEnabled();
     const auto idleOutputHint = [&]() -> juce::String
     {
-        if (!mixerOpen) return juce::String::fromUTF8("设备设置在停止后可编辑。");
+        if (!mixerOpen) return simpleListening() ? juce::String{} : juce::String::fromUTF8("设备设置在停止后可编辑。");
         const auto setup = juce::String::fromUTF8("停止后可改设备");
         if (!monitorCurrent || closing || graphEditing() || stopAfterControls) return setup;
         if (isMuted) return juce::String::fromUTF8("输出已静音");
         if (isChannelAudition) return juce::String::fromUTF8("正在独听通道");
+        if (!rackToolsOpen && (listeningEditor() || listeningRack())) return {};
         const auto& status = observed.routeStatus;
         if (const auto stream = readOpenWasapiOutput(status))
             return stream->modeLabel() + " " + outputRateLabel(stream->rate)
@@ -32678,13 +33331,13 @@ void SystemControlView::updateControls(bool fromTimer)
     const auto stoppedRoles = stoppedDefaultRoles();
     const bool idleWiring = usingWiringGuidance && message.isEmpty() && stoppedRoles.isNotEmpty()
         && !source.getSelectedId() && !installedIngressScan && !deviceQueriesPending();
+    // Only the first clause is painted. Move the normal stop receipt into
+    // Details, but keep faults, incomplete saves and recovery actions first.
+    const bool manualStopAdvice = listeningPage && workspace == Workspace::system && !advancedSettingsOpen && editable
+        && !pendingRecovery && !systemRecoveryWaiting && !leaseStopPending && !defaultRecoveryInProgress
+        && defaultLease.canClose() && message == juce::String::fromUTF8(stoppedSessionSavedNotice);
     if (stoppedRoles.isNotEmpty())
     {
-        // Only the first clause is painted. Move the normal stop receipt into
-        // Details, but keep faults, incomplete saves and recovery actions first.
-        const bool manualStopAdvice = listeningPage && workspace == Workspace::system && !advancedSettingsOpen && editable
-            && !pendingRecovery && !systemRecoveryWaiting && !leaseStopPending && !defaultRecoveryInProgress
-            && defaultLease.canClose() && message == juce::String::fromUTF8(stoppedSessionSavedNotice);
         if (manualStopAdvice)
         {
             message = juce::String::fromUTF8("直出可能更响，请先调低音量，再切回耳机或音箱。 · ") + message;
@@ -32695,6 +33348,14 @@ void SystemControlView::updateControls(bool fromTimer)
             + juce::String::fromUTF8("声音可能中断。 · YourRack 未转发入口声音。");
         if (!manualStopAdvice && !pendingRecovery)
             message += juce::String::fromUTF8("如需直出，请在声音设置中改回日常输出，音量可能更大。");
+    }
+    else if (manualStopAdvice)
+    {
+        if (const auto advice = stoppedPlayerAdvice(); advice.isNotEmpty())
+        {
+            message = advice + juce::String::fromUTF8(" · ") + message;
+            feedbackColour = amber;
+        }
     }
     if (recoveryAttempted && recoveryFailure.isNotEmpty()) message += juce::String::fromUTF8(" · 曾自动重连一次，上次中断：") + recoveryFailure
         + juce::String::fromUTF8("；缺失声音无法还原。");
@@ -32917,7 +33578,7 @@ void SystemControlView::updateControls(bool fromTimer)
     layoutInputActions();
     layoutSettingsControls();
     layoutProgrammeActions();
-    layoutWorkspaceHeader();
+    layoutWorkspaceHeader(&preset);
     profileStage.next(UiResponsivenessProfile::paintInvalidation);
     // Poll controls at 25 ms. The instrument controls and meters invalidate
     // themselves. Only the cabinet's own changing readouts need root damage.
@@ -32966,11 +33627,17 @@ void SystemControlView::updateControls(bool fromTimer)
         && !embeddedCabinet && !ownsAuthoring() && monitorCurrent && !controls.savePending()
         && !workspacePending && !systemSuspended && !graphEditing() && !stopAfterControls
         && !outputSwitch && !outputSwitchProbe && !systemRecoveryWaiting && !defaultRecoveryInProgress
-        && !leaseStopPending && !takeoverRequested && inputModeDisplay.isVisible()
+        && !leaseStopPending && !takeoverRequested
+        && (inputModeDisplay.isVisible() || (canFoldDeviceSettings() && !bufferDetailsOpen))
         && (livePeriod.isVisible() || outputPeriodDisplay.isVisible()))
     {
         const auto& status = observed.routeStatus;
-        idlePaint.add("wasapi-devices");
+        idlePaint.add(canFoldDeviceSettings() ? "listening-devices" : "wasapi-devices");
+        if (dailySettings())
+        {
+            idlePaint.add(frontDeviceName());
+            idlePaint.add(status["outputMode"].toString());
+        }
         idlePaint.add(source.displayText());
         idlePaint.add(output.getText());
         for (const auto* field : {"actualPeriodFrames", "requestedOutputPeriodFrames", "renderBufferFrames",
@@ -32982,7 +33649,7 @@ void SystemControlView::updateControls(bool fromTimer)
         int visibleFields = int(bufferDetailsOpen);
         for (const auto* field : std::initializer_list<const juce::Component*>{&livePeriod, &liveRatePicker,
                 &liveModePicker, &liveEncodingPicker, &liveReservePicker, &livePrefillPicker, &quickPrefill, &deviceTiming,
-                &inputQueueDisplay})
+                &inputQueueDisplay, &output, &refresh})
             visibleFields = visibleFields * 2 + int(field->isVisible());
         idlePaint.add(juce::String(visibleFields));
         if (fromTimer && idlePaint == idleCabinetPaintState) return;
@@ -33113,13 +33780,14 @@ void SystemControlView::requestWorkspace(Workspace target, bool chooseFirstEffec
     cabinetReturn.returnEditor.clear();
     returnAfterPreparedWiring = false;
     settingsReturnToWiring = false;
-    if (liveEditorHost) liveEditorHost->slot.endInspection();
+    if (liveEditorHost) liveEditorHost->releaseHold();
     inspectionOrigin = {}; // Explicit tabs supersede the accessory's return destination.
     requestedWorkspace = target; requestedAccessory = WorkspaceAccessory::none;
     workspaceOpenFirstEffect = chooseFirstEffect && target == Workspace::mixer && !ownsAuthoring()
         && (ownsRoute() ? programmeReadout.data().source == ProgrammeReadout::Source::live && programmeReadout.offersFirstEffect()
             : !session.existsAsFile() || programmeReadout.offersFirstEffect() || programmeReadout.data().singleSavedBuiltin.isNotEmpty()
-            || (focus.instance.isNotEmpty() && programmeReadout.data().hasSavedFinder()));
+            || (focus.appendSaved && programmeReadout.data().savedSeries())
+            || (focus.instance.isNotEmpty() && (programmeReadout.data().hasSavedFinder() || programmeReadout.data().singleSavedInsert())));
     workspacePending = true; authoringViewSent = false; authoringViewToken = 0;
     // Only this dispatch may target a saved machine or a fader. A deferred navigation
     // or later tab change must never replay a previous search.
@@ -33262,7 +33930,11 @@ void SystemControlView::serviceWorkspaceNavigation(const DraftFocus& focus)
     if (requestedWorkspace == Workspace::system)
     {
         const auto origin = inspectionOrigin;
-        authoringVisible = false; authoringHost.hide();
+        const bool homeFromEditor = requestedAccessory == WorkspaceAccessory::none && authoringVisible
+            && surfaceAccepted && embeddedCabinet && !authoringForRunning && listeningRack();
+        authoringVisible = false;
+        if (homeFromEditor) authoringHost.parkAtHome();
+        else authoringHost.hide();
         const bool toInstrument = mixerOpen && !advancedSettingsOpen && inspection == Inspection::none
             && (requestedAccessory == WorkspaceAccessory::signal || requestedAccessory == WorkspaceAccessory::status)
             && canShowInspection();
@@ -33361,7 +34033,7 @@ void SystemControlView::serviceWorkspaceNavigation(const DraftFocus& focus)
     if ((createNew && !newButton.isEnabled()) || (!createNew && !editButton.isEnabled()))
     { workspaceWait = juce::String::fromUTF8("当前操作尚未释放；完成后直接打开草稿，不会启动声音。"); return; }
     authoringVisible = true;
-    if (savedProgramme.hasSavedFinder() && focus.instance.isEmpty()) workspaceOpenFirstEffect = false;
+    if (savedProgramme.hasSavedFinder() && focus.instance.isEmpty() && !focus.appendSaved) workspaceOpenFirstEffect = false;
     startAuthoring(createNew, focus);
     if (!ownsAuthoring() && !graphEditing())
     {
@@ -33374,7 +34046,7 @@ void SystemControlView::serviceWorkspaceNavigation(const DraftFocus& focus)
 bool SystemControlView::isWorkspaceHeaderControl(const juce::Component* child) const noexcept
 {
     return child == &workspaceSystem || child == &workspaceNodes || child == &workspaceMixer
-        || child == &signalButton || child == &soundSettings || child == &setupButton;
+        || child == &signalButton || child == &soundSettings || child == &setupButton || child == &faceToggle;
 }
 namespace
 {
@@ -33403,6 +34075,15 @@ WorkspaceHeaderLayout workspaceHeaderLayout(int width, bool editor)
             {fit(382, 322), 30, fit(84, 80), 36}};
 }
 
+WorkspaceHeaderLayout listeningEditorHeader(int width)
+{
+    auto h = workspaceHeaderLayout(width, true);
+    h.back = h.rack;
+    h.measure.translate(-124, 0);
+    h.settings.translate(-124, 0);
+    return h;
+}
+
 struct LivePanelSpace
 {
     juce::Rectangle<int> split, expanded;
@@ -33426,7 +34107,294 @@ struct LivePanelSpace
     }
 };
 }
-void SystemControlView::layoutWorkspaceHeader()
+bool SystemControlView::onListeningFace() const noexcept
+{
+    return !advancedSettingsOpen && inspection == Inspection::none && !mixerOpen
+        && !(embeddedCabinet && authoringVisible);
+}
+bool SystemControlView::simpleListening() const noexcept
+{
+    return listeningFace == ListeningFace::compact && onListeningFace();
+}
+bool SystemControlView::simpleDraftReview() const
+{
+    // Reuse the same admission as Apply. A hidden child alone says
+    // nothing about whether it is ready to save or the output is safe.
+    return simpleListening() && getWidth() >= 800 && ownsAuthoring() && !start.isEnabled()
+        && !displayedHeldEndpoint && !defaultLease.active() && observed.cleanupComplete
+        && programmeReadout.data().source == ProgrammeReadout::Source::draft
+        && firstStartGuidance().action == FirstStartGuidance::Action::draft;
+}
+bool SystemControlView::listeningRack() const noexcept
+{
+    return listeningFace == ListeningFace::compact && inspection == Inspection::none && !liveEditorPanel
+        && (mixerOpen || (embeddedCabinet && authoringVisible))
+        && (workspace == Workspace::mixer || (workspacePending && requestedWorkspace == Workspace::mixer));
+}
+bool SystemControlView::listeningEditor() const noexcept
+{
+    return listeningFace == ListeningFace::compact && liveEditorPanel && mixerOpen && mixer
+        && mixer->isMixerView() && inspection == Inspection::none && editorDestination != EditorDestination::devices;
+}
+bool SystemControlView::showRackComparisonTools() const noexcept
+{
+    // Never hide a return to the mix, a measurement in progress, a result
+    // or compensation applied to the signal. Only fold idle setup controls.
+    if (rackToolsOpen || (!listeningEditor() && !listeningRack()) || !controls.current()) return true;
+    const auto& state = controls.snapshot();
+    const auto& match = state.rms;
+    return displayedAuditionLane.has_value() || (state.flags & (4u | control::differenceAuditionFlag))
+        || match.phase >= 2 || match.issue || match.wetTrimDb < 0 || match.referenceTrimDb < 0;
+}
+void SystemControlView::setListeningFace(ListeningFace face)
+{
+    if (face == listeningFace) return;
+    listeningFace = face;
+    frontMeterWell = {};
+    resized();
+    updateControls();
+    repaint();
+}
+bool SystemControlView::dailySettings() const
+{
+    return advancedSettingsOpen && listeningFace == ListeningFace::compact && !settingsReturnToWiring
+        && !inspectionOrigin.pending && inspection == Inspection::none && !mixerOpen && !ownsAuthoring();
+}
+bool SystemControlView::canFoldDeviceSettings() const
+{
+    return dailySettings() && settingsSection == SettingsSection::devices && !asioSelected() && !asioInputSelected()
+        && observed.phase != RouteProcess::Phase::faulted && !hasImmediatePrefillOffer()
+        && pendingDefaultRecovery.message.isEmpty() && !defaultRecoveryInProgress
+        && !(systemRecoveryEpoch && systemRecoveryEpoch->deadline);
+}
+bool SystemControlView::reviewingSettingsConnection() const
+{
+    return listeningFace == ListeningFace::compact && advancedSettingsOpen && !settingsReturnToWiring
+        && inspection == Inspection::wiring && inspectionBackOnSystemTab();
+}
+bool SystemControlView::canReviewSettingsDevices() const
+{
+    // Never offer a fresh route over a held endpoint, an active recovery
+    // or a handover. The existing wiring page owns device confirmation.
+    return dailySettings() && !asioInputSelected() && workspace == Workspace::system && !displayedHeldEndpoint
+        && !workspacePending && !deviceQueriesPending() && !deviceCatalogScan && !outputSwitchProbe
+        && !outputRackCheck && !outputSwitch && !inputTest.active() && !speakerSignal.active()
+        && !recoveryArmed && !(systemRecoveryEpoch && systemRecoveryEpoch->deadline)
+        && observed.phase != RouteProcess::Phase::faulted && systemWiringEditable();
+}
+bool SystemControlView::offersProcessingPreset() const
+{
+    return dailySettings() && settingsSection == SettingsSection::processing && workspace == Workspace::system
+        && session == juce::File() && !savedProcessingSession.isObject() && oversampling.getSelectedId() == 0
+        && !ownsRoute() && !graphEditing() && !workspacePending && !closing && !outputSwitch
+        && !wiringPreparationJob && !inputTest.active() && !speakerSignal.active() && !defaultRecoveryInProgress;
+}
+bool SystemControlView::canEditSettingsDevices() const
+{
+    // Only the device page owns the in-place selectors.
+    return settingsSection == SettingsSection::devices && canReviewSettingsDevices();
+}
+bool SystemControlView::needsSettingsConnection() const
+{
+    return (!source.getSelectedId() || !output.getSelectedId()) && canReviewSettingsDevices();
+}
+bool SystemControlView::canOpenFrontDevice() const
+{
+    return simpleListening() && workspace == Workspace::system && !workspacePending && !closing
+        && !systemSuspended && !deviceCatalogScan && !outputSwitchProbe && !outputSwitch && !outputRackCheck
+        && !sessionFilePending && !sessionExportPending && !eqTextImportPending && !eqTextPaste
+        && !leaseStopPending && !defaultRecoveryInProgress && pendingDefaultRecovery.message.isEmpty()
+        && !inputTest.active() && !speakerSignal.active() && !bufferPreparing && !recoveryArmed
+        && (ownsRoute() || asioSelected() || !noListeningDevicesChosen()
+            || (systemWiringEditable() && !deviceQueriesPending() && start.getProperties()["auraButtonRole"].toString() == "wiring"));
+}
+void SystemControlView::openFrontDevice(bool allowFirstConnection)
+{
+    if (!frontDevice.isVisible() || !frontDevice.isEnabled() || !canOpenFrontDevice()
+        || juce::Component::getCurrentlyModalComponent()) return;
+    // Keep a cold device review separate from the overloaded power key.
+    // Even a delayed second click cannot start, stop or restore a route.
+    if (allowFirstConnection && noListeningDevicesChosen() && !ownsRoute() && !asioSelected())
+    {
+        if (firstPowerOpensWiring()) showFirstWiringChoices();
+        else if (systemWiringEditable()) showSystemWiring();
+        return;
+    }
+    settingsSection = SettingsSection::devices;
+    requestWorkspaceAccessory(WorkspaceAccessory::settings);
+    if (settingsDevices.isShowing() && settingsDevices.isEnabled()) settingsDevices.grabKeyboardFocus();
+}
+juce::String SystemControlView::frontDeviceName() const
+{
+    auto name = asioSelected() ? asioDriver.getText() : output.getSelectedId() > 0 ? output.getText() : juce::String();
+    const bool routeOwned = ownsRoute();
+    if (routeOwned)
+    {
+        // A pending output choice or an unplugged DAC must not be presented
+        // as the device that is actually receiving the live stream.
+        name.clear();
+        const auto& state = observed.routeStatus;
+        if (audioRunning() && controls.current())
+        {
+            if (state["outputBackend"].toString() == "asio" && state["renderEverStarted"].isBool()
+                && bool(state["renderEverStarted"]))
+            {
+                const auto id = state["asioDriverId"].toString();
+                for (const auto& driver : asioDrivers)
+                    if (id.isNotEmpty() && id.equalsIgnoreCase(juce::String(driver.id.c_str())))
+                    { name = juce::String(driver.name.c_str()); break; }
+            }
+            else if (!renderCatalogFailed && readOpenWasapiOutput(state) && state["outputId"].isString())
+                name = playbackDeviceName(state["outputId"].toString().toWideCharPointer(), endpoints);
+        }
+        if (name.isEmpty()) name = juce::String::fromUTF8("输出设备待确认");
+    }
+    else if (name.isEmpty())
+    {
+        // Only abbreviate a single observed Windows destination. Split roles,
+        // missing devices and unconfirmed observations keep their real labels.
+        const auto destination = currentWindowsListeningOutput();
+        if (destination.isNotEmpty())
+            for (const auto& endpoint : endpoints)
+                if (endpoint.flow == EndpointFlow::render && destination.equalsIgnoreCase(juce::String(endpoint.id.c_str())))
+                { name = juce::String(endpoint.name.c_str()); break; }
+        if (name.isEmpty()) name = defaultIngress.getText();
+    }
+    return name;
+}
+void SystemControlView::layoutListeningFront(const SessionFileObservation* preset)
+{
+    const bool brief = simpleListening();
+    const bool full = onListeningFace() && listeningFace == ListeningFace::expanded;
+    programmeReadout.setSimpleStart(brief);
+    const bool option = inspection == Inspection::wiring && systemWiring && systemWiring->canFoldConnection();
+    const bool rack = listeningRack() || listeningEditor();
+    using HeaderRole = ListeningPanelSwitch::Role;
+    faceToggle.present(rack ? HeaderRole::rack : option ? HeaderRole::connections
+                       : brief || full ? HeaderRole::panels : HeaderRole::hidden, full);
+    faceToggle.setVisible(brief || full || option || rack);
+    faceToggle.setEnabled(!closing && !workspacePending);
+    if ((brief || full) && !option)
+        faceToggle.setTooltip(juce::String::fromUTF8(brief ? "展开设备、接线和测量。声音保持不变。" : "返回简洁面板。声音保持不变。"));
+    frontStatus.setVisible(brief);
+    frontDevice.setVisible(brief);
+    if (rack)
+    {
+        faceToggle.setBounds(setupButton.getBounds().withWidth(112).withRightX(setupButton.getX() - 12));
+        faceToggle.setButtonText(juce::String::fromUTF8(rackToolsOpen ? "收起工具" : "更多工具"));
+        faceToggle.setTooltip(juce::String::fromUTF8(listeningEditor()
+            ? "显示效果工具、机架预览、响度匹配、测量和设置。保留调音。"
+            : "显示或收起高级接线、测量和设置。调音保持不变。"));
+        return;
+    }
+    if (brief || full) rackToolsOpen = false;
+    if (option)
+    {
+        faceToggle.setBounds(setupButton.getBounds().withWidth(136).withRightX(setupButton.getX() - 12));
+        faceToggle.setButtonText(juce::String::fromUTF8(detailedConnection ? "收起选项" : "更多连接选项"));
+        faceToggle.setTooltip(juce::String::fromUTF8("展开播放器接入、预设和音频格式。不会启动处理。"));
+        return;
+    }
+    if (!brief)
+    {
+        if (full)
+        {
+            faceToggle.setBounds(workspaceSystem.getBounds());
+            faceToggle.setButtonText(juce::String::fromUTF8("简洁面板"));
+        }
+        return;
+    }
+
+    const ListeningFrontPanel p(getWidth(), getHeight());
+    faceToggle.setBounds(workspaceSystem.getBounds());
+    faceToggle.setButtonText(juce::String::fromUTF8("完整面板"));
+    const bool unbound = start.getProperties()["auraButtonRole"].toString() == "wiring"
+        && noListeningDevicesChosen() && !ownsRoute() && !ownsAuthoring() && !closing
+        && !deviceQueriesPending() && !defaultRecoveryInProgress && pendingDefaultRecovery.message.isEmpty()
+        && observed.phase != RouteProcess::Phase::faulted;
+    const auto name = frontDeviceName();
+    const auto destination = juce::String::fromUTF8(unbound ? "核对输入和输出" : "查看播放设备、采样率与缓冲");
+    frontDevice.setDeviceSetup(unbound);
+    frontDevice.setButtonText(name);
+    frontDevice.setEnabled(canOpenFrontDevice());
+    frontDevice.setTitle(name + juce::String::fromUTF8("，") + destination);
+    const auto detail = ownsRoute() ? outputActivity.getTooltip() : defaultIngress.getTooltip();
+    frontDevice.setTooltip((frontDevice.isEnabled() ? destination + "\n" : juce::String()) + detail);
+    frontDevice.setBounds(p.device.expanded(4, 0));
+    const bool parked = simpleDraftReview();
+    frontStatus.setText(parked ? juce::String::fromUTF8("声音处理未启动")
+        : unbound ? juce::String::fromUTF8("Windows 当前输出  ·  机架未接入")
+        : preset ? listeningState(*preset) : listeningState(), juce::dontSendNotification);
+    frontStatus.setBounds(p.status.withTrimmedLeft(17));
+
+    // The power key stays put when a driver starts, a stop is pending or a
+    // device comes back. Restoration and cancellation stay beside it.
+    auto commands = p.actions;
+    start.setBounds(commands.removeFromLeft(212));
+    // The two draft choices share the effect row. Keep Save well away
+    // from the Power and setup contacts that can return after saving.
+    if (parked) firstStartAction.setBounds(p.draftSave());
+    std::array<juce::Component*, 8> options{parked ? nullptr : &firstStartAction, &systemConnect, &inputTestButton, &soundRecovery,
+        &inputPairPlayback, &repeatPlayer, &inspectPlayback, listeningVolume ? &listeningVolume->mixer : nullptr};
+    int remaining = 0;
+    for (auto* c : options) if (c && c->isVisible()) ++remaining;
+    for (auto* c : options)
+    {
+        if (!c || !c->isVisible()) continue;
+        commands.removeFromLeft(12);
+        const auto width = juce::jmin(206, (commands.getWidth() - 12 * (remaining - 1)) / remaining);
+        c->setBounds(commands.removeFromLeft(width).reduced(0, 4));
+        --remaining;
+    }
+    auto safety = p.safety;
+    if (stopPolicyReadout.isVisible())
+    {
+        stopPolicyReadout.setBounds(safety.removeFromLeft(juce::jmin(368, safety.getWidth() / 2)));
+        safety.removeFromLeft(14);
+    }
+    feedback.setBounds(safety);
+    const bool redundantSetup = notice.isEmpty() || notice == juce::String::fromUTF8(stoppedDraftSavedNotice);
+    feedback.setVisible(feedback.getText().isNotEmpty() && (!unbound || recoveryInHeader || !redundantSetup
+        || workspacePending || pendingDefaultRecovery.message.isNotEmpty() || systemConnect.isVisible()));
+    monitorGain.setBounds(p.gain);
+    monitorNumber.setBounds(p.gainValue);
+    monitorPeaks.setBounds(p.meter);
+    monitorMute.setBounds(p.mute);
+    monitorReference.setBounds(p.reference);
+    monitorReference.setVisible(audioRunning() || ownsRoute());
+    monitorMatchStatus.setBounds(p.mute.withX(p.mute.getRight() + 6).withRight(p.reference.getX() - 6));
+}
+void SystemControlView::paintListeningFront(juce::Graphics& g, bool confirmed)
+{
+    const ListeningFrontPanel p(getWidth(), getHeight());
+    const bool moving = cabinetMotion.inMotion();
+    listeningCabinetSurface.retainForReturn(g, getLocalBounds());
+    frontPlate.paint(g, p, getLocalBounds(), background, moving, [&](juce::Graphics& dest, bool permanent)
+    {
+        p.paintMarkings(dest);
+        const auto well = p.meter.expanded(3);
+        if (!dest.clipRegionIntersects(well)) return;
+        if (permanent) hifi::lacquerGlass(dest, well.toFloat());
+        else if (moving) cabinetMotion.glass.draw(dest, well.toFloat());
+        else
+        {
+            juce::Graphics::ScopedSaveState saved(dest);
+            dest.setOrigin(well.getPosition());
+            const auto area = well.withZeroOrigin();
+            frontMeterWell.paint(dest, area, 0u, [area](juce::Graphics& ink) { hifi::lacquerGlass(ink, area.toFloat()); });
+        }
+    });
+    if (g.clipRegionIntersects(p.status))
+    {
+        auto lamp = p.status.withWidth(9).withSizeKeepingCentre(7, 7).toFloat();
+        const auto colour = observed.phase == RouteProcess::Phase::faulted ? juce::Colour(0xffed9069)
+            : confirmed ? juce::Colour(0xff8fe4c1) : hifi::copper;
+        g.setColour(colour.withAlpha(.10f)); g.fillEllipse(lamp.expanded(3.f));
+        g.setColour(colour); g.fillEllipse(lamp);
+    }
+    if (monitorMatchStatus.isVisible()) hifi::lacquerGlass(g, monitorMatchStatus.getBounds().toFloat());
+}
+void SystemControlView::layoutWorkspaceHeader(const SessionFileObservation* preset)
 {
     invalidateInstalledIngressMenuIfNeeded();
     const bool draft = embeddedCabinet && authoringVisible;
@@ -33434,13 +34402,43 @@ void SystemControlView::layoutWorkspaceHeader()
     if (draft && surfaceAccepted && authoringHost.reportedView(actualMixer)) workspace = actualMixer ? Workspace::mixer : Workspace::nodes;
     else if (!draft && mixerOpen && inspection == Inspection::none && mixer) workspace = mixer->isMixerView() ? Workspace::mixer : Workspace::nodes;
     else if (!draft) workspace = Workspace::system;
-    const auto header = workspaceHeaderLayout(getWidth(), liveEditorPanel && editorReturn.isVisible());
-    workspaceSystem.setBounds(header.system); workspaceMixer.setBounds(header.rack);
+    const bool focused = listeningEditor();
+    auto header = focused ? listeningEditorHeader(getWidth())
+                          : workspaceHeaderLayout(getWidth(), liveEditorPanel && editorReturn.isVisible());
+    const bool compact = simpleListening();
+    const bool listening = listeningRack() || focused;
+    const bool devicePage = dailySettings();
+    const bool deviceReview = reviewingSettingsConnection();
+    if (listening && !focused)
+    {
+        // The disclosure stays under the pointer. Only the parent rail
+        // changes, never the embedded instrument or its current edits.
+        header.nodes = header.rack;
+        header.measure.translate(-124, 0);
+        header.settings.translate(-124, 0);
+    }
+    workspaceSystem.setBounds(header.system);
+    workspaceMixer.setBounds(header.rack);
     workspaceNodes.setBounds(header.nodes);
-    signalButton.setBounds(header.measure); soundSettings.setBounds(header.settings); setupButton.setBounds(header.tutorial);
+    signalButton.setBounds(header.measure);
+    soundSettings.setBounds(header.settings);
+    setupButton.setBounds(header.tutorial);
+    // A callout or in-window menu is deliberately above this rail.
+    // Polling controls must not raise navigation through an active dialog.
+    const auto* popup = juce::Component::getCurrentlyModalComponent();
+    const bool modalChild = popup && isParentOf(popup);
     for (auto* button : {&workspaceSystem, &workspaceNodes, &workspaceMixer, &signalButton, &soundSettings, &setupButton})
     {
-        button->setVisible(true); button->setEnabled(!closing);
+        const bool confirm = inspection == Inspection::wiring && systemWiring && systemWiring->canFoldConnection();
+        const bool hidden = (confirm && button != &workspaceSystem && button != &setupButton)
+            || (compact && button != &workspaceMixer && button != &soundSettings && button != &setupButton)
+            || ((devicePage || deviceReview) && button != &workspaceSystem && button != &workspaceMixer && button != &setupButton)
+            || (listening && (button == &workspaceMixer
+                || (!rackToolsOpen && button != &workspaceSystem && button != &setupButton)))
+            || (onListeningFace() && listeningFace == ListeningFace::expanded && button == &workspaceSystem);
+        button->setVisible(!hidden);
+        button->setEnabled(!closing && (!compact || button != &soundSettings || canOpenFrontDevice()));
+        if (hidden || modalChild) continue;
         // Do not cycle all six sibling z-orders on every 25 ms poll. Raise a
         // tab only if a real visible overlay currently covers that control.
         const int index = getIndexOfChildComponent(button);
@@ -33454,19 +34452,27 @@ void SystemControlView::layoutWorkspaceHeader()
         if (covered) button->toFront(false);
     }
     const bool starting = showingCabinetStartup();
-    const auto refreshTab = [this, starting](juce::TextButton& button, Workspace page, const juce::String& name)
+    if (starting != wakingRack)
+    {
+        wakingRack = starting;
+        rackWake.read(*this, false, false, starting ? 0.f : -1.f, true);
+    }
+    const auto refreshTab = [this, starting, devicePage, deviceReview](juce::TextButton& button, Workspace page, const juce::String& name)
     {
         const bool waiting = (workspacePending || starting) && requestedAccessory == WorkspaceAccessory::none && requestedWorkspace == page;
         const auto caption = waiting ? name + juce::String::fromUTF8("…") : name;
         if (button.getButtonText() != caption) button.setButtonText(caption);
-        button.setToggleState(starting ? waiting : workspace == page, juce::dontSendNotification);
+        button.setToggleState(starting ? waiting : !devicePage && !deviceReview && workspace == page, juce::dontSendNotification);
     };
     static const auto systemName = juce::String::fromUTF8("系统输出"), nodesName = juce::String::fromUTF8("高级接线"),
         rackName = juce::String::fromUTF8("效果架");
     const bool backToSystem = inspectionBackOnSystemTab();
     const bool fromSystem = liveEditorPanel && editorDestination == EditorDestination::system
         && inspection == Inspection::none;
-    refreshTab(workspaceSystem, Workspace::system, fromSystem ? juce::String::fromUTF8("返回系统输出")
+    const bool connectionHome = backToSystem && inspection == Inspection::wiring && systemWiring && systemWiring->canFoldConnection();
+    refreshTab(workspaceSystem, Workspace::system, deviceReview ? juce::String::fromUTF8("返回设置")
+        : (listening || connectionHome || devicePage) ? juce::String::fromUTF8("返回主页")
+        : fromSystem ? juce::String::fromUTF8("返回系统输出")
         : backToSystem ? inspectionReturnCaption() : systemName);
     refreshTab(workspaceNodes, Workspace::nodes, nodesName);
     refreshTab(workspaceMixer, Workspace::mixer, rackName);
@@ -33476,7 +34482,12 @@ void SystemControlView::layoutWorkspaceHeader()
         && (!(display.editSingleLiveEffect || display.chooseLiveEffect) || programmeEditorsReady()));
     const auto state = ownsAuthoring() ? juce::String::fromUTF8(authoringForRunning ? "机柜已保留 · 旧图仍在处理；切页保留调音。" : "机柜已保留 · 系统页应用后可开机；切页保留调音。")
         : juce::String::fromUTF8(audioRunning() ? "当前运行的机柜；导航不改变声音。" : "已停止；效果架和接线可直接打开草稿。");
-    workspaceSystem.setTooltip(fromSystem ? juce::String::fromUTF8("返回系统输出，声音继续处理。Esc 或 Ctrl+1")
+    workspaceSystem.setTooltip(deviceReview ? juce::String::fromUTF8("返回设备与缓冲设置。Esc 或 Ctrl+1")
+        : devicePage ? juce::String::fromUTF8("关闭设置并返回主页。Ctrl+1")
+        : connectionHome ? juce::String::fromUTF8("返回主页，不切换播放设备。Esc 或 Ctrl+1")
+        : listening ? juce::String::fromUTF8(draft
+        ? "回到主页，保留未保存的调节。Ctrl+1" : "回到主页，声音继续处理。Ctrl+1")
+        : fromSystem ? juce::String::fromUTF8("返回系统输出，声音继续处理。Esc 或 Ctrl+1")
         : backToSystem ? inspectionReturn.getTooltip() + " Ctrl+1" : state + " Ctrl+1");
     const auto keyboardHint = juce::String::fromUTF8(" · F6 进入机柜的键盘控制");
     workspaceNodes.setTooltip(state + " Ctrl+2" + keyboardHint);
@@ -33491,11 +34502,18 @@ void SystemControlView::layoutWorkspaceHeader()
     {
         // Keep the same verified monitor readout visible while editing the
         // cabinet; placing machines does not imply that audio is running.
-        liveAuditionStatus.setBounds(390, 26, juce::jmax(1, getWidth() - 710), 32);
+        if (listening)
+        {
+            const auto left = (rackToolsOpen ? header.nodes : header.system).getRight() + 16;
+            const auto right = (rackToolsOpen ? header.measure.getX() : header.tutorial.getX() - 124) - 16;
+            liveAuditionStatus.setBounds(left, 26, juce::jmax(1, right - left), 32);
+        }
+        else liveAuditionStatus.setBounds(390, 26, juce::jmax(1, getWidth() - 710), 32);
         liveAuditionStatus.setVisible(true);
     }
     layoutFirstStartGuidance();
-    if (workspace == Workspace::system && !draft && !mixerOpen
+    layoutListeningFront(preset);
+    if (!compact && workspace == Workspace::system && !draft && !mixerOpen
         && inspection == Inspection::none && !advancedSettingsOpen)
     {
         const auto cabinet = listeningCabinetLayout(getWidth(), getHeight());
@@ -33656,6 +34674,48 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
         InstalledIngresses pair;
         pair.entries.push_back({endpoints[2], L"test-cable", endpoints[0], InstalledIngressKind::vbCable});
         {
+            auto owner = std::unique_ptr<SystemControlView>(new SystemControlView(false, false, false, {}, manualCatalog));
+            auto& desk = *owner;
+            desk.stopTimer(); desk.setSize(844, 636);
+            desk.stateRoot = evidence.getChildFile("inline-settings");
+            desk.preferencesFile = desk.stateRoot.getChildFile("settings.json");
+            const auto fresh = desk.prepareFirstConnection();
+            desk.adoptEndpointCatalog(endpoints, S_OK);
+            desk.defaultOutputs = shortcut.defaultOutputs;
+            desk.defaultRolesPending = false;
+            desk.recordInstalledIngresses(pair);
+            desk.sharedInputQuery = [](const std::wstring&, EndpointFlow, bool)
+            {
+                InputOptions option; option.supported = true; option.sampleRate = 48000; option.channels = 2; return option;
+            };
+            desk.setListeningFace(ListeningFace::compact);
+            desk.showSoundSettings(true);
+            const auto available = [&] { return desk.installedIngressOriginReady(InstalledIngressOrigin::settingsInput); };
+            const auto menu = [&] { return desk.installedIngressSelection(pair.entries, InstalledIngressOrigin::settingsInput, false, endpoints); };
+            const auto direct = [&] { return !desk.takeoverRequested && !desk.ownsRoute() && !desk.defaultLease.active()
+                && desk.inspection == Inspection::none && !desk.preparedSystemWiring; };
+            check("device settings expose both real selectors before the first connection even in a narrow window",
+                  fresh && available() && direct() && desk.output.isVisible() && desk.output.isEnabled()
+                  && !desk.source.getBounds().intersects(desk.output.getBounds())
+                  && !desk.output.getBounds().intersects(desk.refresh.getBounds())
+                  && desk.bufferDetails.isVisible() && desk.settingsApplication.getRight() + 8 <= desk.bufferDetails.getX()
+                  && desk.screenshot(evidence.getChildFile("first-settings-inline-844.png")).isEmpty());
+            const auto applicationKey = desk.settingsApplication.getBounds();
+            auto later = menu();
+            desk.settingsProcessing.onClick();
+            const bool left = !desk.source.isVisible() && !desk.output.isVisible() && !available()
+                && desk.settingsApplication.getBounds() == applicationKey
+                && desk.screenshot(evidence.getChildFile("first-settings-processing-844.png")).isEmpty();
+            desk.settingsDevices.onClick();
+            later(2);
+            check("a device menu from an earlier tab cannot select an input after returning to that tab",
+                  left && available() && direct() && !desk.source.getSelectedId() && !desk.output.getSelectedId());
+            menu()(2);
+            check("the in-place cable choice keeps the playback and receive pins paired on the same page",
+                  desk.dailySettings() && direct() && desk.wiringPlaybackTarget == "guidance-playback"
+                  && desk.configuration()["sourceId"].toString() == "guidance-capture" && !desk.output.getSelectedId());
+        }
+        {
             auto selectionOwner = std::unique_ptr<SystemControlView>(new SystemControlView(false, false, false, {}, manualCatalog));
             auto& choosing = *selectionOwner;
             choosing.stopTimer(); choosing.setSize(1040, 636);
@@ -33718,6 +34778,19 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
                 player.onClick = playerAction;
                 check("focus previews only the player destination and a cancelled keyboard press cannot start either path",
                     playerFocus && restored && playerPresses == 0 && !choosing.installedIngressScan && !choosing.ownsRoute());
+            panel.setInputVolumeAlert(juce::String::fromUTF8("入口已静音"), "Virtual playback", true);
+            panel.showNextControlCue(true);
+            const bool redirected = panel.inputVolumeAlert.hasKeyboardFocus(false)
+                && panel.nextControlCueBounds() == panel.inputVolumeAlert.getBounds().expanded(3);
+            panel.setInputVolumeAlert({}, {}, false);
+            panel.showNextControlCue(true);
+            panel.choosePreset.grabKeyboardFocus();
+            panel.setInputVolumeAlert(juce::String::fromUTF8("入口已静音"), "Virtual playback", true);
+            panel.showNextControlCue(true);
+            check("a late mute reading redirects the Windows start key without stealing focus from another control",
+                redirected && panel.choosePreset.hasKeyboardFocus(false) && !choosing.installedIngressScan && !choosing.ownsRoute());
+            panel.setInputVolumeAlert({}, {}, false);
+            panel.showNextControlCue(true);
                 choosing.setVisible(false); choosing.removeFromDesktop();
             }
             const auto slots = [&]
@@ -33790,14 +34863,20 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
                 && choosing.monitorGain.isVisible() && choosing.monitorMute.isVisible()
                 && choosing.monitorGain.getBounds() == master && choosing.monitorMute.getBounds() == mute);
             bool compactTargets = true;
-            for (auto size : {juce::Point<int>{1040, 667}, {1040, 668}, {1040, 720}, {1280, 900}})
+            for (auto size : {juce::Point<int>{844, 620}, {900, 636}, {931, 668}, {932, 668}, {1040, 667}, {1040, 668}, {1040, 720}, {1280, 900}})
             {
                 choosing.setSize(size.x, size.y);
                 const auto level = wiringMonitorLayout(panel.getBounds(), size.y);
                 compactTargets = compactTargets && panel.usesSelectedConnectionLayout()
                     && choosing.monitorGain.isVisible() && choosing.monitorMute.isVisible()
                     && level.plate.contains(choosing.monitorGain.getBounds()) && level.plate.contains(choosing.monitorMute.getBounds())
+                    && level.plate.contains(level.recess) && level.plate.contains(choosing.monitorNumber.getBounds())
+                    && !panel.chain.isVisible() && panel.input.getRight() < panel.choosePreset.getX()
+                    && panel.choosePreset.getRight() < panel.physical.getX()
+                    && !panel.connectAndListen.getBounds().intersects(panel.status.getBounds())
+                    && (size.x != 844 || choosing.screenshot(evidence.getChildFile("chosen-endpoints-844.png")).isEmpty())
                     && !level.plate.intersects(panel.getBounds()) && !level.plate.intersects(choosing.feedback.getBounds())
+                    && panel.outputMode.getX() >= 44 + 108
                     && !panel.outputMode.getBounds().intersects(panel.stopPlaybackPolicy.getBounds())
                     && panel.getComponentAt(panel.selectOnly.getBounds().getCentre()) == &panel;
             }
@@ -33920,6 +34999,199 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
             offersChoice && openedChoices && juce::JSON::toString(shortcut.preferences()) == unconfigured
             && !shortcut.source.getSelectedId() && !shortcut.preparedSystemWiring && !shortcut.ownsRoute());
         {
+            {
+                auto standard = ambiguous;
+                standard.entries.front().playback.name = L"CABLE Input (VB-Audio Virtual Cable)";
+                std::reverse(standard.entries.begin(), standard.entries.end());
+                auto& key = entryPanel.previewCable;
+                const bool noNameGuess = !key.isVisible();
+                {
+                    auto firstOwner = std::unique_ptr<SystemControlView>(new SystemControlView(false, false, false, {}, manualCatalog));
+                    auto& home = *firstOwner;
+                    home.stopTimer(); home.setSize(1040, 720);
+                    home.stateRoot = evidence.getChildFile("new-home-preview");
+                    home.preferencesFile = home.stateRoot.getChildFile("settings.json");
+                    const bool freshSetup = home.prepareFirstConnection();
+                    home.adoptEndpointCatalog(endpoints, S_OK);
+                    home.defaultOutputs[0] = home.defaultOutputs[1] = {L"guidance-dac", 0, true};
+                    home.defaultRolesPending = false;
+                    home.recordInstalledIngresses(standard);
+                    home.updateControls();
+                    const auto before = juce::JSON::toString(home.preferences());
+                    const auto button = home.start.getBounds();
+                    home.start.onClick();
+                    home.start.onClick();
+                    auto* panel = home.systemWiring.get();
+                    check("first setup opens an available, unbound cable preview without an extra press or a second-click start",
+                        freshSetup && panel && panel->previewInput && panel->connectAndListen.isVisible()
+                        && panel->input.isEnabled() && !panel->previewCable.isVisible()
+                        && home.offeredIngress.receiver == "guidance-capture" && home.offeredIngressOutput == "guidance-dac"
+                        && !button.intersects(home.getLocalArea(panel, panel->connectAndListen.getBounds()))
+                        && !button.intersects(home.getLocalArea(panel, panel->playerOnly.getBounds()))
+                        && !home.source.getSelectedId() && !home.output.getSelectedId() && !home.installedIngressScan
+                        && !home.preparedSystemWiring && !home.wiringPreparationJob && !home.takeoverRequested
+                        && !home.defaultLease.active() && !home.ownsRoute() && !home.preferencesFile.exists()
+                        && juce::JSON::toString(home.preferences()) == before);
+                    home.hideInspection();
+                    home.setListeningFace(ListeningFace::compact);
+                    const auto compactPower = home.start.getBounds();
+                    const auto deviceFace = home.frontDevice.getBounds();
+                    home.frontDevice.onClick();
+                    home.frontDevice.onClick();
+                    check("reviewing the Windows device by name can only show the connection, even on double activation",
+                        home.inspection == Inspection::wiring && !home.frontDevice.isVisible()
+                        && home.systemWiring && home.systemWiring->foldedConnection()
+                        && !home.source.getSelectedId() && !home.output.getSelectedId()
+                        && !home.ownsRoute() && !home.defaultLease.active() && !home.takeoverRequested
+                        && !home.preferencesFile.exists() && juce::JSON::toString(home.preferences()) == before
+                        && !deviceFace.intersects(home.getLocalArea(home.systemWiring.get(), home.systemWiring->connectAndListen.getBounds())));
+                    home.hideInspection(); home.updateControls();
+                    home.start.onClick();
+                    home.start.onClick();
+                    const auto unchanged = [&]
+                    {
+                        return !home.takeoverRequested && !home.defaultLease.active() && !home.preparedSystemWiring
+                            && !home.installedIngressScan && !home.wiringPreparationJob && !home.ownsRoute()
+                            && !home.preferencesFile.exists() && juce::JSON::toString(home.preferences()) == before;
+                    };
+                    const auto review = [&]
+                    {
+                        return panel && panel->foldedConnection() && panel->connectAndListen.isVisible()
+                            && panel->physical.isVisible() && !panel->input.isVisible() && panel->status.isVisible()
+                            && panel->connectionEntry.isVisible() && panel->connectionEntry.getText().contains("Virtual playback")
+                            && panel->connectAndListen.getButtonText() == juce::String::fromUTF8("连接系统声音")
+                            && panel->stopPlaybackPolicy.isVisible() && !panel->playerOnly.isVisible()
+                            && panel->stopPlaybackPolicy.keep.isVisible() && panel->stopPlaybackPolicy.restore.isVisible()
+                            && !panel->stopPlaybackPolicy.menu.isVisible()
+                            && panel->stopPlaybackPolicy.restore.consequence.contains(juce::String::fromUTF8("可能更大"))
+                            && panel->stopPlaybackPolicy.keep.consequence.contains(juce::String::fromUTF8("可能无声"))
+                            && panel->stopPlaybackPolicy.restore.getHeight() >= 48
+                            && panel->stopPlaybackPolicy.restore.getWidth() >= 140
+                            && !panel->stopPlaybackPolicy.keep.getBounds().intersects(panel->stopPlaybackPolicy.restore.getBounds())
+                            && !compactPower.intersects(home.getLocalArea(panel, panel->stopPlaybackPolicy.getBounds()))
+                            && !panel->selectOnly.isVisible() && !panel->choosePreset.isVisible()
+                            && !panel->formatSettings.isVisible() && !home.workspaceNodes.isVisible()
+                            && !home.signalButton.isVisible() && home.faceToggle.isVisible()
+                            && !home.getLocalArea(panel, panel->connectAndListen.getBounds()).intersects(compactPower)
+                            && !panel->status.getBounds().intersects(panel->connectAndListen.getBounds())
+                            && panel->physical.getWidth() > panel->connectionEntry.getWidth()
+                            && panel->physical.getBottom() < panel->connectionEntry.getY()
+                            && panel->connectionEntry.getRight() < panel->stopPlaybackPolicy.getX()
+                            && panel->stopPlaybackPolicy.getBottom() < panel->status.getY()
+                            && !compactPower.intersects(home.getLocalArea(panel, panel->speakerCheck.getBounds()));
+                    };
+                    const bool compactShot = home.screenshot(evidence.getChildFile("daily-connection.png")).isEmpty()
+        && panel && panel->stopPlaybackPolicy.getText().contains(juce::String::fromUTF8("保留虚拟设备"))
+        && panel->status.getText().contains(juce::String::fromUTF8("可能无声"));
+                    check("compact connection asks only for the listening device and preserves the Windows entry, stop policy and level",
+                        review() && unchanged() && compactShot);
+                    bool rounded = true;
+                    for (const auto size : {juce::Point<int>(844, 600), {844, 588}, {1170, 750}, {1366, 768}, {1600, 900}, {1920, 1080}, {1040, 720}})
+                    {
+                        home.setSize(size.x, size.y);
+                        const auto face = home.start.getBounds();
+                        if (size.y == 600)
+                            rounded &= home.screenshot(evidence.getChildFile("daily-connection-844.png")).isEmpty();
+                        const auto level = wiringMonitorLayout(panel->getBounds(), size.y);
+                        rounded &= review() && unchanged() && home.monitorGain.isVisible() && home.monitorMute.isVisible()
+                            && home.monitorNumber.isVisible() && home.monitorLouder.isVisible() && home.monitorQuieter.isVisible()
+                            && !level.plate.intersects(panel->getBounds()) && !level.plate.intersects(home.feedback.getBounds())
+                            && level.plate.contains(level.mute) && level.recess.contains(level.gain) && level.recess.contains(level.number)
+                            && level.recess.contains(level.louder) && level.recess.contains(level.quieter)
+                            && !level.gain.intersects(level.number) && !level.gain.intersects(level.quieter)
+                            && !level.gain.intersects(level.louder) && !level.mute.intersects(level.recess)
+                            && !face.intersects(home.getLocalArea(panel, panel->connectAndListen.getBounds()))
+                            && panel->getLocalBounds().contains(panel->physical.getBounds())
+                            && panel->getLocalBounds().contains(panel->connectionEntry.getBounds())
+                            && panel->getLocalBounds().contains(panel->stopPlaybackPolicy.getBounds());
+                    }
+                    check("the connection review keeps its original unbound pair at seven sizes with both stop consequences and master visible", rounded);
+                    if (home.faceToggle.isVisible()) home.faceToggle.onClick();
+                    const bool showAll = panel && !panel->foldedConnection() && panel->playerOnly.isVisible()
+                        && panel->input.isVisible() && panel->input.isEnabled() && !panel->connectionEntry.isVisible()
+                        && panel->stopPlaybackPolicy.menu.isVisible() && !panel->stopPlaybackPolicy.keep.isVisible()
+                        && !panel->stopPlaybackPolicy.restore.isVisible() && panel->stopPlaybackPolicy.getSelectedId() == 2
+                        && panel->connectAndListen.getButtonText() == juce::String::fromUTF8("接通 Windows 并监听")
+                        && panel->selectOnly.isVisible() && panel->choosePreset.isVisible()
+                        && panel->formatSettings.isVisible() && unchanged();
+                    if (home.faceToggle.isVisible()) home.faceToggle.onClick();
+                    check("connection options expand and fold without binding devices or losing the preview",
+                        showAll && review() && unchanged() && panel->previewInput && home.offeredIngressOutput == "guidance-dac");
+                    if (panel && panel->foldedConnection())
+                    {
+                        auto& stop = panel->stopPlaybackPolicy;
+                        const auto noTransport = [&]
+                        {
+                            return !home.preparedSystemWiring && !home.takeoverRequested && !home.defaultLease.active()
+                                && !home.ownsRoute() && !home.source.getSelectedId() && !home.output.getSelectedId()
+                                && !home.wiringPreparationJob && panel->connectAndListen.isVisible();
+                        };
+                        const juce::ScopedValueSetter<juce::File> save(home.preferencesFile,
+                            evidence.getChildFile("review-stop-choice.json"));
+                        const bool initial = stop.keep.getToggleState() && !stop.restore.getToggleState();
+                        stop.restore.setToggleState(true, juce::sendNotificationSync);
+                        const bool back = noTransport() && !home.holdDirectOutput && stop.getSelectedId() == 1
+                            && !stop.keep.getToggleState() && stop.restore.getToggleState()
+                            && panel->status.getText().contains(juce::String::fromUTF8("音量可能更大"))
+                            && home.screenshot(evidence.getChildFile("daily-connection-restore.png")).isEmpty();
+                        home.faceToggle.onClick();
+                        const bool mirrored = stop.menu.isVisible() && stop.getSelectedId() == 1 && noTransport();
+                        home.faceToggle.onClick();
+                        stop.keep.setToggleState(true, juce::sendNotificationSync);
+                        check("the stop destination keys and full menu agree without starting playback or switching any device",
+                            initial && back && mirrored && noTransport() && home.holdDirectOutput && stop.getSelectedId() == 2
+                            && stop.keep.getToggleState() && !stop.restore.getToggleState()
+                            && panel->status.getText().contains(juce::String::fromUTF8("可能无声")));
+                    }
+                    home.hideInspection();
+                    home.setListeningFace(ListeningFace::instrument);
+                    home.deskManualPair.onClick();
+                    const bool manual = home.deviceChoice == DeviceChoice::manual;
+                    home.start.onClick();
+                    check("manual first setup leaves the recommendation optional",
+                        manual && panel && !panel->previewInput && panel->previewCable.isVisible()
+                        && !panel->connectAndListen.isVisible() && !home.installedIngressScan
+                        && !home.ownsRoute() && !home.preferencesFile.exists() && juce::JSON::toString(home.preferences()) == before);
+                }
+                shortcut.recordInstalledIngresses(standard);
+                shortcut.updateControls();
+                const auto button = key.getBounds();
+                const bool offered = key.isVisible() && key.isEnabled() && !entryPanel.stopPlaybackPolicy.isVisible()
+                    && entryPanel.input.isEnabled() && entryPanel.nextControlCueBounds() == button.expanded(3)
+                    && entryPanel.status.getText().contains("VB-CABLE") && !button.intersects(entryPanel.status.getBounds())
+                    && shortcut.screenshot(evidence.getChildFile("preview-cable-option.png")).isEmpty();
+                shortcut.defaultOutputs[1] = {L"other-entry", 0, true};
+                key.onClick();
+                const bool rejectedSwitch = !entryPanel.previewInput && !key.isVisible();
+                shortcut.defaultOutputs[1] = shortcut.defaultOutputs[0];
+                auto duplicate = standard;
+                duplicate.entries.push_back(standard.entries.back());
+                shortcut.recordInstalledIngresses(duplicate);
+                shortcut.updateControls();
+                key.onClick();
+                check("only one verified standard cable on a stable output offers a shortcut, never a name or a stale choice",
+                    noNameGuess && offered && rejectedSwitch && !key.isVisible() && !entryPanel.previewInput
+                    && entryPanel.input.isEnabled() && !shortcut.takeoverRequested && !shortcut.ownsRoute());
+                shortcut.recordInstalledIngresses(standard);
+                shortcut.updateControls();
+                ++shortcut.systemOutputBindingRevision;
+                key.onClick();
+                check("an invalidated cable preview press does not follow an endpoint revision",
+                    !entryPanel.previewInput && key.isVisible() && !shortcut.installedIngressScan && !shortcut.ownsRoute());
+                key.onClick();
+                key.onClick();
+                check("the suggested cable previews the verified pair without binding, saving or leaving either start key under the pointer",
+                    !key.isVisible() && entryPanel.previewInput && shortcut.offeredIngress.playback == "guidance-playback"
+                    && shortcut.offeredIngress.receiver == "guidance-capture" && shortcut.offeredIngressOutput == "guidance-dac"
+                    && entryPanel.connectAndListen.isVisible() && entryPanel.stopPlaybackPolicy.isVisible()
+                    && !button.intersects(entryPanel.connectAndListen.getBounds()) && !button.intersects(entryPanel.playerOnly.getBounds())
+                    && !shortcut.source.getSelectedId() && !shortcut.output.getSelectedId() && !shortcut.preparedSystemWiring
+                    && !shortcut.installedIngressScan && !shortcut.takeoverRequested && !shortcut.ownsRoute()
+                    && juce::JSON::toString(shortcut.preferences()) == unconfigured);
+                entryPanel.previewInput.reset();
+                shortcut.recordInstalledIngresses(ambiguous);
+                shortcut.updateControls();
+            }
             const auto menu = [&] { return shortcut.installedIngressSelection(ambiguous.entries,
                 InstalledIngressOrigin::wiring, false, endpoints); };
             auto stale = menu();
@@ -33999,12 +35271,17 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
                 && shortcut.wiringVolumeTarget() == "guidance-playback");
             const auto before = panel.input.getBounds();
             panel.setInputVolumeAlert(juce::String::fromUTF8("入口音量 0%"), "Virtual playback", true);
+            panel.showNextControlCue(true);
             check("a zero Windows level adds a mixer action above the input without moving the selector or hiding the connection",
                 panel.inputVolumeAlert.isVisible() && panel.inputVolumeAlert.getBottom() < before.getY()
+                && panel.nextControlCueBounds() == panel.inputVolumeAlert.getBounds().expanded(3)
                 && panel.inputVolumeAlert.getTooltip().contains("Virtual playback") && panel.input.getBounds() == before
                 && panel.connectAndListen.isVisible() && !shortcut.ownsRoute()
                 && shortcut.screenshot(evidence.getChildFile("zero-input-volume.png")).isEmpty());
             panel.setInputVolumeAlert({}, {}, false);
+            panel.showNextControlCue(true);
+            check("connection gets its cue back when the Windows input is audible",
+                panel.nextControlCueBounds() == panel.connectAndListen.getBounds().expanded(3) && !shortcut.ownsRoute());
             const auto action = panel.connectAndListen.getBounds();
             const auto beforePolicy = shortcut.holdDirectOutput;
             shortcut.installedIngressQuery = [pair] { return pair; };
@@ -34901,6 +36178,73 @@ juce::var SystemControlView::firstStartGuidanceChecks(const juce::File& evidence
                 && view.outputActivity.getText().contains(expected)
                 && view.outputActivity.getTooltip().contains(juce::String::fromUTF8("当前输出 · Actual headphones"))
                 && view.screenshot(evidence.getChildFile("first-start-output-signal.png")).isEmpty());
+        {
+            const juce::ScopedValueSetter<ListeningFace> compact(view.listeningFace, ListeningFace::compact);
+            publishRateFrame();
+            // Run the complete control projection, exactly as the desktop
+            // does after a worker reply. A partial projection can retain the
+            // pre-start power label or the saved (stopped) inventory.
+            view.resized();
+            // Seed, then advance a rendered-frame counter. updateControls
+            // re-evaluates telemetry rather than accepting a painted flag.
+            status->setProperty("renderEncodedSignalFrames", juce::int64(0));
+            ++view.observed.statusRevision;
+            view.updateInputSignal(GetTickCount64());
+            status->setProperty("renderEncodedSignalFrames", juce::int64(441));
+            ++view.observed.statusRevision;
+            view.updateControls();
+            check("daily playback displays the confirmed DAC and signal",
+                view.screenshot(evidence.getChildFile("daily-active.png")).isEmpty()
+                && view.frontDevice.isVisible() && view.frontDevice.getButtonText() == "Actual headphones"
+                && view.frontStatus.getText().contains(juce::String::fromUTF8("检测到输出信号")));
+            check("daily playback keeps Stop available and hides the redundant audition readout",
+                !view.liveAuditionStatus.isVisible() && view.monitorReference.isVisible()
+                && view.start.isVisible() && view.start.isEnabled()
+                && !bool(view.start.getProperties()["auraLegendOnLight"])
+                && bool(view.monitorMute.getProperties()["auraLegendOnLight"])
+                && view.start.getButtonText() == juce::String::fromUTF8("停止处理"));
+            check("daily playback shows the active inventory, not the stopped preset",
+                view.programmeReadout.data().source == ProgrammeReadout::Source::live);
+            const auto liveBefore = juce::JSON::toString(view.preferences());
+            const auto workerBefore = view.observed.processId;
+            view.settingsSection = SettingsSection::application;
+            view.frontDevice.onClick();
+            view.frontDevice.onClick();
+            const auto deviceNote = outputDeviceNote(true, view.observed.routeStatus, 0, 1);
+            check("exclusive playback with incomplete buffer readings never inherits the shared setup hint",
+                deviceNote.contains(juce::String::fromUTF8("独占")) && deviceNote.contains(juce::String::fromUTF8("待确认"))
+                && !deviceNote.contains(juce::String::fromUTF8("共享"))
+                && outputDeviceNote(true, juce::var(), 0, 1) == juce::String::fromUTF8("输出格式待确认"));
+            const bool deviceOpened = view.dailySettings() && view.settingsSection == SettingsSection::devices
+                && !view.source.isVisible() && !view.installedIngressOriginReady(InstalledIngressOrigin::settingsInput)
+                && !view.frontDevice.isVisible() && !view.signalButton.isVisible() && !view.workspaceNodes.isVisible()
+                && view.workspaceSystem.isVisible() && view.workspaceSystem.getButtonText() == juce::String::fromUTF8("返回主页")
+                && view.start.isVisible() && view.start.isEnabled() && view.audioRunning()
+                && view.outputModeDisplay.isVisible() && view.outputRateDisplay.isVisible()
+                && !view.inputModeDisplay.isVisible() && !view.inputQueueDisplay.isVisible()
+                && view.screenshot(evidence.getChildFile("daily-live-device.png")).isEmpty();
+            const auto disclosure = view.bufferDetails.getBounds();
+            if (deviceOpened) view.bufferDetails.onClick();
+            const bool detailed = view.inputModeDisplay.isVisible() && view.inputQueueDisplay.isVisible()
+                && view.listeningSetup.isVisible() && disclosure == view.bufferDetails.getBounds()
+                && !view.bufferDetails.getBounds().intersects(view.listeningSetup.getBounds());
+            if (deviceOpened) view.bufferDetails.onClick();
+            check("live input format and queue can be inspected in place while the output remains unchanged",
+                deviceOpened && detailed && !view.inputModeDisplay.isVisible() && !view.inputQueueDisplay.isVisible()
+                && view.outputModeDisplay.isVisible() && view.outputPeriodDisplay.isVisible() && view.audioRunning());
+            if (view.advancedSettingsOpen) view.workspaceSystem.onClick();
+            check("a live device opens its settings and goes straight back without changing processing",
+                deviceOpened && view.simpleListening() && view.frontDevice.isVisible() && view.audioRunning()
+                && view.frontDevice.getButtonText() == "Actual headphones" && view.observed.processId == workerBefore
+                && juce::JSON::toString(view.preferences()) == liveBefore);
+            publishRateFrame();
+            status->setProperty("outputId", "disconnected-dac");
+            view.updateControls();
+            check("daily playback never substitutes a selected device for a missing active DAC",
+                view.frontDevice.getButtonText() == juce::String::fromUTF8("输出设备待确认"));
+            status->removeProperty("renderEncodedSignalFrames");
+        }
+        view.resized();
         }
         publishRateFrame();
         status->removeProperty("outputId");
@@ -38011,6 +39355,7 @@ juce::var SystemControlView::navigationChecks(const juce::File& evidence)
         int visibilityChanges = 0, geometryChanges = 0;
         void componentVisibilityChanged(juce::Component&) override { ++visibilityChanges; }
         void componentMovedOrResized(juce::Component&, bool, bool) override { ++geometryChanges; }
+        void componentEnablementChanged(juce::Component&) override { ++visibilityChanges; }
     } inspectionNavigation;
     const auto stableInspectionNavigation = [&](Inspection expected)
     {
@@ -38027,7 +39372,10 @@ juce::var SystemControlView::navigationChecks(const juce::File& evidence)
         const auto buttons = {&view.workspaceSystem, &view.workspaceMixer, &view.workspaceNodes,
             &view.signalButton, &view.soundSettings, &view.setupButton, &view.inspectionReturn};
         for (auto* button : buttons) button->addComponentListener(&inspectionNavigation);
+        std::array<juce::Component*, 3> readouts{&view.monitorMatchStatus, &view.startupReserve, &view.clockTracking};
+        for (auto* c : readouts) c->addComponentListener(&inspectionNavigation);
         for (int i = 0; i < 30; ++i) view.updateControls(true);
+        for (auto* c : readouts) c->removeComponentListener(&inspectionNavigation);
         view.resized();
         for (auto* button : buttons) button->removeComponentListener(&inspectionNavigation);
         return headerVisible() && backReachable()
@@ -38355,10 +39703,58 @@ juce::var SystemControlView::navigationChecks(const juce::File& evidence)
             && nav.liveMachineChoices[1].lane == 0 && nav.liveMachineChoices[1].slot == 0);
         check("edge-only navigation changes invalidate the view cache without a command", nav.liveMachineProjectionKey != channelNavigationKey
             && !nav.controls.pendingCount() && nav.liveEditorCaption == "Old confirmed title");
-        const auto directOrder = programmeChain(nav.mixerTargetTopology);
+        {
+            const auto previousFace = nav.listeningFace;
+            const auto previousTools = nav.rackToolsOpen;
+            const bool previousView = nav.mixer->isMixerView();
+            nav.listeningFace = ListeningFace::compact;
+            nav.rackToolsOpen = false;
+            nav.mixer->setMixerView(true);
+            nav.layoutLiveMixer();
+            const auto locations = [&]
+            {
+                return std::array{nav.liveEffectKeys.getBounds(), nav.liveMachineChoice.getBounds(),
+                                  nav.editorReturn.getBounds(), nav.editorBypass.getBounds()};
+            };
+            const auto fixed = locations();
+            const auto confirmed = [&](int lane, bool off)
+            {
+                auto& state = packet->state;
+                state.lanes[lane].slots[0].flags = off ? 3u : 2u;
+                ++state.revision;
+                control::push(server.data->replies, *packet); nav.controls.poll();
+                nav.refreshLiveMachineChoice(); nav.layoutLiveMixer();
+                auto* first = nav.liveEffectKeys.findChildWithID("effect-order-01");
+                const auto& selected = nav.liveMachineChoice;
+                return first && first->isVisible() && nav.liveEffectKeys.isVisible() && !nav.liveMachinePrevious.isVisible()
+                    && !nav.liveMachineNext.isVisible() && selected.isVisible() && fixed == locations()
+                    && bool(selected.getProperties()["auraEffectKeyOff"]) == bool(state.lanes[0].slots[0].flags & 1u)
+                    && first->getTitle().contains(juce::String::fromUTF8("已关闭")) == bool(state.lanes[1].slots[0].flags & 1u)
+                    && nav.liveMachineChoices.size() == 2 && nav.liveMachineCurrentItemId == nav.liveMachineChoices[1].itemId
+                    && nav.liveMachineChoices[1].endpoint == "machine-a" && nav.liveMachineChoices[0].endpoint == "machine-b"
+                    && !nav.controls.pendingCount();
+            };
+            const bool selectedOff = confirmed(0, true);
+            const bool bothOff = confirmed(1, true);
+            const bool neighbourOff = confirmed(0, false);
+            const bool restored = confirmed(1, false);
+            check("confirmed live bypass preserves both named inserts and the current editor in place",
+                selectedOff && bothOff && neighbourOff && restored);
+            nav.listeningFace = previousFace;
+            nav.rackToolsOpen = previousTools;
+            nav.mixer->setMixerView(previousView);
+            nav.layoutLiveMixer();
+        }
+        const auto directLayout = programmeStripLayout(nav.mixerTargetTopology);
+        const auto chain = [](const std::vector<ProgrammeStrip>& strips)
+        {
+            return strips.size() == 1 && strips.front().orderedOutput
+                ? strips.front().slots : std::vector<ProgrammeReadout::Target>{};
+        };
+        const auto directOrder = chain(directLayout);
         auto ordered = liveProgrammeData(nav.controls.snapshot(), true);
         applyProgrammeNames(ordered, nav.controls.snapshot(), nav.mixerTargetTopology);
-        orderProgrammeRow(ordered, directOrder);
+        orderProgrammeRows(ordered, nav.controls.snapshot(), directLayout);
         ordered.effectEpoch = 7; ordered.appendAtOutput = true;
         ProgrammeReadout orderedScreen;
         orderedScreen.setSize(760, 92);
@@ -38376,16 +39772,105 @@ juce::var SystemControlView::navigationChecks(const juce::File& evidence)
             && audibleFirst->getRight() == firstPower->getX() && firstPower->getRight() < audibleLast->getX()
             && audibleFirst->getTitle().contains("/ 01") && audibleLast->getTitle().contains("/ 02")
             && orderedScreen.getText().contains("01 Same machine") && orderedScreen.getText().contains("02 Same machine"));
+        {
+            auto measured = std::make_unique<control::Snapshot>(nav.controls.snapshot());
+            measured->lanes[0].slots[0].latency = 1920;
+            measured->lanes[1].slots[0].latency = 96;
+            const auto delays = programmeDelays(ordered, *measured, 96000);
+            check("the latency list follows reversed OUTPUT slots and opens the correct duplicate by its original address",
+                  delays.size() == 2 && delays[0].target == ProgrammeReadout::Target{0, 0}
+                  && delays[0].label.contains("20.00 ms") && delays[0].label.endsWith("/ 02")
+                  && delays[1].target == ProgrammeReadout::Target{1, 0}
+                  && delays[1].label.contains("1.00 ms") && delays[1].label.endsWith("/ 01"));
+            auto duplicate = ordered;
+            if (duplicate.rows.size() == 1 && duplicate.rows.front().machines.size() == 2)
+                duplicate.rows.front().machines[1].liveSlot = duplicate.rows.front().machines[0].liveSlot;
+            check("the latency menu declines a repeated address instead of attributing another effect's delay",
+                  programmeDelays(duplicate, *measured, 96000).empty());
+
+            auto cross = channelTopology;
+            for (auto& endpoint : cross.endpoints)
+            {
+                if (endpoint.id == "machine-a") endpoint.slot = 1;
+                if (endpoint.id == "machine-b") endpoint.lane = 0;
+                if (endpoint.id == "channel-a") endpoint.displayName = "Amber";
+                if (endpoint.id == "channel-b") endpoint.displayName = "Glass";
+            }
+            measured->lanes[0].slots[1] = measured->lanes[1].slots[0];
+            measured->lanes[0].slotCount = 2;
+            measured->lanes[1].slotCount = 0;
+            measured->lanes[1].flags = 1;
+            const auto projected = programmeStripLayout(cross);
+            auto grouped = liveProgrammeData(*measured, true);
+            applyProgrammeNames(grouped, *measured, cross);
+            orderProgrammeRows(grouped, *measured, projected);
+            grouped.effectEpoch = 8;
+            grouped.title = juce::String::fromUTF8("并联试听");
+            grouped.appendAtOutput = true;
+            ProgrammeReadout display;
+            display.setSize(760, 92);
+            display.update(grouped);
+            auto* amberName = display.findChildWithID("programme-effect-0-1");
+            auto* glass = display.findChildWithID("programme-effect-0-0");
+            auto* switchGlass = dynamic_cast<ProgrammeButton*>(display.findChildWithID("programme-power-0-0"));
+            const juce::Component::SafePointer<juce::Component> anchor(glass);
+            const juce::Component::SafePointer<ProgrammeButton> lamp(switchGlass);
+            const auto list = programmeDelays(grouped, *measured, 96000);
+            check("two live branches in one storage lane show the actual strip order, switches, mute and latency",
+                  grouped.rows.size() == 2 && !grouped.rows[0].muted && grouped.rows[1].muted
+                  && amberName && glass && switchGlass && amberName->getRight() < glass->getX()
+                  && amberName->getTitle().contains("Amber / 01") && glass->getTitle().contains("Glass / 01")
+                  && switchGlass->getTitle().contains("Glass / 01") && switchGlass->getToggleState()
+                  && glass->getTitle().contains(juce::String::fromUTF8("通道静音")) && list.size() == 2
+                  && list.front().label.endsWith("Glass / 01") && list.front().label.contains(juce::String::fromUTF8("[静音]"))
+                  && list.front().target == ProgrammeReadout::Target{0, 0}
+                  && list.back().label.endsWith("Amber / 01") && list.back().target == ProgrammeReadout::Target{0, 1});
+            auto viewOnly = liveProgrammeData(*measured, false);
+            orderProgrammeRows(viewOnly, *measured, projected);
+            const auto info = programmeDelays(viewOnly, *measured, 96000);
+            check("read-only timing shows both actual branches without authorizing an editor",
+                  info.size() == 2 && info.front().label.endsWith("Glass / 01") && info.front().target.lane < 0
+                  && info.back().target.lane < 0);
+            juce::Image sample(juce::Image::RGB, 760, 188, true);
+            {
+                juce::Graphics g(sample);
+                g.fillAll(juce::Colour(0xff100f0d));
+                display.paintEntireComponent(g, true);
+                g.setOrigin(0, 96);
+                display.setSize(554, 92);
+                display.paintEntireComponent(g, true);
+            }
+            auto shot = evidence.getChildFile("programme-live-branches.png").createOutputStream();
+            check("wide and compact live channel keys render", shot && juce::PNGImageFormat().writeImageToStream(sample, *shot));
+            bool auditioned = true;
+            for (const auto flag : {control::channelAuditionFlag, 2u})
+            {
+                measured->lanes[1].flags = flag;
+                grouped = liveProgrammeData(*measured, true);
+                applyProgrammeNames(grouped, *measured, cross);
+                orderProgrammeRows(grouped, *measured, projected);
+                grouped.effectEpoch = 8;
+                grouped.appendAtOutput = true;
+                display.update(grouped);
+                const auto soloRows = programmeDelays(grouped, *measured, 96000);
+                auditioned &= soloRows.size() == 2 && soloRows.front().label.contains(juce::String::fromUTF8("[独听]"))
+                    && anchor && lamp && lamp->getToggleState() && anchor->getTitle().contains(juce::String::fromUTF8("通道独听"))
+                    && !anchor->getTitle().contains(juce::String::fromUTF8("通道静音"))
+                    && lamp->getTitle().contains(juce::String::fromUTF8("通道独听"));
+            }
+            check("both live audition and saved solo replace mute without toggling the insert or replacing its key",
+                  auditioned && !nav.controls.pendingCount());
+        }
         auto partial = nav.mixerTargetTopology;
         partial.connections.back().destinationChannel = 0;
-        const bool unpaired = programmeChain(partial).empty();
+        const bool unpaired = chain(programmeStripLayout(partial)).empty();
         partial = nav.mixerTargetTopology;
         partial.connections.push_back({"machine-a",0,"channel-a",0,0});
-        const bool extraWire = programmeChain(partial).empty();
+        const bool extraWire = chain(programmeStripLayout(partial)).empty();
         partial = nav.mixerTargetTopology;
         for (auto& endpoint : partial.endpoints) if (endpoint.id == "machine-a") endpoint.offlineExcluded = true;
         check("stereo numbering never crosses a channel split, missing processor, mismatched pair or extra tap",
-              programmeChain(channelTopology).empty() && unpaired && extraWire && programmeChain(partial).empty());
+              chain(programmeStripLayout(channelTopology)).empty() && unpaired && extraWire && chain(programmeStripLayout(partial)).empty());
         packet->state.lanes[1].slots[0].flags |= 1u;
         ++packet->state.revision;
         control::push(server.data->replies, *packet); nav.controls.poll(); nav.refreshLiveMachineChoice();
@@ -38823,6 +40308,70 @@ juce::var SystemControlView::navigationChecks(const juce::File& evidence)
         named("unconfirmed chain clock leaves chain latency in output frames", nav.liveEditorLatency.getText()
             == juce::String::fromUTF8("此效果延迟 16.00 ms · 整链 1920 输出帧"));
         running->setProperty("workerPreparedRate", 48000);
+        if (mixerMode && child && nav.liveEditorAccepted)
+        {
+            const auto layout = nav.editorLayoutChoice();
+            const auto previousDestination = nav.editorDestination;
+            const auto publish = [&] {
+                ++packet->state.revision;
+                if (attached) { control::push(server.data->replies, *packet); nav.controls.poll(); }
+            };
+            publish();
+            nav.setEditorDestination(EditorDestination::system);
+            nav.setListeningFace(ListeningFace::compact);
+            const auto bay = nav.liveEditorBounds;
+            const auto toggle = nav.faceToggle.getBounds();
+            const auto sameInstrument = [&] {
+                return nav.liveEditorHost.get() == &host && nav.liveEditorAccepted && IsWindowVisible(child)
+                    && nav.liveEditorLane == 0 && nav.liveEditorSlot == 0 && !nav.controls.pendingCount()
+                    && nav.liveEditorBounds == bay && monitorContacts() == anchors;
+            };
+            const auto reachable = [&](juce::Component& key) {
+                const auto* at = nav.getComponentAt(key.getBounds().getCentre());
+                return key.isShowing() && at && (at == &key || key.isParentOf(at));
+            };
+            named("listening editor has one home and one rack key with no second rack below the editor",
+                nav.listeningEditor() && sameInstrument() && !nav.mixerViewport.isShowing()
+                && !nav.liveEditorDivider.isShowing() && !nav.workspaceMixer.isShowing()
+                && !nav.workspaceNodes.isShowing() && !nav.signalButton.isShowing() && !nav.soundSettings.isShowing()
+                && !nav.monitorMatch.isShowing() && !nav.liveEditorExpand.isShowing()
+                && nav.workspaceSystem.getButtonText() == juce::String::fromUTF8("返回主页")
+                && nav.editorReturn.getButtonText() == juce::String::fromUTF8("效果架")
+                && reachable(nav.editorReturn) && reachable(nav.workspaceSystem) && reachable(nav.liveMachineChoice)
+                && reachable(nav.faceToggle) && reachable(nav.setupButton) && reachable(nav.monitorMute) && reachable(nav.start));
+            const auto previousFocus = GetFocus();
+            SetFocus(child);
+            const bool keyboardInEffect = GetFocus() == child;
+            publish(); nav.updateControls();
+            named("the listening editor keeps the native keyboard focus through a telemetry refresh",
+                keyboardInEffect && GetFocus() == child && sameInstrument());
+            if (previousFocus && IsWindow(previousFocus)) SetFocus(previousFocus);
+            nav.faceToggle.onClick();
+            publish(); nav.updateControls();
+            named("live tools keep the exact child, monitoring and disclosure contacts",
+                sameInstrument() && nav.faceToggle.getBounds() == toggle && reachable(nav.faceToggle)
+                && nav.faceToggle.hasKeyboardFocus(false)
+                && reachable(nav.workspaceNodes) && reachable(nav.signalButton) && reachable(nav.soundSettings)
+                && reachable(nav.liveEditorExpand) && reachable(nav.liveMachineChoice) && reachable(nav.monitorMatch)
+                && !nav.liveMachineChoice.getBounds().intersects(nav.workspaceNodes.getBounds()));
+            publish();
+            nav.faceToggle.onClick();
+            named("folding live tools preserves the instrument and the path to comparison",
+                sameInstrument() && nav.faceToggle.hasKeyboardFocus(false)
+                && !nav.liveEditorExpand.isShowing() && !nav.monitorMatch.isShowing()
+                && reachable(nav.monitorReference) && reachable(nav.faceToggle));
+            const auto priorRms = packet->state.rms;
+            packet->state.rms.phase = 2;
+            publish(); nav.updateControls();
+            named("a live measurement stays visible when tools are folded",
+                sameInstrument() && reachable(nav.monitorMatch) && nav.monitorMatchStatus.isShowing());
+            packet->state.rms = priorRms;
+            publish();
+            nav.setListeningFace(ListeningFace::instrument);
+            nav.setEditorDestination(previousDestination);
+            nav.restoreEditorLayout(layout);
+            nav.resized(); nav.updateControls();
+        }
         if (child && nav.liveEditorAccepted)
         {
             const auto split = nav.liveEditorBounds, previewBounds = nav.mixerViewport.getBounds();
@@ -39682,9 +41231,25 @@ void SystemControlView::selectSettingsSection(SettingsSection section)
     settingsSection = section;
     juce::TextButton* buttons[] = {&settingsDevices, &settingsProcessing, &settingsApplication};
     if (hasKeyboardFocus(true)) buttons[static_cast<int>(section)]->grabKeyboardFocus();
-    settingsCabinetSurface = {};
-    // Display navigation only: never invoke parameter callbacks or refresh devices.
-    resized(); repaint();
+    refreshSettingsSection();
+}
+void SystemControlView::refreshSettingsSection()
+{
+    // Navigation only. Do not move the controls through their home
+    // positions or toggle every hidden field before the final layout.
+    if (advancedSettingsOpen && inspection == Inspection::none && !mixerOpen && !(embeddedCabinet && authoringVisible))
+    {
+        layoutInputActions();
+        layoutSettingsControls();
+        layoutProgrammeActions();
+        layoutWorkspaceHeader();
+        // Header and power contacts invalidate themselves. Only the
+        // replaceable part of the front panel needs a fresh background.
+        repaint(listeningLayout(getWidth(), getHeight()).box(40, 96, getWidth() - 80, 514));
+        return;
+    }
+    resized();
+    repaint();
 }
 void SystemControlView::layoutProgrammeActions()
 {
@@ -39722,7 +41287,8 @@ void SystemControlView::layoutProgrammeActions()
         liveMachinePrevious.setVisible(false);
         liveMachineNext.setVisible(false);
         inspectionReturn.setVisible(false);
-        programmeActions.setBounds(getWidth() - 416, 28, 108, 28);
+        const int cancelX = simpleListening() ? (getWidth() - 108) / 2 : getWidth() - 416;
+        programmeActions.setBounds(cancelX, 28, 108, 28);
         programmeActions.toFront(false);
         return;
     }
@@ -39731,6 +41297,16 @@ void SystemControlView::layoutProgrammeActions()
     programmeActions.setVisible(manageOnly);
     if (!page) return;
     sessionButton.setVisible(!manageOnly);
+    if (simpleListening())
+    {
+        const ListeningFrontPanel p(getWidth(), getHeight());
+        const bool undo = showUndo || showInsertUndo;
+        sessionButton.setBounds(undo ? p.preset.translated(0, 22) : p.preset);
+        programmeActions.setBounds(sessionButton.getBounds());
+        if (undo) (showInsertUndo ? programmeInsertUndoButton : presetUndoButton).setBounds(p.preset.translated(0, -22));
+        programmeReadout.setBounds(simpleDraftReview() ? p.programme.withRight(p.draftSave().getX() - 12) : p.programme);
+        return;
+    }
     const auto cabinet = listeningCabinetLayout(getWidth(), getHeight());
     auto preset = cabinet.control(getWidth() - 284, cabinet.programmeTop + 104, 200, 30);
     if (showUndo || showInsertUndo)
@@ -39878,8 +41454,9 @@ void SystemControlView::layoutSettingsControls()
     const auto caption = returnToCabinet ? inspectionReturnCaption()
         : juce::String::fromUTF8(page ? (returnToWiring ? "返回接线" : "关闭设置") : "设置");
     soundSettings.setButtonText(caption);
-    soundSettings.setTitle(page ? caption : juce::String::fromUTF8("展开或收起高级声音设置"));
-    soundSettings.setTooltip(returnToWiring ? juce::String::fromUTF8("返回系统接线，继续检查输入和输出。")
+    soundSettings.setTitle(page ? caption : juce::String::fromUTF8(simpleListening() ? "音频设置" : "展开或收起高级声音设置"));
+    soundSettings.setTooltip(simpleListening() ? juce::String::fromUTF8("播放设备、独占模式、采样率、位深与缓冲。")
+        : returnToWiring ? juce::String::fromUTF8("返回系统接线，继续检查输入和输出。")
         : returnToCabinet ? juce::String::fromUTF8("关闭设置并返回刚才的机柜，保留调音与接线。")
         : juce::String::fromUTF8("查看输出模式、缓冲与处理余量。展开或收起只改变界面，不更改音频设置；运行期间仍可查看。"));
     soundSettings.setToggleState(page, juce::dontSendNotification);
@@ -39889,7 +41466,12 @@ void SystemControlView::layoutSettingsControls()
         buttons[i]->setVisible(page);
         buttons[i]->setToggleState(static_cast<int>(settingsSection) == i, juce::dontSendNotification);
     }
+    const bool choosePreset = page && offersProcessingPreset();
+    processingPreset.setVisible(choosePreset);
+    if (choosePreset) processingPreset.setEnabled(sessionButton.isEnabled() && !bufferPreparing && !stopAfterControls);
     bufferDetails.setVisible(page && settingsSection == SettingsSection::devices);
+    const bool foldable = page && canFoldDeviceSettings();
+    const bool brief = foldable && !bufferDetailsOpen;
     const auto actual = page && settingsSection == SettingsSection::devices && audioRunning() && !asioSelected()
         ? readOpenWasapiOutput(observed.routeStatus) : std::nullopt;
     const auto& programme = programmeReadout.data();
@@ -39951,7 +41533,7 @@ void SystemControlView::layoutSettingsControls()
         liveModePicker.setTitle(juce::String::fromUTF8("输出模式 ") + label + juce::String::fromUTF8("，切换共享模式"));
     }
     liveModePicker.setVisible(chooseMode);
-    const bool chooseReserve = actual && settingsReserveAvailable();
+    const bool chooseReserve = !brief && actual && settingsReserveAvailable();
     if (chooseReserve)
     {
         const int frames = reserve.getSelectedId() * int(transport::frames);
@@ -39961,7 +41543,7 @@ void SystemControlView::layoutSettingsControls()
         liveReservePicker.setTitle(juce::String::fromUTF8("调整处理余量，当前 ") + label);
     }
     liveReservePicker.setVisible(chooseReserve);
-    const bool choosePrefill = actual && settingsPrefillAvailable();
+    const bool choosePrefill = !brief && actual && settingsPrefillAvailable();
     displayedQuickPrefill = choosePrefill ? quickPrefillTarget() : 0;
     quickPrefill.setVisible(displayedQuickPrefill != 0);
     if (choosePrefill)
@@ -39988,14 +41570,14 @@ void SystemControlView::layoutSettingsControls()
     livePrefillPicker.setVisible(choosePrefill);
     // Only buttons have actions. A negotiated format remains readable when
     // the corresponding request controls are locked or still being queried.
-    const bool showInput = actual && !asioInputSelected() && !inputReceptionControl.isEnabled()
+    const bool showInput = !brief && actual && !asioInputSelected() && !inputReceptionControl.isEnabled()
         && !inputRateControl.isEnabled() && !refresh.isEnabled();
     inputModeDisplay.setVisible(showInput);
     inputRateDisplay.setVisible(showInput);
     inputEncodingDisplay.setVisible(showInput);
     // This is a snapshot of the running queue, not the requested startup
     // prefill. After fixed SRC its frames belong to the converted clock.
-    const bool showQueue = actual && !asioInputSelected();
+    const bool showQueue = !brief && actual && !asioInputSelected();
     inputQueueDisplay.setVisible(showQueue);
     if (!showQueue && inputQueueDisplay.count) inputQueueDisplay.observe(observed, false);
     if (showQueue)
@@ -40034,25 +41616,71 @@ void SystemControlView::layoutSettingsControls()
         if (!chooseEncoding) outputEncodingDisplay.setText(liveEncodingLabel(*actual), juce::dontSendNotification);
         if (!choosePeriod) outputPeriodDisplay.setText(periodCaption(actual->period, actual->rate), juce::dontSendNotification);
     }
+    const bool offerGuide = brief && !ownsRoute() && !audioRunning() && !closing
+                         && !workspacePending && !systemSuspended && minimumReserveAfterFault() == 0;
+    if (!offerGuide) deviceSetupDisplay.hide();
     if (!page) return;
     const auto l = listeningLayout(getWidth(), getHeight());
     const auto place = [&](juce::Component& c, int x, int y, int w, int h) { c.setBounds(l.box(x, y, w, h)); };
     const int third = (l.width - 124) / 3, half = (l.width - 112) / 2;
-    for (int i = 0; i < 3; ++i) place(*buttons[i], 48 + i * 198, 220, 188, 34);
-    const bool problem = processingProblem().isNotEmpty() || srcPlan().attention;
-    settingsProcessing.setButtonText(juce::String::fromUTF8(problem ? "过采样与转换  !" : "过采样与转换"));
-    const auto captionColour = problem ? hifi::copper : ink;
-    for (const auto id : {juce::TextButton::textColourOffId, juce::TextButton::textColourOnId})
-        if (settingsProcessing.findColour(id) != captionColour) settingsProcessing.setColour(id, captionColour);
-    settingsProcessing.setTooltip(problem ? processingProblem() + "\n" + srcPlan().detail
-        : juce::String::fromUTF8("过采样、整数抖动和采样率转换。"));
+    // Reserve the disclosure bay on every page so keys stay under the
+    // pointer as the section changes, even in the narrow cabinet.
+    const int step = juce::jlimit(16, 198, (l.width - 250 - 48) / 3);
+    for (int i = 0; i < 3; ++i) place(*buttons[i], 48 + i * step, hifi::SettingsBands::tabY, step - 10, hifi::SettingsBands::tabHeight);
     juce::Array<juce::Component*> visible;
-    if (settingsSection == SettingsSection::devices)
+    // Show the real stopped selectors directly in the two name windows.
+    // Keep the existing confirmed-output path during playback. A busy
+    // handover or recovery must never masquerade as a fresh device choice.
+    const bool stoppedChoices = canEditSettingsDevices();
+    const auto deviceY = settingsEndpointBand.getStart(), deviceHeight = settingsEndpointBand.getLength();
+    if (stoppedChoices && source.isEnabled() && source.getNumItems() > 0)
+    {
+        visible.add(&source);
+        place(source, 108, deviceY, l.width / 2 - 128, deviceHeight);
+    }
+    const bool routeSelector = dailySettings() && settingsSection == SettingsSection::devices && !asioSelected()
+        && output.isEnabled() && !deviceQueriesPending() && !workspacePending
+        && ((stoppedChoices && output.getNumItems() > 0)
+            || (output.getSelectedId() > 0 && (!ownsRoute() || (actual && outputSwitchReady()))));
+    const bool offerRefresh = brief && !ownsRoute() && refresh.isEnabled();
+    if (routeSelector)
+    {
+        visible.add(&output);
+        place(output, 132 + half, deviceY, half - 82 - (offerRefresh ? 112 : 0), deviceHeight);
+    }
+    if (foldable)
+    {
+        // Keep the disclosure stationary while switching between the two layouts.
+        place(bufferDetails, l.width - 250, hifi::SettingsBands::tabY, 202, hifi::SettingsBands::tabHeight);
+        bufferDetails.setButtonText(juce::String::fromUTF8(brief ? "输入和缓冲细项  ▾" : "收起细项  ▴"));
+        bufferDetails.setToggleState(!brief, juce::dontSendNotification);
+    }
+    if (brief)
+    {
+        if (offerRefresh) { visible.add(&refresh); place(refresh, l.width - 158, deviceY, 104, deviceHeight); }
+        if (!actual) for (auto* item : std::initializer_list<juce::Component*>{&mode, &rate, &sampleFormat, &period}) visible.add(item);
+        place(mode, 56, 308, half - 8, 48);
+        place(rate, 64 + half, 308, half - 8, 48);
+        place(sampleFormat, 56, 414, half - 8, 48);
+        place(period, 64 + half, 414, half - 8, 48);
+        if (actual)
+        {
+            (chooseMode ? static_cast<juce::Component&>(liveModePicker) : outputModeDisplay).setBounds(mode.getBounds());
+            (chooseRate ? static_cast<juce::Component&>(liveRatePicker) : outputRateDisplay).setBounds(rate.getBounds());
+            (chooseEncoding ? static_cast<juce::Component&>(liveEncodingPicker) : outputEncodingDisplay).setBounds(sampleFormat.getBounds());
+            (choosePeriod ? static_cast<juce::Component&>(livePeriod) : outputPeriodDisplay).setBounds(period.getBounds());
+        }
+        if (timing) place(deviceTiming, 64 + half, 518, half, 36);
+    }
+    else if (settingsSection == SettingsSection::devices)
     {
         if (!showInput) { visible.add(&inputReceptionControl); visible.add(&refresh); }
         if (!actual) { visible.add(&mode); visible.add(&rate); visible.add(&period); }
-        bufferDetails.setButtonText(juce::String::fromUTF8(bufferDetailsOpen ? "缓冲细项  ▾" : "缓冲细项  ▸"));
-        bufferDetails.setToggleState(bufferDetailsOpen, juce::dontSendNotification);
+        if (!foldable)
+        {
+            bufferDetails.setButtonText(juce::String::fromUTF8(bufferDetailsOpen ? "缓冲细项  ▾" : "缓冲细项  ▸"));
+            bufferDetails.setToggleState(bufferDetailsOpen, juce::dontSendNotification);
+        }
         place(inputReceptionControl, 48, 294, third, 36);
         if (asioInputSelected())
         {
@@ -40084,10 +41712,13 @@ void SystemControlView::layoutSettingsControls()
         }
         else
         {
-            visible.add(&listeningSetup); place(listeningSetup, l.width - 250, 220, 202, 34);
+            visible.add(&listeningSetup);
+            if (foldable) place(listeningSetup, 62 + third, 506, third, 36);
+            else place(listeningSetup, l.width - 250, hifi::SettingsBands::tabY, 202, hifi::SettingsBands::tabHeight);
         }
         place(refresh, 76 + 2 * third, asioSelected() ? 550 : asioInputSelected() ? 506 : 294, third, 36);
-        place(period, 48, 506, third, 36); place(bufferDetails, 62 + third, 506, third, 36);
+        place(period, 48, 506, third, 36);
+        if (!foldable) place(bufferDetails, 62 + third, 506, third, 36);
         if (showQueue) place(inputQueueDisplay, 76 + 2 * third, 506, third, 36);
         if (timing) place(deviceTiming, 64 + half, 430, half, 36);
         if (choosePeriod) livePeriod.setBounds(period.getBounds());
@@ -40113,39 +41744,79 @@ void SystemControlView::layoutSettingsControls()
     }
     else if (settingsSection == SettingsSection::processing)
     {
-        for (auto* control : std::initializer_list<juce::Component*>{&oversampling, &dither, &highQualitySrc, &srcPlanReadout}) visible.add(control);
-        place(oversampling, 48, 304, third, 36);
-        place(dither, 48, 390, half, 30); place(highQualitySrc, 64 + half, 390, half, 30);
-        place(srcPlanReadout, 56, 446, l.width - 112, 36);
-        if (!developerControlsEnabled) visible.add(&srcPlanHelp); place(srcPlanHelp, 56, 492, l.width - 112, 48);
+        for (auto* control : std::initializer_list<juce::Component*>{&dither, &highQualitySrc, &srcPlanReadout}) visible.add(control);
+        if (choosePreset) place(processingPreset, 48, 185, third, 42);
+        else { visible.add(&oversampling); place(oversampling, 48, 185, third, 42); }
+        place(dither, 56, 254, half - 12, 65); place(highQualitySrc, 64 + half, 254, half - 8, 65);
+        place(srcPlanReadout, 59, 335, l.width - 118, 36);
+        if (!developerControlsEnabled) visible.add(&srcPlanHelp);
+        place(srcPlanHelp, 59, 375, l.width - 118, 72);
         if (developerControlsEnabled) { visible.add(&startupReserve); visible.add(&clockTracking); }
-        place(startupReserve, 48, 550, half, 30); place(clockTracking, 64 + half, 550, half, 30);
+        place(startupReserve, 56, 412, half - 8, 42); place(clockTracking, 64 + half, 412, half - 8, 42);
     }
     else
     {
         for (auto* control : std::initializer_list<juce::Component*>{&stayInTray, &globalMuteOption, &globalMuteChordChoice, &appearanceButton}) visible.add(control);
-        place(stayInTray, 56, 294, l.width - 112, 32);
-        place(globalMuteOption, 56, 354, half - 8, 32); place(globalMuteChordChoice, 64 + half, 354, half - 8, 32);
-        place(appearanceButton, 48, 452, third, 36);
+        place(stayInTray, 56, 164, l.width - 112, 64);
+        place(globalMuteOption, 56, 248, half - 8, 64); place(globalMuteChordChoice, 64 + half, 259, half - 8, 42);
+        place(appearanceButton, 44, 364, l.width - 88, 136);
     }
     // Apply final visibility once: polling must not hide the focused selector.
-    for (auto* control : std::initializer_list<juce::Component*>{&mode, &rate, &sampleFormat, &period, &reserve, &prefill,
+    for (auto* control : std::initializer_list<juce::Component*>{&source, &output, &mode, &rate, &sampleFormat, &period, &reserve, &prefill,
         &inputReceptionControl, &inputRateControl, &asioDriver, &asioLeft, &asioRight, &asioInputLeft, &asioInputRight,
         &asioProbe, &asioNativeFormat, &oversampling, &dither, &highQualitySrc, &srcPlanReadout, &srcPlanHelp,
         &startupReserve, &clockTracking, &stayInTray, &globalMuteOption, &globalMuteChordChoice, &appearanceButton,
         &refresh, &listeningSetup}) control->setVisible(visible.contains(control));
+    if (offerGuide)
+    {
+        place(deviceSetupDisplay, 66, 502, l.width - 132, 68);
+        const auto key = inputPairPlayback.isVisible() && inputPairPlayback.isEnabled()
+            ? inputPairPlayback.getButtonText() : juce::String();
+        deviceSetupDisplay.show(outputModePurpose(mode.getSelectedId()), key, deviceQueriesPending());
+    }
 }
 void SystemControlView::showSoundSettings(bool open)
 {
     // The disclosure replaces the middle of the instrument, including its hit
     // targets. Never leave invisible controls underneath a painted drawer.
-    if (hasKeyboardFocus(true)) soundSettings.grabKeyboardFocus();
+    if (hasKeyboardFocus(true) && soundSettings.isShowing()) soundSettings.grabKeyboardFocus();
     if (!open) settingsReturnToWiring = false;
     advancedSettingsOpen = open;
     resized(); updateControls(); repaint();
 }
+void SystemControlView::fitDesktopArea(int width, int height)
+{
+    if (width < 1 || height < 1 || desktopArea == juce::Point<int>{width, height}) return;
+    desktopArea = {width, height};
+    refitDesktop(true);
+}
+bool SystemControlView::refitDesktop(bool resizedArea)
+{
+    if (desktopArea.x <= 0) return false;
+    // The home, daily settings and stopped effects stack have their own
+    // narrow layouts. Keep the full design area on inspection pages,
+    // advanced patching and live plug-in editors.
+    const bool compact = (desktopArea.x < fullDeskWidth || desktopArea.y < fullDeskHeight)
+        && (simpleListening() || dailySettings() || (embeddedCabinet && listeningRack()));
+    if (!resizedArea && compact == desktopCompact) return false;
+    desktopCompact = compact;
+    const int minW = compact ? compactDeskWidth : fullDeskWidth, minH = compact ? compactDeskHeight : fullDeskHeight;
+    const auto scale = juce::jmin(1.0, double(desktopArea.x) / minW, double(desktopArea.y) / minH);
+    const auto transform = juce::AffineTransform::scale(float(scale));
+    const auto before = getBounds();
+    const bool changed = getTransform() != transform;
+    if (changed) setTransform(transform);
+    setSize(juce::jmax(minW, int(std::ceil(desktopArea.x / scale))),
+            juce::jmax(minH, int(std::ceil(desktopArea.y / scale))));
+    // JUCE calls resized synchronously on a size change. A proportional
+    // resize can leave only the physical extent of a child HWND changed.
+    if (before != getBounds()) return true;
+    if (changed) resized();
+    return changed;
+}
 void SystemControlView::resized()
 {
+    if (refitDesktop(false)) return;
     UiResponsivenessProfile::Scope profileResize(uiResponsivenessProfile.get(), UiResponsivenessProfile::resize);
     if (auto* trace = EditorWaitPaintProbe::active; trace && &trace->owner == this
         && trace->returnEntered && !trace->layoutDone)
@@ -40154,13 +41825,12 @@ void SystemControlView::resized()
         if (!mixerOpen && inspection == Inspection::none) ++trace->interimHomeLayouts;
     }
     if (eqTextPaste) { eqTextPaste->setBounds(getLocalBounds()); eqTextPaste->toFront(false); }
-    if ((embeddedCabinet && authoringVisible) || inspection == Inspection::signal
-        || (mixerOpen && inspection == Inspection::none))
+    if ((embeddedCabinet && authoringVisible) || inspection != Inspection::none || mixerOpen)
     {
         // These pages own all visible controls. Placing the hidden settings
         // grid first moves the footer twice and can drop keyboard focus.
         if (embeddedCabinet && authoringVisible) layoutEmbeddedCabinet();
-        else if (inspection == Inspection::signal) layoutInspection();
+        else if (inspection != Inspection::none) layoutInspection();
         else layoutLiveMixer();
         layoutInputActions();
         layoutSettingsControls();
@@ -40168,106 +41838,61 @@ void SystemControlView::resized()
         layoutWorkspaceHeader();
         return;
     }
-    // Restore only controls owned by the listening page. A blanket show of all
-    // children also brings back the last tooltip and the editor's navigation rail.
-    if (!mixerOpen && inspection == Inspection::none)
-    {
-        start.setVisible(true);
-        feedback.setVisible(true);
-        listeningSetup.setVisible(true);
-    }
+    feedback.setVisible(true);
+    const bool compact = simpleListening();
     mixerViewport.setVisible(false); mixerReturn.setVisible(false); editorReturn.setVisible(false); editorReplace.setVisible(false);
     editorBypass.setVisible(false); editorAppend.setVisible(false); editorUndoAdd.setVisible(false); liveMachineChoice.setVisible(false); liveEditorDivider.setVisible(false);
     liveMachinePrevious.setVisible(false); liveMachineNext.setVisible(false);
-    liveMachineRail.setVisible(false); liveEditorLatency.setVisible(false); liveEditorExpand.setVisible(false);
-    liveAuditionStatus.setVisible(inspection == Inspection::none && !mixerOpen
-        && !advancedSettingsOpen && !monitorMatchStatus.isVisible());
-    if (inspection == Inspection::none)
-    {
-        inspectionReturn.setVisible(false);
-        if (sourceSetup) sourceSetup->setVisible(false);
-        if (signalInspector) signalInspector->setVisible(false);
-        if (systemWiring) systemWiring->setVisible(false);
-    }
-    const auto l = listeningLayout(getWidth(), getHeight());
-    auto place = [&](juce::Component& c, int x, int y, int w, int h) { c.setBounds(l.box(x, y, w, h)); };
-    // The listening faceplate has its own physical layout below. Placing
-    // controls in the settings grid first would resize them twice and
-    // discard cached lettering even when only their position changed.
-    const bool faceplate = !advancedSettingsOpen && inspection == Inspection::none;
-    if (!faceplate)
-    {
-        place(source, 32, 330, l.sourceWidth, 38);
-        place(sourceActivity, 44, 374, l.sourceWidth - 12, 42);
-        place(inputTestButton, 32, 430, l.sourceWidth, 34);
-        place(soundRecovery, 32, 482, l.sourceWidth, 40);
-        place(sessionButton, l.presetX, 330, l.presetWidth, 48);
-        place(output, l.outputX, 330, l.outputWidth, 38);
-        place(listeningSetup, l.outputX, 448, l.outputWidth, 36);
-        const int knob = juce::jmin(l.gainWidth - 8, int(204 * l.scale));
-        monitorGain.setBounds(l.gainX + (l.gainWidth - knob) / 2, int(286 * l.scale), knob, knob);
-        place(monitorQuieter, l.gainX, 492, 44, 34);
-        place(monitorLouder, l.gainX + l.gainWidth - 44, 492, 44, 34);
-        // The comparison row is secondary to the route and the main gain.
-        const int comparisonX = l.presetX, comparisonWidth = l.width - 32 - comparisonX;
-        const int buttonWidth = (comparisonWidth - 24) / 3;
-        place(monitorMute, comparisonX, 544, buttonWidth, 36);
-        place(monitorReference, comparisonX + buttonWidth + 12, 544, buttonWidth, 36);
-        place(monitorMatch, comparisonX + 2 * (buttonWidth + 12), 544, buttonWidth, 36);
-        place(monitorMatchStatus, comparisonX, 585, comparisonWidth, 20);
-    }
+    liveMachineRail.setVisible(false); liveEffectKeys.setVisible(false); liveEditorLatency.setVisible(false); liveEditorExpand.setVisible(false);
+    liveAuditionStatus.setVisible(!compact && !advancedSettingsOpen && !monitorMatchStatus.isVisible());
+    inspectionReturn.setVisible(false);
+    if (sourceSetup) sourceSetup->setVisible(false);
+    if (signalInspector) signalInspector->setVisible(false);
+    if (systemWiring) systemWiring->setVisible(false);
     // Keep model-only captions and power actions for their guarded menu/shortcuts.
     for (auto* c : std::initializer_list<juce::Component*>{&sessionLabel, &chainSummary, &newButton, &editButton, &saveButton}) c->setVisible(false);
-    for (auto* c : std::initializer_list<juce::Component*>{&source, &sourceActivity, &outputActivity, &sessionButton, &output,
-        &monitorGain, &monitorNumber, &monitorQuieter, &monitorLouder, &monitorMute, &monitorReference, &monitorMatch, &programmeReadout, &defaultIngress}) c->setVisible(!advancedSettingsOpen);
-    monitorPeaks.setVisible(!advancedSettingsOpen);
-    for (auto* c : std::initializer_list<juce::Component*>{&mode, &rate, &sampleFormat, &inputReceptionControl, &inputRateControl, &oversampling, &period, &reserve, &prefill, &dither, &refresh, &stayInTray, &globalMuteOption, &globalMuteChordChoice}) c->setVisible(advancedSettingsOpen);
-    startupReserve.setVisible(advancedSettingsOpen && developerControlsEnabled);
-    clockTracking.setVisible(advancedSettingsOpen && developerControlsEnabled);
-    highQualitySrc.setVisible(advancedSettingsOpen);
-    srcPlanReadout.setVisible(advancedSettingsOpen);
-    srcPlanHelp.setVisible(advancedSettingsOpen && !developerControlsEnabled);
-    // Settings are an in-place overlay. The state, next step and stop action stay visible.
-    const int half = (l.width - 112) / 2, third = (l.width - 124) / 3, fourth = (l.width - 144) / 4;
-    place(inputReceptionControl, 144, 238, third + 24, 36); place(inputRateControl, 182 + third, 238, third, 36);
-    place(mode, 48, 310, third, 36); place(rate, 62 + third, 310, third, 36); place(sampleFormat, 76 + 2 * third, 310, third, 36);
-    place(oversampling, 48, 404, fourth, 36);
-    place(period, 64 + fourth, 404, fourth, 36); place(reserve, 80 + 2 * fourth, 404, fourth, 36); place(prefill, 96 + 3 * fourth, 404, fourth, 36);
-    place(dither, 334, 461, l.width - 740, 28);
-    place(stayInTray, 48, 506, 300, 28);
-    place(appearanceButton, 620, 506, 178, 34);
-    appearanceButton.setVisible(advancedSettingsOpen && !(embeddedCabinet && authoringVisible) && !mixerOpen && inspection == Inspection::none);
-    place(highQualitySrc, 360, 506, 230, 28);
-    place(refresh, l.width - 212, 506, 164, 34);
-    if (advancedSettingsOpen) place(listeningSetup, l.width - 390, 458, 342, 34);
-    place(globalMuteOption, 48, 540, 340, 24);
-    place(globalMuteChordChoice, 408, 540, 240, 24);
-    place(startupReserve, 48, 566, half, 26); place(clockTracking, 64 + half, 566, half, 26);
-    place(srcPlanHelp, 48, 566, l.width - 96, 22);
-    place(srcPlanReadout, 48, 588, l.width - 96, 20);
-    asioDriver.setVisible(asioSelected());
-    asioLeft.setVisible(asioSelected() && advancedSettingsOpen); asioRight.setVisible(asioSelected() && advancedSettingsOpen);
-    asioProbe.setVisible(asioSelected() && advancedSettingsOpen); asioNativeFormat.setVisible(asioSelected() && advancedSettingsOpen);
-    if (asioSelected())
+    for (auto* c : std::initializer_list<juce::Component*>{&sessionButton, &monitorGain, &monitorNumber,
+            &monitorMute, &monitorReference, &programmeReadout, &monitorPeaks}) c->setVisible(!advancedSettingsOpen);
+    for (auto* c : std::initializer_list<juce::Component*>{&sourceActivity, &outputActivity,
+            &defaultIngress, &monitorQuieter, &monitorLouder, &monitorMatch}) c->setVisible(!advancedSettingsOpen && !compact);
+    // The settings section owns its selectors and their visibility. Never
+    // unmount one during a resize, even for an intermediate layout pass.
+    if (advancedSettingsOpen)
     {
-        output.setVisible(false); sampleFormat.setVisible(false);
-        if (advancedSettingsOpen) listeningSetup.setVisible(false);
-        place(asioDriver, 48, 351, third, 24); place(asioLeft, 62 + third, 351, third, 24); place(asioRight, 76 + 2 * third, 351, third, 24);
-        place(asioNativeFormat, 76 + 2 * third, 310, third, 36);
-        place(asioProbe, 334, 458, 330, 34); place(dither, 680, 461, l.width - 728, 28);
+        cabinetMotion.sheetResized(settingsCabinetSurface.bounds);
+        const auto l = listeningLayout(getWidth(), getHeight());
+        start.setBounds(l.box(32, 628, 232, 48));
+        feedback.setBounds(l.box(284, 628, l.width - 316, 48));
+        monitorMatchStatus.setVisible(false);
     }
-    if (!faceplate)
+    else
     {
-        place(start, 32, 628, 232, 48);
-        place(feedback, 284, 628, l.width - 316, 48);
+        for (auto* c : std::initializer_list<juce::Component*>{&mode, &rate, &sampleFormat, &inputReceptionControl,
+                &inputRateControl, &oversampling, &period, &reserve, &prefill, &dither, &refresh, &stayInTray,
+                &globalMuteOption, &globalMuteChordChoice, &startupReserve, &clockTracking, &highQualitySrc,
+                &srcPlanReadout, &srcPlanHelp, &appearanceButton, &asioLeft, &asioRight, &asioProbe, &asioNativeFormat})
+            c->setVisible(false);
+        start.setVisible(true);
+        listeningSetup.setVisible(!compact);
+        source.setVisible(!compact && !asioInputSelected());
+        output.setVisible(!compact && !asioSelected());
+        asioDriver.setVisible(!compact && asioSelected());
+        asioInputLeft.setVisible(!compact && asioInputSelected());
+        asioInputRight.setVisible(!compact && asioInputSelected());
+        cabinetMotion.sheetResized(compact ? frontPlate.bounds : listeningCabinetSurface.bounds);
     }
-    if (!advancedSettingsOpen)
+    if (!advancedSettingsOpen && !compact)
     {
         const auto cabinet = listeningCabinetLayout(getWidth(), getHeight());
         auto panelControl = [&](juce::Component& c, int x, int y, int w, int h)
         { c.setBounds(cabinet.control(x, y, w, h)); };
-        // ASIO split selectors below need the full input span before layoutInputActions.
-        if (asioInputSelected()) panelControl(source, 84, cabinet.interfaceTop + 48, cabinet.column, 36);
+        if (asioInputSelected())
+        {
+            const auto box = cabinet.control(84, cabinet.interfaceTop + 48, cabinet.column, 36);
+            const int width = (box.getWidth() - 8) / 2;
+            asioInputLeft.setBounds(box.withWidth(width));
+            asioInputRight.setBounds(box.withTrimmedLeft(width + 8));
+        }
         if (asioSelected()) panelControl(asioDriver, cabinet.rightColumn, cabinet.interfaceTop + 48, cabinet.column, 36);
         panelControl(sessionButton, getWidth() - 284, cabinet.programmeTop + 104, 200, 30);
         const auto monitorFace = monitorPanelLayout(cabinet);
@@ -40279,22 +41904,6 @@ void SystemControlView::resized()
         liveAuditionStatus.setBounds(monitorFace.matchStatus.reduced(8, 0));
         monitorPeaks.setBounds(monitorFace.bridge);
     }
-    asioInputLeft.setVisible(asioInputSelected()); asioInputRight.setVisible(asioInputSelected());
-    if (asioInputSelected())
-    {
-        source.setVisible(false); inputRateControl.setVisible(false);
-        if (advancedSettingsOpen)
-        {
-            place(inputReceptionControl,48,238,third,36);
-            place(asioInputLeft,62+third,238,third,36); place(asioInputRight,76+2*third,238,third,36);
-        }
-        else
-        {
-            auto box=source.getBounds(); const int width=(box.getWidth()-8)/2;
-            asioInputLeft.setBounds(box.withWidth(width)); asioInputRight.setBounds(box.withX(box.getX()+width+8).withWidth(box.getWidth()-width-8));
-        }
-    }
-    if (inspection != Inspection::none) layoutInspection();
     layoutInputActions();
     layoutSettingsControls();
     layoutProgrammeActions();
@@ -40370,9 +41979,13 @@ void SystemControlView::dismissEditorSearch()
 }
 bool SystemControlView::canSearchStoppedRack() const
 {
+    return programmeReadout.data().draftSearch && canNavigateStoppedProgramme();
+}
+bool SystemControlView::canNavigateStoppedProgramme() const
+{
     const auto& display = programmeReadout.data();
     return workspace == Workspace::system && !workspacePending && inspection == Inspection::none && !advancedSettingsOpen
-        && display.draftSearch && programmeReadout.isShowing() && programmeReadout.isEnabled()
+        && programmeReadout.isShowing() && programmeReadout.isEnabled()
         && workspaceMixer.isEnabled() && (display.source == ProgrammeReadout::Source::none
             ? newButton.isEnabled() && session == juce::File{}
             : editButton.isEnabled() && savedProcessingSession.isObject() && session.existsAsFile())
@@ -40414,9 +42027,9 @@ bool SystemControlView::showSavedEffects(juce::Component& anchor, const juce::St
             auto original = m.savedBuiltin.isEmpty() ? m.name : listeningEffectName(m.savedBuiltin);
             if (m.bypassed) original += juce::String::fromUTF8(" 旁路 已关闭 bypass");
             const auto family = m.savedBuiltin == "intuitive-voicing" ? m.savedBuiltin : juce::String();
-            entries.push_back({m.savedInstance, m.name, {}, entries.size(), address, original, true, row.savedChannel, family});
+            entries.push_back({m.savedInstance, m.name, {}, entries.size(), address, original, true, row.channelNumber, family});
             entries.back().onSelectedStrip = selected == &row;
-            if (row.savedChannel > 0) entries.back().channelName = row.name;
+            if (row.channelNumber > 0) entries.back().channelName = row.name;
         }
     }
     return Search::launch(std::move(entries),
@@ -40434,8 +42047,26 @@ bool SystemControlView::showSavedEffects(juce::Component& anchor, const juce::St
             }
             safe->requestWorkspace(Workspace::mixer, true, {token, entry.id, locateOnly});
         }, *this, anchor, true, false, {}, selected ? selected->stripLabel() : juce::String(),
-        selected ? selected->savedChannel : 0, {}, nullptr, selected != nullptr);
+        selected ? selected->channelNumber : 0, {}, nullptr, selected != nullptr);
 }
+// Both the standalone finder and the inline chooser recheck their original
+// owner before entering here. Never pass arbitrary field text to a worker.
+void SystemControlView::openListeningControl(const juce::String& id, const juce::String& request, bool live)
+{
+    if (id.isEmpty() || closing || workspacePending || juce::Component::getCurrentlyModalComponent()) return;
+    if (live)
+    {
+        if (!programmeStarterAvailable() || programmeReadout.data().starterEpoch != mixerTopologyEpoch
+            || control::validateSnapshot(controls.snapshot())) return;
+        const auto key = NativeAuthoringHost::faderKey("intuitive-voicing", id, request);
+        if (key) addFromProgramme("intuitive-voicing", "INPUT", key);
+        return;
+    }
+    const auto token = request.isEmpty() ? id : request;
+    if (canSearchStoppedRack() && draftListeningTarget(token).id == id)
+        requestWorkspace(Workspace::mixer, true, {token, {}, false});
+}
+
 bool SystemControlView::showProgrammeSearch(bool insideEditor)
 {
     const auto& display = programmeReadout.data();
@@ -40447,11 +42078,9 @@ bool SystemControlView::showProgrammeSearch(bool insideEditor)
             [safe = juce::Component::SafePointer<SystemControlView>(this), file = session, saved = savedProcessingSession]
             (const ListeningStart::Option& target)
             {
-                if (!safe || !safe->canSearchStoppedRack() || target.id.isEmpty() || file != safe->session
+                if (!safe || file != safe->session
                     || saved.getDynamicObject() != safe->savedProcessingSession.getDynamicObject()) return;
-                const auto token = target.request.isEmpty() ? target.id : target.request;
-                if (draftListeningTarget(token).id == target.id)
-                    safe->requestWorkspace(Workspace::mixer, true, {token, {}, false});
+                safe->openListeningControl(target.id, target.request, false);
             }, display.savedVoicing() ? ListeningStart::Destination::savedVoicing : ListeningStart::Destination::newDraft);
     }
     if (workspacePending || inspection != Inspection::none || advancedSettingsOpen
@@ -40465,11 +42094,8 @@ bool SystemControlView::showProgrammeSearch(bool insideEditor)
             [safe = juce::Component::SafePointer<SystemControlView>(this), owner = *mixerTopologyOwner]
             (const ListeningStart::Option& target)
             {
-                if (!safe || target.id.isEmpty() || juce::Component::getCurrentlyModalComponent()
-                    || !safe->liveMachineChoiceOwnerCurrent(owner) || !safe->programmeStarterAvailable()
-                    || safe->programmeReadout.data().starterEpoch != owner.topologyEpoch) return;
-                const auto key = NativeAuthoringHost::faderKey("intuitive-voicing", target.id, target.request);
-                if (key) safe->addFromProgramme("intuitive-voicing", "INPUT", key);
+                if (safe && safe->liveMachineChoiceOwnerCurrent(owner))
+                    safe->openListeningControl(target.id, target.request, true);
             });
     }
     if (insideEditor)
@@ -40641,7 +42267,7 @@ void SystemControlView::openProgrammeEditor(std::optional<ProgrammeReadout::Targ
     juce::PopupMenu menu;
     const bool choose = programmeReadout.data().chooseLiveEffect;
     const bool direct = shortcut && shortcut->lane >= 0;
-    const auto addPosition = [&](uint32_t lane, uint32_t slot, int outputNumber)
+    const auto addPosition = [&](uint32_t lane, uint32_t slot, int position, const ProgrammeReadout::Row* row)
     {
         if (direct && (int(lane) != shortcut->lane || int(slot) != shortcut->slot)) return;
         if ((lane >= state.laneCount && lane != control::masterLane) || slot >= state.lanes[lane].slotCount) return;
@@ -40654,28 +42280,31 @@ void SystemControlView::openProgrammeEditor(std::optional<ProgrammeReadout::Targ
         auto name = programmeSlotName(machine, effect).substring(0, 60);
         if (name.isEmpty()) name = juce::String::fromUTF8("效果");
         if (machine.flags & 1u) name += juce::String::fromUTF8("  ·  已关闭");
-        if (outputNumber)
-            menu.addItem(int(positions.size()), juce::String(outputNumber).paddedLeft('0', 2) + "   " + name);
+        if (row && row->orderedOutput)
+            menu.addItem(int(positions.size()), juce::String(position).paddedLeft('0', 2) + "   " + name);
         else
         {
-            auto channel = lane == control::masterLane ? juce::String::fromUTF8("主输出")
+            auto channel = row ? row->stripLabel().substring(0, 32) : lane == control::masterLane ? juce::String::fromUTF8("主输出")
                 : juce::String::fromUTF8(strip.name, control::nameBytes).replaceCharacters("\r\n\t", "   ").trim().substring(0, 32);
             if (channel.isEmpty()) channel = juce::String::fromUTF8("通道 ") + juce::String(lane + 1);
-            menu.addItem(int(positions.size()), name + juce::String::fromUTF8("  ·  ") + channel + " / " + juce::String(slot + 1).paddedLeft('0', 2));
+            menu.addItem(int(positions.size()), name + juce::String::fromUTF8("  ·  ") + channel + " / " + juce::String(position).paddedLeft('0', 2));
         }
     };
     const auto& display = programmeReadout.data();
-    if (display.effectEpoch == mixerTopologyEpoch && display.rows.size() == 1 && display.rows.front().orderedOutput)
+    if (display.effectEpoch == mixerTopologyEpoch && !display.rows.empty() && display.rows.front().routed)
     {
-        int number = 0;
-        for (const auto& machine : display.rows.front().machines)
-            addPosition(uint32_t(machine.target.lane), uint32_t(machine.target.slot), ++number);
+        for (const auto& row : display.rows)
+        {
+            int number = 0;
+            for (const auto& machine : row.machines)
+                addPosition(uint32_t(machine.liveSlot.lane), uint32_t(machine.liveSlot.slot), ++number, &row);
+        }
     }
     else
         for (uint32_t i = 0; i <= state.laneCount; ++i)
         {
             const auto lane = i == state.laneCount ? control::masterLane : i;
-            for (uint32_t slot = 0; slot < state.lanes[lane].slotCount; ++slot) addPosition(lane, slot, 0);
+            for (uint32_t slot = 0; slot < state.lanes[lane].slotCount; ++slot) addPosition(lane, slot, int(slot + 1), nullptr);
         }
     if (direct && positions.size() != 1) return;
     if (positions.empty() || (!choose && positions.size() != 1)) { requestWorkspace(Workspace::mixer); return; }
@@ -41733,7 +43362,7 @@ void SystemControlView::pollLiveMixerReturn()
                         // is declined, the slot is unavailable or the user left.
                         if (!workspacePending && !position.keepUserWorkspace && requestedWorkspace == Workspace::mixer
                             && mixer->isMixerView() && anchor == "OUTPUT" && position.appliedStarter == id
-                            && !programmeOutputChain.empty() && programmeOutputChain.size() == strip->inserts.size()
+                            && programmeOutputCount() == strip->inserts.size()
                             && effect->state.confirmed && effect->state.editable && !effect->state.offlineExcluded)
                             listenToStarter = preparedEditorCommand(id);
                         if (!listenToStarter && position.appendFromProgramme && !workspacePending && !position.keepUserWorkspace)
@@ -41853,7 +43482,7 @@ void SystemControlView::loadLiveMixerTopology(bool fromProgramme)
     if (mixerTopologyCurrent())
     { bindTopology(); mixerTopologyReadAttempted = true; return; }
     if (mixerTargetsBusy()) abandonMixerTargets();
-    mixerTargetTopology = {}; programmeOutputChain.clear(); mixerTopologyOwner.reset(); ++mixerTopologyEpoch;
+    mixerTargetTopology = {}; programmeStrips.clear(); mixerTopologyOwner.reset(); ++mixerTopologyEpoch;
     const auto directory = currentWorkerDirectory();
     if (directory == juce::File() || !directory.isDirectory()) return;
     // The worker publishes before serving its first control snapshot; one
@@ -41865,7 +43494,7 @@ void SystemControlView::loadLiveMixerTopology(bool fromProgramme)
             controls.attachedPid(), controls.attachedCreated(), wiring, wiringError))
     {
         mixerTargetTopology = std::move(wiring);
-        programmeOutputChain = programmeChain(mixerTargetTopology);
+        programmeStrips = programmeStripLayout(mixerTargetTopology);
         mixerTopologyOwner = MixerTargetOwner{routeDirectory, observed.processId, controls.attachedPid(),
             observed.ownerCreated, controls.attachedCreated(), mixerTopologyEpoch, observed.routeStatus["workerGeneration"].toString()};
         if (!fromProgramme) bindTopology();
@@ -42043,16 +43672,15 @@ bool SystemControlView::programmeStarterAvailable() const
 }
 void SystemControlView::addFromProgramme(const juce::String& selection, const juce::String& previous, uintptr_t starterFader)
 {
-    if (previous.isEmpty() || cabinetReturn.pending || !mixerTopologyCurrent()
-        || std::none_of(starterEffects.begin(), starterEffects.end(), [&](const auto& item) { return selection == item.id; })) return;
+    if (previous.isEmpty() || cabinetReturn.pending || !mixerTopologyCurrent() || !listeningInsert(selection)) return;
     LiveInsertSplice change{routeDirectory, observed.processId, controls.attachedPid(),
         observed.ownerCreated, controls.attachedCreated(), {}, previous, "OUTPUT", {}};
     change.firstEffect = selection;
-    if (selection == "intuitive-voicing" && previous == "INPUT") change.starterFader = starterFader;
+    if (selection == "intuitive-voicing") change.starterFader = starterFader;
     change.addFromSystem = *mixerTopologyOwner;
     captureLiveInsertChange(std::move(change), false);
 }
-void SystemControlView::selectProgrammeStarter(uint64_t epoch, const juce::String& selection)
+void SystemControlView::selectProgrammeStarter(uint64_t epoch, const juce::String& selection, const juce::String& filter)
 {
     if (epoch != mixerTopologyEpoch || !programmeStarterAvailable()) return;
     if (selection.isNotEmpty()) { addFromProgramme(selection, "INPUT"); return; }
@@ -42071,7 +43699,126 @@ void SystemControlView::selectProgrammeStarter(uint64_t epoch, const juce::Strin
     const auto edit = mixer->onEditRouting;
     if (!edit) return;
     programmeFirstEffectOrigin = owner;
-    edit(WorkerMixer::DraftAction::serialEffect, {});
+    if (validEffectFilter(filter)) edit(WorkerMixer::DraftAction::browseLibrary, filter);
+    else edit(WorkerMixer::DraftAction::serialEffect, {});
+}
+bool SystemControlView::showListeningGuide()
+{
+    // Keep F1's direct path to diagnostics during playback and recovery.
+    // In particular, a tour cannot cover Stop or Mute while running.
+    if (!simpleListening() || closing || workspacePending || ownsRoute() || audioRunning() || ownsAuthoring()
+        || defaultRecoveryInProgress || pendingDefaultRecovery.message.isNotEmpty() || !defaultLease.canClose()
+        || inputTest.active() || speakerSignal.active() || observed.phase == RouteProcess::Phase::faulted
+        || !start.isShowing() || !programmeReadout.isShowing() || !monitorGain.isShowing()) return false;
+    const auto safe = juce::Component::SafePointer<SystemControlView>(this);
+    const bool empty = programmeReadout.offersFirstEffect();
+    const auto target = [safe, empty](int index) -> juce::Rectangle<int>
+    {
+        if (!safe || !safe->simpleListening() || safe->closing) return {};
+        if (index == 0) return safe->setupButton.getBounds();
+        if (index == 1)
+        {
+            const auto dial = safe->monitorGain.getBounds().getUnion(safe->monitorNumber.getBounds());
+            const ListeningFrontPanel plate(safe->getWidth(), safe->getHeight());
+            return dial.withTop(juce::jmin(dial.getY(), plate.monitorCaption.getY()));
+        }
+        if (index == 2) return safe->start.getBounds();
+        if (empty && safe->programmeReadout.offersFirstEffect())
+            return safe->getLocalArea(nullptr, safe->programmeReadout.actionScreenBounds());
+        return safe->programmeReadout.getBounds();
+    };
+    return ListeningGuide::open(*this, target, [safe](bool details)
+    {
+        if (!safe || safe->closing || safe->workspacePending || !safe->simpleListening()
+            || juce::Component::getCurrentlyModalComponent()) return;
+        if (details) safe->requestWorkspaceAccessory(WorkspaceAccessory::source);
+        else if (safe->setupButton.isShowing()) safe->setupButton.grabKeyboardFocus();
+    }, start.getProperties()["auraButtonRole"].toString() == "wiring", empty);
+}
+bool SystemControlView::offerListeningEffects(bool live, juce::Component* append)
+{
+    if (!simpleListening()) return false;
+    const auto& display = programmeReadout.data();
+    const auto owner = live ? mixerTopologyOwner : std::nullopt;
+    if (live ? !owner : !canNavigateStoppedProgramme()) return false;
+
+    juce::String tail, after;
+    if (append)
+    {
+        if (!append->isShowing() || !append->isEnabled() || !display.appendAtOutput) return false;
+        if (live)
+        {
+            if (!programmeAppendAvailable() || !insertChangeAllowed()) return false;
+            tail = quickOutputTail();
+            const auto& nodes = mixerTargetTopology.endpoints;
+            const auto end = std::find_if(nodes.begin(), nodes.end(), [&](const auto& node) { return node.id == tail; });
+            if (tail.isEmpty() || end == nodes.end()) return false;
+            after = end->displayName;
+        }
+        else
+        {
+            if (!display.savedSeries()) return false;
+            const auto& last = display.rows.front().machines.back();
+            tail = last.savedInstance;
+            if (tail.isEmpty()) return false;
+            after = last.name;
+        }
+    }
+    else if (!programmeReadout.offersFirstEffect() || (live && !programmeStarterAvailable())) return false;
+    const bool searchable = append || (live ? display.starterEpoch && display.starterEpoch == mixerTopologyEpoch : display.draftSearch);
+    const juce::Component::SafePointer<SystemControlView> safe(this);
+    const juce::Component::SafePointer<juce::Component> key(append);
+    const auto anchor = [safe, key, adding = append != nullptr]() -> juce::Rectangle<int> {
+        if (!safe || !safe->simpleListening() || (adding && (!key || !key->isShowing()))) return {};
+        return adding ? safe->getLocalArea(key, key->getLocalBounds())
+                      : safe->getLocalArea(nullptr, safe->programmeReadout.actionScreenBounds());
+    };
+    return FirstEffectTray::open(*this, anchor, live, searchable, after,
+        [safe, owner, file = session, key, tail,
+            saved = savedProcessingSession](const FirstEffectTray::Choice& selected)
+        {
+            if (!safe || !safe->simpleListening() || safe->workspacePending || safe->closing
+                || juce::Component::getCurrentlyModalComponent()) return;
+            const bool adding = tail.isNotEmpty();
+            const auto& now = safe->programmeReadout.data();
+            if (adding ? !key || !key->isShowing() || !key->isEnabled() || !now.appendAtOutput
+                       : !safe->programmeReadout.offersFirstEffect()) return;
+            if (owner)
+            {
+                if (!safe->liveMachineChoiceOwnerCurrent(*owner)
+                    || (adding ? safe->quickOutputTail() != tail : !safe->programmeStarterAvailable())) return;
+            }
+            else if (!safe->canNavigateStoppedProgramme() || safe->session != file
+                || saved.getDynamicObject() != safe->savedProcessingSession.getDynamicObject()
+                || (adding && (!now.savedSeries() || now.rows.front().machines.back().savedInstance != tail))) return;
+            if (selected.kind == FirstEffectTray::Kind::find)
+            {
+                if (!adding)
+                {
+                    if (owner || now.draftSearch) safe->openListeningControl(selected.id, selected.request, owner.has_value());
+                    return;
+                }
+                const auto token = selected.request.isEmpty() ? selected.id : selected.request;
+                if (selected.id.isEmpty() || draftListeningTarget(token).id != selected.id) return;
+                if (owner)
+                {
+                    const auto fader = NativeAuthoringHost::faderKey("intuitive-voicing", selected.id, selected.request);
+                    if (fader) safe->appendFromProgramme(owner->topologyEpoch, juce::String("intuitive-voicing"), fader);
+                }
+                else safe->requestWorkspace(Workspace::mixer, true, {token, {}, false, true, "intuitive-voicing"});
+                return;
+            }
+            if (selected.kind != FirstEffectTray::Kind::library && selected.kind != FirstEffectTray::Kind::builtin) return;
+            const bool library = selected.kind == FirstEffectTray::Kind::library;
+            const auto filter = library ? selected.request : juce::String();
+            if (owner)
+            {
+                if (adding) safe->appendFromProgramme(owner->topologyEpoch, selected.id, 0, filter);
+                else safe->selectProgrammeStarter(owner->topologyEpoch, selected.id, filter);
+            }
+            else safe->requestWorkspace(Workspace::mixer, true,
+                {{}, {}, false, adding, library ? juce::String("library") : selected.id, filter});
+        });
 }
 bool SystemControlView::offerQuickAppend(juce::Component& anchor, AddOrigin origin)
 {
@@ -42148,15 +43895,17 @@ void SystemControlView::appendLiveStarter(const juce::String& id, AddOrigin orig
     notice = juce::String::fromUTF8("正在接入效果，当前声音继续播放。");
     updateControls();
 }
-void SystemControlView::appendFromProgramme(uint64_t epoch, std::optional<juce::String> selection)
+void SystemControlView::appendFromProgramme(uint64_t epoch, std::optional<juce::String> selection,
+                                             uintptr_t fader, const juce::String& filter)
 {
     if (!programmeReadout.isShowing() || !programmeReadout.isEnabled() || !workspaceMixer.isEnabled()
         || workspace != Workspace::system || mixerOpen || embeddedCabinet || inspection != Inspection::none
         || advancedSettingsOpen || epoch != mixerTopologyEpoch || !programmeReadout.data().appendAtOutput
         || !insertChangeAllowed() || !programmeAppendAvailable() || inputTest.active() || inputTestReadbackDeadline) return;
     if (!selection)
-        if (auto* key = programmeReadout.findChildWithID("programme-append-output"); key && offerQuickAppend(*key, AddOrigin::programme)) return;
-    if (selection && selection->isNotEmpty()) { addFromProgramme(*selection, quickOutputTail()); return; }
+        if (auto* key = programmeReadout.findChildWithID("programme-append-output"); key
+            && (offerListeningEffects(true, key) || offerQuickAppend(*key, AddOrigin::programme))) return;
+    if (selection && selection->isNotEmpty()) { addFromProgramme(*selection, quickOutputTail(), fader); return; }
     const auto owner = *mixerTopologyOwner;
     requestWorkspace(Workspace::mixer);
     if (workspacePending || !liveMixerReady() || !mixer || !liveMachineChoiceOwnerCurrent(owner)
@@ -42164,9 +43913,10 @@ void SystemControlView::appendFromProgramme(uint64_t epoch, std::optional<juce::
     auto* cabinet = mountedCabinet(*mixer);
     if (!cabinet || !cabinet->hasMixerAppendTarget("OUTPUT") || !cabinet->revealChannelInsertRack("OUTPUT")
         || !cabinet->hasGuidedRackInsertionTarget() || cabinet->selectedMixerChannel() != "OUTPUT") return;
-    appendFromOutputRack(true, selection);
+    appendFromOutputRack(true, selection, filter);
 }
-void SystemControlView::appendFromOutputRack(bool fromProgramme, const std::optional<juce::String>& selection)
+void SystemControlView::appendFromOutputRack(bool fromProgramme, const std::optional<juce::String>& selection,
+                                              const juce::String& filter)
 {
     const auto* rack = mixer ? mountedCabinet(*mixer) : nullptr;
     if (!liveInsertChangeReady() || !rack || !rack->hasGuidedRackInsertionTarget()
@@ -42178,6 +43928,7 @@ void SystemControlView::appendFromOutputRack(bool fromProgramme, const std::opti
     }
     rememberLiveCabinet();
     cabinetReturn.openFullLibrary = selection.has_value();
+    if (cabinetReturn.openFullLibrary && validEffectFilter(filter)) cabinetReturn.insertSearch = filter;
     cabinetReturn.draftMixerChannel = "OUTPUT";
     cabinetReturn.appendBase = mixerTargetTopology.connections;
     startAuthoring(false);
@@ -42330,7 +44081,8 @@ void SystemControlView::EditorBypassButton::paintButton(juce::Graphics& g, bool 
     auto row = getLocalBounds().reduced(2, 4).translated(0, down ? 1 : 0);
     const auto rocker = row.removeFromRight(60);
     hifi::screenText(g, juce::String::fromUTF8("此效果"), row, 14.f, hifi::ink, juce::Justification::centred);
-    hifi::effectSwitchFace(g, rocker, !getToggleState(), false, 1.f);
+    const auto contact = hifi::controlPose(*this, false, false, getToggleState() ? 0.f : 1.f);
+    hifi::effectSwitchFace(g, rocker, !getToggleState(), false, 1.f, contact.position);
     if (const bool focus = hasKeyboardFocus(false); focus || over || down)
     {
         g.setColour(hifi::copper.withAlpha(focus ? 1.f : .6f));
@@ -42411,7 +44163,7 @@ void SystemControlView::LiveMachineRail::paintListBoxItem(int row, juce::Graphic
         g.drawRoundedRectangle(bounds.toFloat().reduced(.5f), 3.f, 1.f);
     }
     const auto hint = interactionHint(choice.itemId);
-    hifi::machineReadout(g, bounds.reduced(9, 0), choice.screenName, hint.isEmpty() ? choice.screenPath : hint,
+    hifi::machineReadout(g, bounds.reduced(9, 0), choice.screenName, hint.isEmpty() ? choice.displayPath() : hint,
                          current ? hifi::copper : canNavigate || hint.isNotEmpty() ? hifi::ink : hifi::muted);
 }
 void SystemControlView::LiveMachineRail::listBoxItemClicked(int row, const juce::MouseEvent& event)
@@ -42486,6 +44238,7 @@ void SystemControlView::refreshLiveMachineChoice()
         const bool single = active && (active->controlFamily == "intuitive-voicing" || active->controlFamily == "intuitive-tone")
             && liveMachineNavigationReady();
         liveMachineChoice.setEnabled(enabled || single);
+        liveEffectKeys.setEnabled(enabled && liveEditorAccepted);
         if (auto* header = liveMachineRail.getHeaderComponent()) header->setEnabled(enabled && liveEditorAccepted);
         if (editorSearch && (choicesChanged || !(enabled || single) || !liveEditorAccepted)) dismissEditorSearch();
         liveMachinePrevious.setEnabled(enabled && liveEditorAccepted && adjacentLiveMachineItem(-1));
@@ -42564,7 +44317,7 @@ void SystemControlView::refreshLiveMachineChoice()
                 if (bound == mixerTargetTopology.endpoints.end()) continue;
                 const auto off = (state.lanes[lane].slots[slot].flags & 1u) != 0;
                 choices.push_back({endpoint.id, off ? item.caption + juce::String::fromUTF8("  ·  已关闭") : item.caption, lane, slot, 0,
-                    item.screenName, off ? juce::String::fromUTF8("已关闭 · ") + item.screenPath : item.screenPath});
+                    item.screenName, item.screenPath, off});
             }
         }
     bool choicesChanged = false;
@@ -42575,7 +44328,7 @@ void SystemControlView::refreshLiveMachineChoice()
     {
         const auto& a = choices[n]; const auto& b = liveMachineChoices[n];
         same = a.endpoint == b.endpoint && a.caption == b.caption && a.lane == b.lane && a.slot == b.slot
-            && a.screenName == b.screenName && a.screenPath == b.screenPath;
+            && a.screenName == b.screenName && a.screenPath == b.screenPath && a.bypassed == b.bypassed;
     }
     if (!same)
     {
@@ -42591,6 +44344,18 @@ void SystemControlView::refreshLiveMachineChoice()
             liveMachineChoice.addItem(choice.caption, choice.itemId);
             liveMachineChoices.push_back(std::move(choice));
         }
+        std::vector<EffectOrderKeys::Item> keys;
+        const auto* outputStrip = cabinet ? cabinet->deskProjection().strip("OUTPUT") : nullptr;
+        if (outputStrip && !outputStrip->complex && liveMachineChoices.size() == outputStrip->inserts.size()
+            && liveMachineChoices.size() >= 2 && liveMachineChoices.size() <= 4)
+        {
+            for (const auto& choice : liveMachineChoices)
+            {
+                if (choice.endpoint != outputStrip->inserts[keys.size()]) { keys.clear(); break; }
+                keys.push_back({choice.itemId, choice.screenName, choice.screenPath, choice.bypassed});
+            }
+        }
+        liveEffectKeys.replace(keys, liveEffectKeys.visibleLamp());
     }
     liveMachineProjectionKey = key; liveMachineProjectionValid = true;
     }
@@ -42608,7 +44373,7 @@ void SystemControlView::refreshLiveMachineChoice()
             [&](const auto& item) { return item.itemId == liveMachineCurrentItemId; });
         const bool found = current != liveMachineChoices.end();
         hifi::setMachineReadout(liveMachineChoice, found ? current->screenName : juce::String(),
-                                found ? current->screenPath : juce::String());
+                                found ? current->displayPath() : juce::String());
         liveMachineChoice.setTooltip((found ? current->caption + "\n" : juce::String())
             + juce::String::fromUTF8("点击查找和切换效果。Ctrl+F 查找听感，F6 进入当前面板。"));
     }
@@ -42748,6 +44513,9 @@ bool SystemControlView::sendLiveMixerCommand(control::Command command, PageLayou
         updateControls(); return false;
     }
     liveEditorHost->slot.hide();
+    if (liveEditorHost->folded && (command.lane != liveEditorLane || command.slot != liveEditorSlot
+        || !mixerTopologyCurrent() || !liveEditorHost->foldedChildReady()))
+        liveEditorHost->releaseHold();
     if (!controls.send(command)) { notice = controls.lastError(); updateControls(); return false; }
     if (liveEditorHost->slot.holdsInspection())
         NativeEditorWake::request(liveEditorHost->workerPid);
@@ -42780,10 +44548,16 @@ void SystemControlView::returnFromLiveEditor(EditorDestination destination)
 }
 void SystemControlView::setEditorDestination(EditorDestination destination)
 {
-    if (editorDestination == destination && editorReturn.getButtonText().isNotEmpty()) return;
+    const bool same = editorDestination == destination;
     editorDestination = destination;
-    editorReturn.setButtonText(juce::String::fromUTF8(destination == EditorDestination::devices ? "返回设备" : "收起面板"));
-    editorReturn.setTooltip(juce::String::fromUTF8(destination == EditorDestination::devices
+    const bool focused = listeningEditor();
+    static const auto rack = juce::String::fromUTF8("效果架"), devices = juce::String::fromUTF8("返回设备"),
+                      collapse = juce::String::fromUTF8("收起面板");
+    const auto& caption = focused ? rack : destination == EditorDestination::devices ? devices : collapse;
+    if (same && editorReturn.getButtonText() == caption) return;
+    editorReturn.setButtonText(caption);
+    editorReturn.setTooltip(juce::String::fromUTF8(focused ? "返回效果架，保留调音，声音继续处理。"
+        : destination == EditorDestination::devices
         ? "关闭面板，返回设备。声音继续处理。"
         : destination == EditorDestination::system ? "收起面板，查看完整机柜。声音继续处理。"
         : "收起面板，声音继续处理。也可在标题栏按 Esc。"));
@@ -42825,13 +44599,18 @@ void SystemControlView::EditorSizeButton::paintButton(juce::Graphics& g, bool ov
 }
 void SystemControlView::setLiveEditorExpanded(bool expanded)
 {
+    const bool focused = listeningEditor();
+    if (focused && followLivePanelHeight) expanded = true;
     const bool fitted = expanded && followLivePanelHeight;
-    const auto caption = juce::String::fromUTF8(fitted ? "显示机架" : expanded ? "还原布局" : "放大面板");
+    const auto caption = juce::String::fromUTF8(focused ? (expanded ? "显示机架" : "只看效果")
+        : fitted ? "显示机架" : expanded ? "还原布局" : "放大面板");
     if (liveEditorExpand.getButtonText() == caption && liveEditorExpand.getToggleState() == expanded) return;
     liveEditorExpand.setToggleState(expanded, juce::dontSendNotification);
     liveEditorExpand.setButtonText(caption);
     liveEditorExpand.setTitle(caption);
-    liveEditorExpand.setTooltip(juce::String::fromUTF8(fitted
+    liveEditorExpand.setTooltip(juce::String::fromUTF8(focused
+        ? (expanded ? "在当前效果下方显示机架。" : "收起下方机架，只显示当前效果。")
+        : fitted
         ? "面板较高，已暂时收起下方机架。点击可显示机架，切换效果时保留你的布局。"
         : expanded
         ? "恢复机架预览和原来的分区高度。"
@@ -42849,7 +44628,7 @@ void SystemControlView::closeLiveEditor(EditorExit exit)
     if (liveEditorHost)
     {
         liveEditorHost->pendingFader = 0;
-        liveEditorHost->slot.endInspection();
+        liveEditorHost->releaseHold();
         liveEditorHost->slot.hide();
     }
     liveMachineRequested.reset();
@@ -42859,9 +44638,16 @@ void SystemControlView::closeLiveEditor(EditorExit exit)
     liveEditorClosePending = liveEditorHost && controls.connected();
     if (liveEditorClosePending && controls.current() && !controls.pendingCount())
     {
-        if (exit == EditorExit::inspection) liveEditorHost->slot.keepForInspection(controls.snapshot().editor, liveEditorHost->workerPid);
+        const auto& surface = controls.snapshot().editor;
+        const bool fold = owner && surface.hwnd == liveEditorHost->admittedChild
+            && GetTickCount64() < liveEditorHost->foldDeadline;
+        if (exit == EditorExit::inspection || fold)
+        {
+            liveEditorHost->slot.keepForInspection(surface, liveEditorHost->workerPid);
+            liveEditorHost->folded = fold && liveEditorHost->slot.holdsInspection();
+        }
         if (!controls.send({0, control::Op::editor, liveEditorLane, liveEditorSlot, 0}))
-            liveEditorHost->slot.endInspection();
+            liveEditorHost->releaseHold();
     }
     resized(); liveMachineCurrentItemId = 0; updateControls(); repaint();
     if (!isShowing() || juce::Component::getCurrentlyModalComponent()) return;
@@ -42885,7 +44671,7 @@ void SystemControlView::retireLiveEditor()
     liveMachineRequested.reset(); liveMachineCurrentItemId = 0;
     if (liveEditorHost)
     {
-        liveEditorHost->slot.endInspection();
+        liveEditorHost->releaseHold();
         liveEditorHost->slot.hide(); retiredEditorHosts.push_back(std::move(liveEditorHost));
     }
     const bool hadPanel = liveEditorPanel;
@@ -42912,12 +44698,19 @@ void SystemControlView::pollLiveEditor()
     { retireLiveEditor(); return; }
     // An open slot cannot be offered again until close is acknowledged.
     // Back consumes the origin before its own open is acknowledged.
-    const auto heldChild = liveEditorHost->slot.heldInspectionChild();
-    if (heldChild)
+    const auto heldChild = liveEditorHost->folded ? 0 : liveEditorHost->slot.heldInspectionChild();
+    if (liveEditorHost->slot.holdsInspection())
     {
         const bool inFlight = (liveEditorClosePending || liveEditorPanel) && controls.hasPending(control::Op::editor);
-        if (!inFlight && (!inspectionOriginCurrent() || !inspectionEditorCommand(inspectionOrigin)))
-            liveEditorHost->slot.endInspection();
+        if (liveEditorHost->folded)
+        {
+            if (GetTickCount64() >= liveEditorHost->foldDeadline || workspacePending
+                || (!inFlight && (liveEditorPanel || !liveMixerReady() || !mixerTopologyCurrent()
+                    || !liveEditorHost->foldedChildReady())))
+                liveEditorHost->releaseHold();
+        }
+        else if (!inFlight && (!inspectionOriginCurrent() || !inspectionEditorCommand(inspectionOrigin)))
+            liveEditorHost->releaseHold();
     }
     if (!controls.current())
     {
@@ -42949,6 +44742,11 @@ void SystemControlView::pollLiveEditor()
         && liveEditorHost->slot.accepts(surface, liveEditorHost->workerPid))
     {
         const bool first = !liveEditorAccepted;
+        if (first && liveEditorHost->admittedChild != surface.hwnd)
+        {
+            liveEditorHost->admittedChild = surface.hwnd;
+            liveEditorHost->foldDeadline = GetTickCount64() + 4500;
+        }
         const auto panelHeight = NativeAuthoringHost::acceptedPanelHeight(surface);
         const bool newSize = std::exchange(liveEditorHost->minimumPanelHeight, panelHeight) != panelHeight;
         auto* trace = first ? EditorWaitPaintProbe::active : nullptr;
@@ -42967,7 +44765,8 @@ void SystemControlView::pollLiveEditor()
         };
         const bool returning = first && !switched && heldChild == surface.hwnd && !liveEditorClosePending
             && !workspacePending && inspection == Inspection::none && liveEditorIssue.isEmpty()
-            && mixer && (mixerViewport.isShowing() || (liveEditorExpand.getToggleState() && liveEditorExpand.isShowing()))
+            && mixer && (mixerViewport.isShowing() || (liveEditorExpand.getToggleState()
+                && (liveEditorExpand.isShowing() || (listeningEditor() && editorReturn.isShowing()))))
             && mixerTopologyCurrent() && liveMixerReady();
         const auto waiting = returning ? std::optional{regions()} : std::nullopt;
         // Size the newly admitted editor before showing the native child.
@@ -43253,8 +45052,9 @@ void SystemControlView::showLiveMixer(std::optional<Workspace> requestedView)
             safe->captureLiveInsertChange(std::move(target), false);
             return;
         }
-        const bool searching = action == WorkerMixer::DraftAction::searchEffect;
-        if (searching && !listeningRequest(starterOrSearch)) return;
+        const bool catalogue = action == WorkerMixer::DraftAction::browseLibrary;
+        const bool searching = catalogue || action == WorkerMixer::DraftAction::searchEffect;
+        if (catalogue ? !validEffectFilter(starterOrSearch) : searching && !listeningRequest(starterOrSearch)) return;
         const auto starterEffect = searching ? juce::String() : starterOrSearch;
         const bool chooseEffect = action != WorkerMixer::DraftAction::edit;
         const bool parallel = action == WorkerMixer::DraftAction::parallelEffect;
@@ -43278,6 +45078,8 @@ void SystemControlView::showLiveMixer(std::optional<Workspace> requestedView)
             const bool insertion = (searching || action == WorkerMixer::DraftAction::serialEffect)
                 && topologyReady && cabinet->hasGuidedRackInsertionTarget();
             if (searching && !insertion) return;
+            if (catalogue && (!cabinet->isStereoPassThrough() || cabinet->selectedMixerChannel() != "OUTPUT"
+                || !safe->programmeFirstEffectOrigin || !safe->liveMachineChoiceOwnerCurrent(*safe->programmeFirstEffectOrigin))) return;
             if (starterEffect.isNotEmpty() && (!insertion || !cabinet->showsStarterEffects())) return;
             if (insertion && !searching && starterEffect.isEmpty() && cabinet->selectedMixerChannel() == "OUTPUT"
                 && !safe->inputTest.active() && !safe->inputTestReadbackDeadline)
@@ -43291,6 +45093,11 @@ void SystemControlView::showLiveMixer(std::optional<Workspace> requestedView)
                 safe->cabinetReturn.appendBase = safe->mixerTargetTopology.connections;
             safe->cabinetReturn.starterEffect = starterEffect;
             if (searching) safe->cabinetReturn.insertSearch = starterOrSearch;
+            if (catalogue)
+            {
+                safe->cabinetReturn.draftMixerChannel = "OUTPUT";
+                safe->cabinetReturn.openFullLibrary = true;
+            }
             safe->cabinetReturn.openParallelEffect = parallel;
             if (parallel) safe->cabinetReturn.parallelBaseRoutes = safe->mixerTargetTopology.connections;
             safe->startAuthoring(false);
@@ -43316,7 +45123,8 @@ bool SystemControlView::holdingDrawerForMeasurements() const
 {
     return !liveEditorPanel && liveEditorClosePending && workspacePending && requestedWorkspace == Workspace::system
         && (requestedAccessory == WorkspaceAccessory::signal || requestedAccessory == WorkspaceAccessory::status)
-        && liveEditorHost && liveEditorHost->slot.holdsInspection() && liveEditorCabinetState.isActive();
+        && liveEditorHost && !liveEditorHost->folded && liveEditorHost->slot.holdsInspection()
+        && liveEditorCabinetState.isActive();
 }
 void SystemControlView::restoreDrawerCabinet()
 {
@@ -43366,32 +45174,40 @@ void SystemControlView::layoutLiveMixer()
         || (child == &liveAuditionStatus && !liveEditorPanel); };
     const bool rackPresets = rackPresetMenuActive();
     const bool rackComparison = mixer && audioRunning();
+    const bool compareTools = showRackComparisonTools();
+    const bool hasMessage = !feedback.getText().isEmpty() || rackToolsOpen || (!listeningRack() && !listeningEditor());
     // The same physical contacts must remain under the pointer while a
     // drawer opens, closes or the output fader scrolls out of the viewport.
     const auto space = LivePanelSpace::in(getWidth(), getHeight());
     const int monitorTop = liveEditorPanel || rackComparison ? space.monitorTop : getHeight() - 74;
     const auto cabinetBody = liveEditorPanel ? space.split
         : juce::Rectangle<int>(16, 76, getWidth() - 32, juce::jmax(1, getHeight() - 160));
+    if (mixer) mixer->setListeningStack(listeningRack() && rackComparison, rackToolsOpen);
     if (liveEditorPanel || rackComparison) layoutMonitorStrip(monitorTop);
     if (liveEditorPanel)
     {
         if (mixer) mixer->setComparisonInHost(true);
         constexpr int minimumRailWindowWidth = 1720, machineRailWidth = 224;
+        const bool focused = listeningEditor();
+        const bool folded = focused && !rackToolsOpen;
+        setEditorDestination(editorDestination);
+        if (focused && followLivePanelHeight && !liveEditorExpand.getToggleState()) setLiveEditorExpanded(true);
         const bool expanded = liveEditorExpand.getToggleState();
         // Auto fit borrows only height. Keep the machine list under the
         // pointer when switching between tall and short panels.
-        const bool showMachineRail = (!expanded || followLivePanelHeight) && mixer && mixer->isMixerView() && liveMachineChoices.size() > 1
+        const bool showMachineRail = !focused && (!expanded || followLivePanelHeight) && mixer && mixer->isMixerView() && liveMachineChoices.size() > 1
             && getWidth() >= minimumRailWindowWidth;
-        const auto appendOwner = liveEditorRackOwner(EditorRackChange::append);
+        const auto appendOwner = folded ? juce::String{} : liveEditorRackOwner(EditorRackChange::append);
         const bool showAppend = appendOwner.isNotEmpty();
-        const bool showReplace = showAppend || liveEditorRackOwner(EditorRackChange::replace).isNotEmpty();
+        const bool showReplace = !folded && (showAppend || liveEditorRackOwner(EditorRackChange::replace).isNotEmpty());
         constexpr int fullAppendWidth = 92, compactAppendWidth = 40;
         constexpr int arrowWidth = 34, nameWidth = 152;
-        const auto header = workspaceHeaderLayout(getWidth(), true);
-        const int selectorStart = header.back.getRight() + 8;
+        const auto header = focused ? listeningEditorHeader(getWidth()) : workspaceHeaderLayout(getWidth(), true);
+        const int rightEdge = folded ? header.tutorial.getX() - 132 : header.measure.getX();
+        const int selectorStart = (focused && !folded ? header.nodes : header.back).getRight() + (focused ? 14 : 8);
         constexpr int arrowSelectorWidth = nameWidth + 2 * arrowWidth;
         const bool hasAdjacentMachines = !showMachineRail && liveMachineChoices.size() > 1;
-        const int available = header.measure.getX() - selectorStart - (showReplace ? 56 : 10);
+        const int available = rightEdge - selectorStart - (showReplace ? 56 : 10);
         const int minimumSelector = hasAdjacentMachines ? arrowSelectorWidth : nameWidth;
         constexpr int undoWidth = 76;
         const bool showUndoAdd = available >= minimumSelector + (showAppend ? compactAppendWidth : 0) + undoWidth
@@ -43400,31 +45216,37 @@ void SystemControlView::layoutLiveMixer()
         const bool iconAppend = showAppend && headerRoom < minimumSelector + fullAppendWidth;
         const int appendWidth = !showAppend ? 0 : iconAppend ? compactAppendWidth : fullAppendWidth;
         const int selectorWidth = juce::jmax(1, headerRoom - appendWidth);
-        const bool showMachineArrows = hasAdjacentMachines && selectorWidth >= arrowSelectorWidth;
+        const bool direct = folded && hasAdjacentMachines && liveEffectKeys.fits(selectorWidth, liveMachineCurrentItemId);
+        const bool showMachineArrows = hasAdjacentMachines && !direct && selectorWidth >= arrowSelectorWidth;
         for (auto* child : getChildren()) if (!workspaceHeader(child)) child->setVisible(child == &editorReturn || (showReplace && child == &editorReplace)
             || child == (showMachineRail ? static_cast<juce::Component*>(&liveMachineRail) : &liveMachineChoice)
+            || (direct && child == &liveEffectKeys)
             || (showMachineArrows && (child == &liveMachinePrevious || child == &liveMachineNext))
-            || child == &liveEditorLatency || child == &liveEditorExpand
+            || (child == &liveEditorLatency && (!folded || liveEditorLatency.getText().isNotEmpty()))
+            || (!folded && child == &liveEditorExpand)
             || (showAppend && child == &editorAppend) || (showUndoAdd && child == &editorUndoAdd)
             || (!expanded && (child == &mixerViewport || child == &liveEditorDivider)) || child == &start || child == &monitorGain
-            || child == &monitorMute || child == &monitorNumber || child == &monitorReference || child == &monitorMatch
-            || child == &monitorMatchStatus || child == &liveAuditionStatus || (rackPresets && child == &sessionButton)
-            || child == &saveButton || child == &editorBypass || child == &feedback);
+            || child == &monitorMute || child == &monitorNumber || child == &monitorReference
+            || (compareTools && (child == &monitorMatch || child == &monitorMatchStatus))
+            || child == &liveAuditionStatus || (rackPresets && child == &sessionButton)
+            || child == &saveButton || child == &editorBypass || (hasMessage && child == &feedback));
         editorReturn.setBounds(header.back);
-        const int rowY = header.back.getY(), rowHeight = header.back.getHeight();
-        liveEditorExpand.setBounds(header.measure.getX() - 119, rowY - 28, 110, 28);
-        const int latencyX = header.back.getX() + 8;
-        liveEditorLatency.setBounds(latencyX, rowY - 25, juce::jmax(1, liveEditorExpand.getX() - latencyX - 6), 22);
+        const int rowY = folded ? 24 : focused ? 30 : header.back.getY();
+        const int rowHeight = focused && !folded ? 36 : header.back.getHeight();
+        liveEditorExpand.setBounds(rightEdge - 119, rowY - 28, 110, 28);
+        const int latencyX = focused ? selectorStart : header.back.getX() + 8;
+        const int latencyEnd = folded ? rightEdge - 10 : liveEditorExpand.getX() - 6;
+        liveEditorLatency.setBounds(latencyX, folded ? 4 : rowY - 25, juce::jmax(1, latencyEnd - latencyX), folded ? 19 : 22);
         auto machineSelector = juce::Rectangle<int>(selectorStart, rowY, selectorWidth, rowHeight);
         editorReplace.setBounds(machineSelector.getRight() + 6, rowY, 40, rowHeight);
         if (showAppend) editorAppend.setBounds(editorReplace.getRight() + 6, rowY, appendWidth - 6, rowHeight);
-        if (showUndoAdd) editorUndoAdd.setBounds(header.measure.getX() - undoWidth - 2, rowY, undoWidth - 8, rowHeight);
+        if (showUndoAdd) editorUndoAdd.setBounds(rightEdge - undoWidth - 2, rowY, undoWidth - 8, rowHeight);
         if (showMachineArrows)
         {
             liveMachinePrevious.setBounds(machineSelector.removeFromLeft(arrowWidth).withTrimmedRight(4));
             liveMachineNext.setBounds(machineSelector.removeFromRight(arrowWidth).withTrimmedLeft(4));
         }
-        liveMachineChoice.setBounds(machineSelector);
+        liveMachineChoice.setBounds(liveEffectKeys.place(machineSelector, liveMachineChoice, direct));
         refreshLiveEditorRackActions(appendOwner == "OUTPUT");
         editorReturn.setEnabled(!controls.savePending());
         auto* contextCabinet = mixer ? mountedCabinet(*mixer) : nullptr;
@@ -43573,9 +45395,10 @@ void SystemControlView::layoutLiveMixer()
     }
     feedback.setBounds(feedbackX, monitorTop, juce::jmax(1, feedbackRight - feedbackX), rackComparison ? 44 : 48);
     for (auto* child : getChildren()) if (!workspaceHeader(child))
-        child->setVisible(child == &mixerViewport || child == &start || child == &feedback
+        child->setVisible(child == &mixerViewport || child == &start || (hasMessage && child == &feedback)
             || (rackPresets && child == &sessionButton)
-            || (rackComparison && (child == &monitorReference || child == &monitorMatch || child == &monitorMatchStatus))
+            || (rackComparison && (child == &monitorReference
+                || (compareTools && (child == &monitorMatch || child == &monitorMatchStatus))))
             || (rackComparison && !fixedOutputOwnsMaster
                 && (child == &monitorGain || child == &monitorNumber || child == &monitorMute)));
 }
@@ -43595,24 +45418,28 @@ bool SystemControlView::showingCabinetStartup() const noexcept
 }
 void SystemControlView::layoutEmbeddedCabinet()
 {
-    // The admitted cabinet already owns Save/Return and the Rack menu's exit
-    // confirmation. Keep a parent exit only while that surface is unavailable.
-    const bool needsParentExit = !surfaceAccepted || authored.phase != RouteProcess::Phase::active;
-    // The stopped admitted cabinet owns its editing controls. Only its inert
-    // Power may disappear; running Stop and enabled cancel/recovery actions
-    // retain the full footer, even when audio is between route owners.
-    const bool compact = !needsParentExit && !ownsRoute() && !start.isEnabled()
-        && !outputSwitch && !bufferPreparing && !closing;
-    for (auto* child : getChildren()) if (!isFloatingHint(child))
+    // The quiet rack already has Home on the fixed rail while opening.
+    // Keep the fallback exit for the full desk, an unavailable surface,
+    // a live draft or any route that still owns transport/recovery.
+    const bool opening = showingCabinetStartup();
+    const bool quiet = !ownsRoute() && !start.isEnabled() && !outputSwitch && !bufferPreparing && !closing;
+    const bool needsParentExit = (!surfaceAccepted || authored.phase != RouteProcess::Phase::active)
+        && !(opening && quiet && listeningRack() && requestedWorkspace == Workspace::mixer);
+    const bool compact = !needsParentExit && quiet;
+    // layoutWorkspaceHeader owns navigation. Re-showing hidden tools on
+    // every engine poll would dislodge focus and invalidate the whole rail.
+    for (auto* child : getChildren()) if (!isFloatingHint(child) && !isWorkspaceHeaderControl(child))
         child->setVisible((child == &start && !compact) || child == &feedback || (child == &editButton && needsParentExit)
-        || child == &workspaceSystem || child == &workspaceNodes || child == &workspaceMixer
-        || child == &signalButton || child == &soundSettings || child == &setupButton || child == &liveAuditionStatus);
+        || child == &liveAuditionStatus);
     const int top = getHeight() - 74;
     start.setBounds(24, top, 172, 48); editButton.setBounds(208, top, 128, 48);
     const int feedbackX = compact ? 24 : needsParentExit ? 348 : 208;
     feedback.setBounds(feedbackX, compact ? getHeight() - 30 : top,
         juce::jmax(1, getWidth() - feedbackX - 24), compact ? 24 : 48);
-    authoringHost.place(*this, {0, 76, getWidth(), juce::jmax(1, getHeight() - (compact ? 112 : 160))});
+    // The child draws its first frame while hidden. Size that frame for
+    // admission, even if the parent still needs its own loading controls.
+    const bool tallSlot = compact || (opening && quiet);
+    authoringHost.place(*this, {0, 76, getWidth(), juce::jmax(1, getHeight() - (tallSlot ? 112 : 160))});
 }
 bool SystemControlView::canShowInspection() const
 {
@@ -43641,6 +45468,7 @@ void SystemControlView::showSystemWiring(bool fromMeasurements)
     returnAfterPreparedWiring = false;
     ingressHelpReturnToWiring = false;
     wiringReturnToMeasurements = fromMeasurements && signalInspector != nullptr;
+    detailedConnection = false;
     if (!systemWiring)
     {
         systemWiring = std::make_unique<SystemWiringPanel>();
@@ -43763,6 +45591,20 @@ void SystemControlView::showSystemWiring(bool fromMeasurements)
             if (safe->canCheckAndListen()) safe->startSystemWiringPreparation(WiringStart::listen);
             else if (safe->start.isEnabled() && safe->preparedSystemWiringCurrent())
                 safe->onPowerPressed(true);
+        };
+        systemWiring->previewCable.onClick = [safe]
+        {
+            if (!safe || !safe->systemWiring || safe->installedIngressMenuOrigin) return;
+            auto& key = safe->systemWiring->previewCable;
+            if (!key.isVisible() || !key.isEnabled() || key.isCurrentlyBlockedByAnotherModalComponent()) return;
+            const auto pair = safe->recommendedWiringInput();
+            const auto physical = safe->currentWindowsListeningOutput();
+            if (pair.receiver.isEmpty() || !key.matchesPair(pair.playback, pair.receiver, physical, safe->systemOutputBindingRevision))
+            {
+                safe->updateControls();
+                return;
+            }
+            safe->previewWiringInput(pair, physical, physical);
         };
         systemWiring->selectOnly.onClick = [safe]
         {
@@ -43899,6 +45741,8 @@ bool SystemControlView::mainInputPopupReady() const
 }
 bool SystemControlView::installedIngressOriginReady(InstalledIngressOrigin origin) const
 {
+    if (origin == InstalledIngressOrigin::settingsInput)
+        return canEditSettingsDevices() && source.isVisible() && source.isEnabled() && source.getNumItems() > 0;
     return origin == InstalledIngressOrigin::mainInput ? mainInputPopupReady()
         : systemWiring && systemWiringEditable() && inspection == Inspection::wiring;
 }
@@ -43964,7 +45808,10 @@ bool SystemControlView::applyWiringInput(const juce::String& nativeId, EndpointF
 }
 bool SystemControlView::showMainInputPopup()
 {
-    if (!mainInputPopupReady()) return false;
+    const auto origin = advancedSettingsOpen ? InstalledIngressOrigin::settingsInput : InstalledIngressOrigin::mainInput;
+    // A late press while leaving Settings must not fall through to the
+    // raw picker. Only a still-visible selector may consume a result.
+    if (!installedIngressOriginReady(origin)) return advancedSettingsOpen;
     retireInstalledIngressPopup();
     if (installedIngressScan)
     {
@@ -43972,10 +45819,11 @@ bool SystemControlView::showMainInputPopup()
         // The original lookup can finish, but it can no longer open a menu.
         ++installedIngressMenuEpoch;
         installedIngressMenuOrigin.reset();
-        source.showRawPopup();
+        if (origin == InstalledIngressOrigin::settingsInput) showInstalledIngressMenu({}, origin, false);
+        else source.showRawPopup();
         updateControls();
     }
-    else startInstalledIngressScan(InstalledIngressOrigin::mainInput);
+    else startInstalledIngressScan(origin);
     return true;
 }
 void SystemControlView::openInstalledIngressHelp(InstalledIngressOrigin origin)
@@ -44235,7 +46083,8 @@ void SystemControlView::startInstalledIngressScan(InstalledIngressOrigin origin,
     {
         installedIngressScan.reset();
         installedIngressMenuOrigin.reset();
-        if (origin == InstalledIngressOrigin::mainInput) source.showRawPopup();
+        if (origin == InstalledIngressOrigin::settingsInput) showInstalledIngressMenu({}, origin, false);
+        else if (origin == InstalledIngressOrigin::mainInput) source.showRawPopup();
         else if (!chooseOffered && excludeReceiver.isEmpty()) systemWiring->input.showRawPopup();
         else notice = juce::String::fromUTF8("入口查找未完成；可以重试或手动选择。");
     }
@@ -44465,7 +46314,7 @@ void SystemControlView::showInstalledIngressMenu(const std::vector<InstalledIngr
     auto manualDevices = main ? std::vector<AudioEndpoint>{} : endpoints;
     auto menu = installedIngressMenu(entries, offerHelp, manualDevices);
     auto select = installedIngressSelection(entries, origin, offerHelp, std::move(manualDevices));
-    auto& anchor = main ? source : systemWiring->input;
+    auto& anchor = origin == InstalledIngressOrigin::wiring ? systemWiring->input : source;
     menu.setLookAndFeel(&anchor.getLookAndFeel());
     const juce::Component::SafePointer<SystemControlView> safe(this);
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&anchor).withDeletionCheck(anchor)
@@ -44479,6 +46328,42 @@ static bool isCurrentInstalledIngress(const juce::var& config, const AudioEndpoi
     return config["sourceId"].toString().equalsIgnoreCase(juce::String(selected.id.c_str()))
         && config["sourceMode"].toString() == (pairedPlayback ? "capture" : "loopback")
         && (!pairedPlayback || playbackTarget.equalsIgnoreCase(juce::String(pairedPlayback->id.c_str())));
+}
+
+size_t SystemControlView::preferredCableIndex(const std::vector<InstalledIngress>& entries, const juce::String& outputId) const
+{
+    // A name distinguishes the standard playback pin from its 16ch sibling
+    // only after discovery has identified the cable and its receiving end.
+    size_t preferred = entries.size();
+    if (entries.size() > 1)
+        for (size_t i = 0; i < entries.size(); ++i)
+        {
+            const auto& item = entries[i];
+            if (item.kind != InstalledIngressKind::vbCable
+                || !juce::String(item.playback.name.c_str()).startsWithIgnoreCase("CABLE Input ")
+                || inputConflictsWithOutput(juce::String(item.endpoint.id.c_str()), item.endpoint.flow,
+                                            outputId, juce::String(item.playback.id.c_str()))) continue;
+            if (preferred != entries.size()) return entries.size();
+            preferred = i;
+        }
+    return preferred;
+}
+
+SystemControlView::IngressShortcut SystemControlView::recommendedWiringInput() const
+{
+    if (!systemWiring || !systemWiring->usesInlineRoute() || !systemWiring->showsConnectionPreview()
+        || systemWiring->previewInput || speakerSignal.active() || output.getSelectedId()
+        || firstWiringPresentation() != SystemWiringPanel::FirstRoute::chooseInput
+        || !offersInstalledIngressChoices()) return {};
+    const auto physical = currentWindowsListeningOutput();
+    const auto& entries = *latestInstalledIngresses;
+    const auto i = preferredCableIndex(entries, physical);
+    if (i == entries.size() || physical.isEmpty()) return {};
+    const auto choice = verifiedIngressShortcut(juce::String(entries[i].playback.id.c_str()), false);
+    if (choice.receiver.isEmpty() || !choice.receiver.equalsIgnoreCase(juce::String(entries[i].endpoint.id.c_str()))
+        || !knownCableReturn(choice.receiver, choice.playback)
+        || !physical.equalsIgnoreCase(firstWiringShortcutOutput(choice))) return {};
+    return choice;
 }
 
 juce::PopupMenu SystemControlView::installedIngressMenu(const std::vector<InstalledIngress>& entries, bool offerHelp,
@@ -44536,16 +46421,7 @@ juce::PopupMenu SystemControlView::installedIngressMenu(const std::vector<Instal
         return defaultRole(0, playback) && defaultRole(1, playback)
             && !conflicts(entry.endpoint, entry.kind == InstalledIngressKind::vbCable ? &playback : nullptr);
     };
-    // Only label a unique, already verified standard CABLE pair. A name
-    // alone must never establish the pair, bind an endpoint or start audio.
-    const auto standardPair = [&](const InstalledIngress& item)
-    {
-        return item.kind == InstalledIngressKind::vbCable
-            && juce::String(item.playback.name.c_str()).startsWithIgnoreCase("CABLE Input ")
-            && !conflicts(item.endpoint, &item.playback);
-    };
-    const auto preferred = compact && entries.size() > 1 && std::count_if(entries.begin(), entries.end(), standardPair) == 1
-        ? std::find_if(entries.begin(), entries.end(), standardPair) : entries.end();
+    const auto preferredIndex = compact ? preferredCableIndex(entries, outputId) : entries.size();
     const auto addEntry = [&](size_t i)
     {
         const auto& item = entries[i];
@@ -44563,7 +46439,7 @@ juce::PopupMenu SystemControlView::installedIngressMenu(const std::vector<Instal
                 });
             const bool secondary = hasStandardSibling && windows.isEmpty();
             const auto label = !compact || secondary ? cable + juce::String::fromUTF8(" · 录音端接收")
-                : preferred != entries.end() && &item == &*preferred ? juce::String::fromUTF8("推荐  ·  ") + cable : cable;
+                : i == preferredIndex ? juce::String::fromUTF8("推荐  ·  ") + cable : cable;
             add(secondary ? alternatives : menu, first + 1, label, item.endpoint, &item.playback);
             add(alternatives, first, cable + juce::String::fromUTF8(" · 播放端回采"), item.playback);
         }
@@ -44580,7 +46456,6 @@ juce::PopupMenu SystemControlView::installedIngressMenu(const std::vector<Instal
     };
     // Keep each choice ID bound to discovery order, even when display order
     // puts the already routed Windows entry first.
-    const auto preferredIndex = size_t(preferred - entries.begin());
     if (preferredIndex < entries.size()) addEntry(preferredIndex);
     for (size_t i = 0; i < entries.size(); ++i)
         if (i != preferredIndex && usesBothWindowsRoles(entries[i])) addEntry(i);
@@ -44621,6 +46496,30 @@ juce::PopupMenu SystemControlView::installedIngressMenu(const std::vector<Instal
     if (manualDevices.empty()) menu.addItem(manualInputChoice, juce::String::fromUTF8("手动选择输入设备…"));
     return menu;
 }
+// Both entry points stop here. No fall-through to selection, persistence or playback.
+void SystemControlView::previewWiringInput(const IngressShortcut& choice, const juce::String& original,
+                                           const juce::String& proposedOutput)
+{
+    using Step = SystemWiringPanel::FirstRoute;
+    const auto step = firstWiringPresentation();
+    if ((step != Step::chooseInput && step != Step::connect && step != Step::queryingOutput)
+        || !systemWiring->showsConnectionPreview() || original.isEmpty() || proposedOutput.isEmpty()
+        || !original.equalsIgnoreCase(currentWindowsListeningOutput())
+        || choice != verifiedIngressShortcut(choice.playback, false)
+        || !proposedOutput.equalsIgnoreCase(firstWiringShortcutOutput(choice)))
+    {
+        notice = juce::String::fromUTF8(wiringShortcutChanged);
+        updateControls();
+        return;
+    }
+    systemWiring->previewInput = SystemWiringPanel::InputPreview{choice.playback, choice.receiver, original};
+    notice.clear();
+    juce::Component::SafePointer<SystemControlView> safe(this);
+    updateControls();
+    if (safe && safe->inspection == Inspection::wiring && safe->isShowing())
+        safe->systemWiring->focusNextControlAfterChoice();
+}
+
 std::function<void(int)> SystemControlView::installedIngressSelection(const std::vector<InstalledIngress>& entries,
     InstalledIngressOrigin origin, bool offerHelp, std::vector<AudioEndpoint> manualDevices)
 {
@@ -44665,6 +46564,11 @@ std::function<void(int)> SystemControlView::installedIngressSelection(const std:
         }
         if (choice == ingressChooseOutput && !entries.empty())
         {
+            if (origin == InstalledIngressOrigin::settingsInput)
+            {
+                if (safe->output.isShowing() && safe->output.isEnabled()) safe->output.grabKeyboardFocus();
+                return;
+            }
             safe->showSystemWiring();
             if (safe && safe->inspection == Inspection::wiring && safe->systemWiring
                 && safe->systemWiring->physical.isShowing() && safe->systemWiring->physical.isEnabled())
@@ -44674,7 +46578,7 @@ std::function<void(int)> SystemControlView::installedIngressSelection(const std:
         if (choice >= firstManualIngressDevice)
         {
             const auto index = size_t(choice - firstManualIngressDevice);
-            if (origin != InstalledIngressOrigin::wiring || index >= manualDevices.size()) return;
+            if (origin == InstalledIngressOrigin::mainInput || index >= manualDevices.size()) return;
             const auto& device = manualDevices[index];
             const auto id = juce::String(device.id.c_str());
             const auto config = safe->configuration();
@@ -44689,6 +46593,7 @@ std::function<void(int)> SystemControlView::installedIngressSelection(const std:
         }
         if (choice == manualInputChoice)
         {
+            if (origin == InstalledIngressOrigin::settingsInput) return;
             // Let the first popup finish before opening the original JUCE list.
             // Only that original list dispatches its real endpoint item IDs.
             safe->installedIngressMenuOrigin = origin;
@@ -44739,23 +46644,7 @@ std::function<void(int)> SystemControlView::installedIngressSelection(const std:
         {
             const IngressShortcut choiceToPreview{cable ? paired : juce::String(selected.id.c_str()),
                 cable ? juce::String(selected.id.c_str()) : juce::String(), false};
-            using Step = SystemWiringPanel::FirstRoute;
-            const auto step = safe->firstWiringPresentation();
-            if ((step != Step::chooseInput && step != Step::connect && step != Step::queryingOutput)
-                || !safe->systemWiring->showsConnectionPreview() || original.isEmpty() || proposedOutput.isEmpty()
-                || !original.equalsIgnoreCase(safe->currentWindowsListeningOutput())
-                || choiceToPreview != safe->verifiedIngressShortcut(choiceToPreview.playback, false)
-                || !proposedOutput.equalsIgnoreCase(safe->firstWiringShortcutOutput(choiceToPreview)))
-            {
-                safe->notice = juce::String::fromUTF8(wiringShortcutChanged);
-                safe->updateControls(); return;
-            }
-            safe->systemWiring->previewInput = SystemWiringPanel::InputPreview{
-                choiceToPreview.playback, choiceToPreview.receiver, original};
-            safe->notice.clear();
-            safe->updateControls();
-            if (safe && safe->inspection == Inspection::wiring && safe->isShowing())
-                safe->systemWiring->focusNextControlAfterChoice();
+            safe->previewWiringInput(choiceToPreview, original, proposedOutput);
             return;
         }
         const bool applied = safe->applyWiringInput(juce::String(selected.id.c_str()), selected.flow, paired);
@@ -44867,7 +46756,17 @@ bool SystemControlView::canReconnectAfterDeadline() const
 }
 int SystemControlView::reserveReconnectQuanta() const
 {
-    return canReconnectAfterDeadline() ? nextProcessingReserve() : 0;
+    if (!canReconnectAfterDeadline()) return 0;
+    const auto& fault = observed.routeStatus;
+    const auto faultMode = fault["outputMode"];
+    if ((faultMode == juce::var("shared") || faultMode == juce::var("shared-raw"))
+        && fault["requestedOutputPeriodFrames"].isInt() && fault["renderBufferFrames"].isInt())
+    {
+        const auto suggested = int(sharedCatchUpReserveQuanta(uint32_t(int(fault["requestedOutputPeriodFrames"])),
+            uint32_t(int(fault["renderBufferFrames"]))));
+        if (suggested > reserve.getSelectedId() && reserve.isItemEnabled(suggested)) return suggested;
+    }
+    return nextProcessingReserve();
 }
 int SystemControlView::nextOutputPeriodForDeadline() const
 {
@@ -45908,7 +47807,7 @@ void SystemControlView::updateWiringVolumeAlert(bool checking)
     const auto level = watch->level();
     using Level = PlaybackVolumeWatch::Level;
     if (level == Level::muted || level == Level::zero)
-        panel.setInputVolumeAlert(juce::String::fromUTF8(level == Level::muted ? "入口已静音" : "入口音量 0%"),
+        panel.setInputVolumeAlert(juce::String::fromUTF8(level == Level::muted ? "入口已静音 · 检查" : "入口音量 0% · 检查"),
             playbackDeviceName(watch->endpoint, endpoints), systemWiringEditable() && !installedIngressScan && !checking);
     else panel.setInputVolumeAlert({}, {}, false);
 }
@@ -46231,9 +48130,7 @@ void SystemControlView::updateSystemWiring()
         if (canListenAfterWiringReserveRepair() && wiringReserveListen->outputRate > 0)
         {
             const auto extraFrames = (wiringBufferAlternative - reserve.getSelectedId()) * int(transport::frames);
-            repairStatus = juce::String::fromUTF8("建议将处理余量从 ")
-                + juce::String(reserve.getSelectedId() * int(transport::frames)) + juce::String::fromUTF8(" 帧调到 ")
-                + juce::String(wiringBufferAlternative * int(transport::frames)) + juce::String::fromUTF8(" 帧  ·  +")
+            repairStatus = juce::String::fromUTF8("建议增大缓冲，给效果处理多留 ")
                 + juce::String(extraFrames * 1000.0 / wiringReserveListen->outputRate, 2)
                 + juce::String::fromUTF8(wiringReserveListen->intent == WiringStart::playerOnly
                     ? " ms\n确认后只接播放器，Windows 默认输出不变。"
@@ -46335,8 +48232,7 @@ void SystemControlView::updateSystemWiring()
         directRate && wiringRepairRateCompatible(directRate->sampleRate))
         systemWiring->repair.setButtonText(juce::String::fromUTF8("改选 ") + outputRateLabel(int(directRate->sampleRate)));
     else if (preparedRepair && canListenAfterWiringReserveRepair() && wiringReserveListen->intent == WiringStart::playerOnly)
-        systemWiring->repair.setButtonText(juce::String::fromUTF8("调至 ") + juce::String(wiringBufferAlternative * int(transport::frames))
-            + juce::String::fromUTF8(" 帧 · 只接播放器"));
+        systemWiring->repair.setButtonText(juce::String::fromUTF8("增大缓冲 · 只接播放器"));
     else if (preparedRepair && wiringBufferAlternative && (repair == WiringRepair::reserve || repair == WiringRepair::prefill))
         systemWiring->repair.setButtonText(juce::String::fromUTF8(repair == WiringRepair::reserve ? "余量改为 " : "预填改为 ")
             + juce::String(repair == WiringRepair::reserve ? wiringBufferAlternative * int(transport::frames) : wiringBufferAlternative)
@@ -46364,7 +48260,7 @@ void SystemControlView::updateSystemWiring()
         ? juce::String(endpoints[size_t(outputIndex)].name.c_str()) : juce::String();
     const auto keepingPlayback = juce::String::fromUTF8("Windows 保持当前播放设备；停止后，送入机架的声音会中断。");
     const auto quickStopPolicy = !connectAndListen ? keepingPlayback
-        : holdDirectOutput ? juce::String::fromUTF8("停止处理后保留入口，可能无声。可点「恢复直出…」。")
+        : holdDirectOutput ? juce::String::fromUTF8("停止处理后保留入口，可能无声。\n可点「恢复直出…」切回原输出。")
         : splitQuickRestore ? juce::String::fromUTF8("停止后直出可能更响 · 常规 → ") + quickRestoreName
             + juce::String::fromUTF8("  /  媒体 → ") + quickMediaName
         : juce::String::fromUTF8("停止处理后恢复到「") + quickRestoreName + juce::String::fromUTF8("」，音量可能更大。");
@@ -46373,11 +48269,9 @@ void SystemControlView::updateSystemWiring()
         : scope.listenCaption();
     const bool muted = wiringMasterMuted();
     const auto listenCaption = muted ? juce::String::fromUTF8("静音 · ") + activateCaption : activateCaption;
-    const auto connectCaption = juce::String::fromUTF8(muted ? "静音接通 Windows" : "接通 Windows 并监听");
     systemWiring->listen.setButtonText(listenCaption);
     systemWiring->listen.setTitle(listenCaption);
-    systemWiring->connectAndListen.setButtonText(connectCaption);
-    systemWiring->connectAndListen.setTitle(connectCaption);
+    systemWiring->setConnectionMuted(muted);
     auto connectionHelp = connectAndListen
         ? juce::String::fromUTF8("检查设备后接通 Windows 常规与媒体播放。") + quickStopPolicy
         : juce::String::fromUTF8(checkAndListen
@@ -46404,14 +48298,21 @@ void SystemControlView::updateSystemWiring()
     systemWiring->connectAndListen.setTooltip(connectionHelp);
     const bool checking = bool(wiringPreparationJob) || checkingSuggestedListen;
     updateWiringVolumeAlert(checking);
+    const bool findingEntry = passiveIngressScan && !installedIngressScan && !checking && !prepared && !ownsRoute()
+        && !source.getSelectedId() && !output.getSelectedId() && rememberedSource.empty() && rememberedOutput.empty()
+        && !systemWiring->outputFormatControlsVisible() && !speakerSignal.active() && !renderCatalogFailed
+        && repair == WiringRepair::none && !systemWiring->hasPrimaryRepair() && pendingDefaultRecovery.message.isEmpty()
+        && observed.phase != RouteProcess::Phase::faulted;
     const bool choosingSuggestedPair = choosingEntry || firstRoute == SystemWiringPanel::FirstRoute::chooseOutput
         || (!source.getSelectedId() && offeredIngressOutput.isNotEmpty());
     // A selection-only scan is not permission to prepare a route. Leave
     // its vacant key inert until the verified devices have been adopted.
+    const bool missingInput = !source.getSelectedId() && rememberedSource.empty() && !renderCatalogFailed
+        && systemWiring->input.isEnabled() && systemWiringEditable();
     const bool choosingDevice = choosingInstalled || (!systemWiring->outputFormatControlsVisible()
-        && source.getSelectedId() && !output.getSelectedId() && !prepared && !systemWiring->prepare.isEnabled()
-        && repair == WiringRepair::none);
-    systemWiring->prepare.setVisible(!checkingPreview && !checking && !canListen && !checkAndListen && !choosingSuggestedPair
+        && (missingInput || (source.getSelectedId() && !output.getSelectedId()))
+        && !prepared && !systemWiring->prepare.isEnabled() && repair == WiringRepair::none);
+    systemWiring->prepare.setVisible(!findingEntry && !checkingPreview && !checking && !canListen && !checkAndListen && !choosingSuggestedPair
         && !choosingDevice
         && !systemWiring->hasPrimaryRepair());
     systemWiring->cancelPreparation.setVisible(checking);
@@ -46425,7 +48326,7 @@ void SystemControlView::updateSystemWiring()
     {
         const auto level = session == juce::File{} ? juce::String::fromUTF8("直通 −30 dB") : wiringPresetLevel(savedProcessingSession);
         const auto changes = juce::String::fromUTF8("接通 Windows 会切换默认输出。") + level;
-        const auto afterStop = holdDirectOutput ? juce::String::fromUTF8("停止后保留入口，可能无声。")
+        const auto afterStop = holdDirectOutput ? juce::String::fromUTF8("停止后仍使用虚拟设备，可能无声。")
             : newListeningDevice.isNotEmpty() ? juce::String::fromUTF8("停止后恢复「") + quickRestoreName
                 + juce::String::fromUTF8("」，音量可能更大。")
             : juce::String::fromUTF8("停止后恢复原输出，直出音量可能更大。");
@@ -46494,6 +48395,13 @@ void SystemControlView::updateSystemWiring()
         wiringStatus = {selecting, selecting};
     }
     updateSpeakerCheck(wiringStatus);
+    const auto recommended = choosingEntry && !systemWiring->inputVolumeAlert.isVisible()
+        ? recommendedWiringInput() : IngressShortcut{};
+    auto& previewKey = systemWiring->previewCable;
+    const bool showRecommendation = recommended.receiver.isNotEmpty();
+    previewKey.bindPair(recommended.playback, recommended.receiver, showRecommendation ? displayOutput : juce::String(),
+                        systemOutputBindingRevision);
+    systemWiring->offerCablePreview(showRecommendation);
     systemWiring->repair.setEnabled(!speakerSignal.active());
     systemWiring->listen.setEnabled(!speakerSignal.active());
     systemWiring->connectAndListen.setEnabled(!speakerSignal.active());
@@ -46511,7 +48419,7 @@ void SystemControlView::updateSystemWiring()
     systemWiring->stopPlaybackPolicy.setSelectedId(holdDirectOutput ? 2 : 1, juce::dontSendNotification);
     systemWiring->stopPlaybackPolicy.setEnabled(choosingStopPolicy);
     systemWiring->stopPlaybackPolicy.setVisible((choosingStopPolicy || systemWiring->showsConnectionPreview())
-        && !systemWiring->repair.isVisible());
+        && !systemWiring->repair.isVisible() && !showRecommendation);
     // Keep the original first-connection controls in place after selection.
     // This changes the layout only. An unverified pair, a change of playback
     // destination, or an active repair still gets the full explanation.
@@ -46591,7 +48499,22 @@ void SystemControlView::updateSystemWiring()
             wiringStatus.tooltip = alert.getTooltip() + "\n" + wiringStatus.tooltip;
         }
     }
+    if (findingEntry && !failedPreparation && !systemWiring->inputVolumeAlert.isVisible())
+    {
+        const auto hint = juce::String::fromUTF8("正在查找已安装的系统声音入口…");
+        wiringStatus = {hint, hint + juce::String::fromUTF8("\n仅检查设备，Windows 输出保持不变。")};
+    }
+    if (showRecommendation && !failedPreparation)
+    {
+        const auto hint = juce::String::fromUTF8("推荐输入 · VB-CABLE\n预览不会启动监听或切换 Windows 输出。");
+        wiringStatus = {hint, previewKey.getTooltip() + "\n" + wiringStatus.tooltip};
+    }
     systemWiring->setStatus(wiringStatus);
+    systemWiring->setConnectionReview(listeningFace == ListeningFace::compact && !wiringReturnToMeasurements
+        && inspectionBackOnSystemTab() && suggestedConnection && !checking && !failedPreparation
+        && !showRecommendation && !speakerSignal.active() && !prepared && !installedIngressScan
+        && !deviceQueriesPending() && !defaultRolesPending && systemWiring->stopPlaybackPolicy.isVisible()
+        && !systemWiring->inputVolumeAlert.isVisible(), detailedConnection);
     systemWiring->showNextControlCue(!speakerSignal.active() && (canListen || checkAndListen || (systemWiringEditable() && !prepared)), retryOutput);
     const bool selected = source.getSelectedId() > 0 && size_t(source.getSelectedId()) <= endpoints.size();
     const bool receiver = selected && sourceFlow() == EndpointFlow::capture;
@@ -47168,6 +49091,7 @@ void SystemControlView::hideInspection(PageLayout layout)
     if (isShowing())
     {
         if (mixerOpen && workspaceMixer.isVisible()) workspaceMixer.grabKeyboardFocus();
+        else if (previous == Inspection::wiring && repeatPlayer.isVisible()) repeatPlayer.grabKeyboardFocus();
         else if (previous == Inspection::wiring && inputPairPlayback.isVisible()) inputPairPlayback.grabKeyboardFocus();
         else if (previous == Inspection::source && setupButton.isVisible()) setupButton.grabKeyboardFocus();
         else if (signalButton.isVisible()) signalButton.grabKeyboardFocus();
@@ -47183,8 +49107,14 @@ void SystemControlView::layoutInspection()
         const bool showFormats = systemWiring && systemWiring->outputFormatControlsVisible();
         const bool showPower = ownsRoute() || takeoverRequested || outputSwitch || (systemRecoveryEpoch && systemRecoveryEpoch->deadline)
             || (pendingDefaultRecovery.message.isNotEmpty() && pendingDefaultRecovery.directRestoreConfirmationRequired && start.isEnabled());
-        if (systemWiring) systemWiring->setBounds(44, 80, juce::jmax(1, getWidth() - 88),
-            juce::jlimit(1, systemWiring->faceHeight(getWidth() - 88), getHeight() - 166));
+        if (systemWiring)
+        {
+            constexpr int top = 80;
+            const int width = juce::jmax(1, getWidth() - 88);
+            const int room = getHeight() - top - WiringMonitorLayout::panelGap
+                - WiringMonitorLayout::minimumHeight - WiringMonitorLayout::footer;
+            systemWiring->setBounds(44, top, width, juce::jlimit(1, systemWiring->faceHeight(width, room), getHeight() - 166));
+        }
         const auto level = systemWiring ? wiringMonitorLayout(systemWiring->getBounds(), getHeight()) : WiringMonitorLayout{};
         const bool showLevel = !level.plate.isEmpty() && !showPower && !showFormats && !speakerSignal.active()
             && !installedIngressScan && !wiringPreparationJob && !preparedSystemWiring && systemWiringEditable()
@@ -47195,7 +49125,8 @@ void SystemControlView::layoutInspection()
                 child->setVisible(child == systemWiring.get() || (showReturn && child == &inspectionReturn)
                     || (showLevel && (child == &monitorGain || child == &monitorNumber || child == &monitorMute
                         || child == &monitorQuieter || child == &monitorLouder))
-                    || (showPower && child == &start) || (child == &feedback && feedback.getText().isNotEmpty())
+                    || (showPower && child == &start) || (child == &feedback && feedback.getText().isNotEmpty()
+                    && (showPower || !systemWiring || !systemWiring->foldedConnection()))
                     || (showFormats && (child == &rate || child == &sampleFormat || child == &period)));
         inspectionReturn.setButtonText(inspectionReturnCaption());
         if (showLevel)
@@ -47314,62 +49245,36 @@ bool SystemControlView::keyPressed(const juce::KeyPress& key)
         return authoringHost.requestFocus();
     return false;
 }
-// Only unlettered material scales during a drag. Keep the two rack ears
-// at physical width and draw the glass, legends and live controls at their
-// current positions. The complete 2x plate returns after the last move.
-bool SystemControlView::CabinetMotion::draw(juce::Graphics& g, const auto& paintBlank)
+
+void SystemControlView::CabinetMotion::sheetResized(juce::Rectangle<int> previous)
 {
-    auto& complete = owner.listeningCabinetSurface;
     const auto box = owner.getLocalBounds();
-    if (!isTimerRunning() && (!complete.isValid()
-        || (complete.getWidth() == box.getWidth() * 2 && complete.getHeight() == box.getHeight() * 2)))
-        return false;
-    constexpr int edge = 92; // side rail, mounting ears and the screw heads
-    if (!owner.isShowing() || box.getWidth() <= 2 * edge || box.isEmpty()) return false;
-    if (!isTimerRunning() || target != box)
-    {
-        target = box;
-        startTimer(150);
-    }
-    if (!metal.isValid() || skin != hifi::currentSkin())
-    {
-        glass = {};
-        complete = {};
-        skin = hifi::currentSkin();
-        metal = juce::Image(juce::Image::ARGB, box.getWidth(), box.getHeight(), true);
-        if (!metal.isValid())
-        {
-            stopTimer();
-            owner.monitorPeaks.setResizing(false);
-            return false;
-        }
-        juce::Graphics material(metal);
-        paintBlank(material);
-        owner.monitorPeaks.setResizing(true);
-    }
-    juce::Graphics::ScopedSaveState save(g);
-    g.setOpacity(1.0f);
-    const int sourceWidth = metal.getWidth(), newWidth = target.getWidth();
-    const auto strip = [&](int x, int w, int left, int width)
-    {
-        juce::Graphics::ScopedSaveState section(g);
-        if (!g.reduceClipRegion(x, 0, w, target.getHeight())) return;
-        const float scale = float(w) / float(width);
-        g.drawImageTransformed(metal, juce::AffineTransform::scale(scale,
-            float(target.getHeight()) / float(metal.getHeight())).translated(float(x) - float(left) * scale, 0.f));
-    };
-    strip(0, edge, 0, edge);
-    strip(edge, newWidth - 2 * edge, edge, sourceWidth - 2 * edge);
-    strip(newWidth - edge, edge, sourceWidth - edge, edge);
-    return true;
+    if (!owner.isShowing() || box.isEmpty() || previous.isEmpty()
+        || (isTimerRunning() ? target == box : previous == box)) return;
+    if (skin != hifi::currentSkin()) glass = {};
+    skin = hifi::currentSkin();
+    if (!isTimerRunning()) setResizing(true);
+    target = box;
+    startTimer(150);
+}
+
+void SystemControlView::CabinetMotion::setResizing(bool moving)
+{
+    // These readouts span the changing width of the cabinet. Rebuilding a
+    // full backing image at every size costs more than drawing their text.
+    owner.feedback.setBufferedToImage(!moving);
+    owner.liveAuditionStatus.setBufferedToImage(!moving);
+    owner.programmeReadout.setBufferedToImage(!moving);
+    // The master is a fixed-size control. Keep its machined face while
+    // it moves, letting the slider invalidate its own pointer and LEDs.
+    owner.monitorGain.setBufferedToImage(moving && !owner.simpleListening());
+    owner.monitorPeaks.setResizing(moving ? &glass : nullptr);
 }
 
 void SystemControlView::CabinetMotion::timerCallback()
 {
     stopTimer();
-    glass = {};
-    metal = {};
-    owner.monitorPeaks.setResizing(false);
+    setResizing(false);
     owner.repaint();
 }
 
@@ -47386,7 +49291,8 @@ void SystemControlView::paintMonitorStrip(juce::Graphics& g, bool editing)
             hifi::screenText(g, juce::String::fromUTF8(caption), strip, 11.f, hifi::muted, juce::Justification::centred);
     };
     legend("主音量", monitorNumber.getX(), monitorNumber.getWidth());
-    legend("整链对比", monitorReference.getX(), monitorMatch.getRight() - monitorReference.getX());
+    legend("整链对比", monitorReference.getX(),
+        (monitorMatch.isVisible() ? monitorMatch.getRight() : monitorReference.getRight()) - monitorReference.getX());
     const auto divider = [&](int x)
     {
         g.setColour(juce::Colours::black.withAlpha(.72f));
@@ -47432,7 +49338,7 @@ void SystemControlView::paint(juce::Graphics& g)
     // drawers. The timer's confirmed source can have expired since its update.
     if (monitorReference.getProperties().set("auraReferenceKnown",
         current && !graphEditing() && !closing && !stopAfterControls)) monitorReference.repaint();
-    if ((embeddedCabinet && authoringVisible) || inspection != Inspection::none || mixerOpen)
+    const auto drawWorkspacePlate = [&]
     {
         const auto bounds = getLocalBounds();
         const auto plate = bounds.reduced(10);
@@ -47449,7 +49355,7 @@ void SystemControlView::paint(juce::Graphics& g)
             workspacePlate.paint(g, bounds, background.getARGB(), draw);
         else
             draw(g);
-    }
+    };
     if (embeddedCabinet && authoringVisible)
     {
         const bool opening = showingCabinetStartup();
@@ -47457,27 +49363,58 @@ void SystemControlView::paint(juce::Graphics& g)
             || authored.routeStatus["phase"].toString() == "saving");
         if (opening || leaving)
         {
-            // A native child will occupy this same bay. Keep the glass clear
-            // of both the tabs and the parent's exit/recovery controls.
-            const auto bay = getLocalBounds().reduced(24, 0).withTrimmedTop(76).withTrimmedBottom(86);
+            // The glass follows the available bay, clear of any recovery keys.
+            const auto bay = getLocalBounds().reduced(24, 0).withTrimmedTop(76)
+                .withTrimmedBottom(start.isVisible() || editButton.isVisible() ? 86 : 38);
+            // Keep the destination where the new editor will appear. No
+            // floating window or animation gate before the child is ready.
+            const auto screen = bay.withSizeKeepingCentre(juce::jmin(442, bay.getWidth() - 32), 98);
+            // Every finish has an opaque inner pane. During the light sweep
+            // the HWND plate and tube image underneath it cannot contribute.
+            const bool innerOnly = screen.reduced(10).contains(g.getClipBounds());
+            if (!innerOnly) drawWorkspacePlate();
             if (g.clipRegionIntersects(bay))
             {
-                hifi::smokedInterior(g, bay, {768.f, 530.f}, .5f, .48f);
-                const auto screen = bay.reduced(24, 24).withWidth(296).withHeight(58)
-                    .withY(bay.getBottom() - 82);
-                hifi::inset(g, screen);
+                if (!innerOnly)
+                {
+                    hifi::smokedInterior(g, bay, {768.f, 530.f}, .5f, .63f);
+                    hifi::inset(g, screen);
+                }
                 hifi::lacquerGlass(g, screen.reduced(3).toFloat());
-                const auto lamp = screen.withSizeKeepingCentre(5, 22).withX(screen.getX() + 24).toFloat();
-                g.setColour(hifi::copper.withAlpha(.14f)); g.fillRoundedRectangle(lamp.expanded(3.f), 4.f);
-                g.setColour(hifi::copper.brighter(.25f)); g.fillRoundedRectangle(lamp, 2.f);
-                const auto title = juce::String::fromUTF8(leaving ? "正在返回系统输出…"
-                    : requestedWorkspace == Workspace::nodes ? "正在打开高级接线…" : "正在打开效果架…");
-                hifi::screenText(g, title, screen.withTrimmedLeft(46).withTrimmedRight(12), 21.f,
-                    hifi::ink, juce::Justification::centredLeft, 1);
+                const auto lamps = screen.withSizeKeepingCentre(168, 22).withBottomY(screen.getBottom() - 14);
+                if (g.clipRegionIntersects(lamps))
+                {
+                    // One reflection glides over the contacts. Both edges are
+                    // sampled together. It does not simulate load progress.
+                    const auto pose = opening ? rackWake.read(*this, false, false, 1.f, false, lamps, 450.)
+                                              : hifi::ControlMotion::Pose{0.f, 0.f, 1.f, 1.f};
+                    const float x = float(lamps.getX() + 12);
+                    const float lead = x + 144.f * pose.position, tail = x + 144.f * pose.trailing;
+                    for (int i = 0; i < 9; ++i)
+                    {
+                        const float cx = x + 18.f * float(i);
+                        const float d = std::abs(cx - juce::jlimit(juce::jmin(lead, tail), juce::jmax(lead, tail), cx));
+                        const float hot = juce::jmax(0.f, 1.f - d / 24.f);
+                        const auto lamp = juce::Rectangle<float>(11.f, 3.f).withCentre({cx, float(lamps.getCentreY())});
+                        g.setColour(hifi::copper.withAlpha(.20f * hot)); g.fillRoundedRectangle(lamp.expanded(3.f), 4.f);
+                        g.setColour(hifi::copper.brighter(.3f).withAlpha(.32f + .68f * hot)); g.fillRoundedRectangle(lamp, 1.5f);
+                    }
+                }
+                const auto legend = screen.reduced(22, 0).withTrimmedTop(16).withHeight(37);
+                if (g.clipRegionIntersects(legend.expanded(4)))
+                {
+                    const auto title = leaving ? juce::String::fromUTF8("正在返回系统输出…")
+                        : requestedWorkspace == Workspace::nodes ? juce::String::fromUTF8("正在打开高级接线…")
+                        : openingSubject.isEmpty() ? juce::String::fromUTF8("正在打开效果架…")
+                        : juce::String::fromUTF8("正在打开") + openingSubject + juce::String::fromUTF8("…");
+                    hifi::screenText(g, title, legend, 23.f, hifi::ink, juce::Justification::centred, 1);
+                }
             }
         }
+        else drawWorkspacePlate();
         return;
     }
+    if (inspection != Inspection::none || mixerOpen) drawWorkspacePlate();
     if (inspection != Inspection::none)
     {
         const bool entrySetup = inspection == Inspection::source && sourceSetup && sourceSetup->guide().entrySetupVisible();
@@ -47559,11 +49496,15 @@ void SystemControlView::paint(juce::Graphics& g)
         {
             // One inset for the editor. Neighbouring keys belong to the workspace
             // and can switch the rack underneath without dismissing the editor.
-            const auto bank = juce::Rectangle<int>::leftTopRightBottom(editorReturn.getX() - 3,
-                liveEditorLatency.getY() - 2, signalButton.getX() - 3, editorReturn.getBottom() + 4);
+            const bool focused = listeningEditor();
+            const auto bank = focused ? juce::Rectangle<int>::leftTopRightBottom(liveEditorLatency.getX() - 5,
+                (liveEditorLatency.isVisible() ? liveEditorLatency.getY() : liveMachineChoice.getY()) - 3,
+                (rackToolsOpen ? signalButton.getX() : faceToggle.getX()) - 7, liveMachineChoice.getBottom() + 3)
+                : juce::Rectangle<int>::leftTopRightBottom(editorReturn.getX() - 3,
+                    liveEditorLatency.getY() - 2, signalButton.getX() - 3, editorReturn.getBottom() + 4);
             if (!bank.isEmpty() && g.clipRegionIntersects(bank))
                 hifi::lacquerGlass(g, bank.toFloat(), 5.f);
-            if (liveEditorLatency.getText().isEmpty())
+            if (!focused && liveEditorLatency.getText().isEmpty())
                 hifi::screenText(g, liveEditorCaption, liveEditorLatency.getBounds(), 11.5f, hifi::muted, juce::Justification::centred);
             paintMonitorStrip(g, true);
             if (!liveEditorAccepted)
@@ -47591,9 +49532,9 @@ void SystemControlView::paint(juce::Graphics& g)
     const auto l = listeningLayout(getWidth(), getHeight());
     auto r = [&](int x, int y, int w, int h) { return l.box(x, y, w, h); };
     const bool confirmed = current && !monitorGainDraggingLive && !controls.pendingCount() && !graphEditing() && !closing && !stopAfterControls;
+    if (simpleListening()) { paintListeningFront(g, confirmed); return; }
     const auto drawEnclosure = [&](juce::Graphics& surface, bool name = true)
     {
-        surface.fillAll(background);
         hifi::chassis(surface, getLocalBounds().reduced(10));
         if (name) brand::drawWordmark(surface, {(getWidth() - 200) / 2, 22, 200, 40});
         surface.setColour(border.withAlpha(.5f));
@@ -47604,9 +49545,9 @@ void SystemControlView::paint(juce::Graphics& g)
         const auto cabinet = listeningCabinetLayout(getWidth(), getHeight());
         auto face = [&](int x, int y, int w, int h) { return cabinet.surface(x, y, w, h); };
         auto legend = [&](int x, int y, int w, int h) { return cabinet.control(x, y, w, h); };
-        const auto metal = [&](juce::Graphics& surface, bool name)
+        const auto metal = [&](juce::Graphics& surface)
         {
-            drawEnclosure(surface, name);
+            drawEnclosure(surface, false);
             hifi::cabinetSide(surface, face(24, cabinet.topRail, 24, 694 - cabinet.topRail));
             hifi::cabinetSide(surface, face(getWidth() - 48, cabinet.topRail, 24, 694 - cabinet.topRail));
             for (const int y : {cabinet.topRail, cabinet.bottomRail})
@@ -47620,22 +49561,27 @@ void SystemControlView::paint(juce::Graphics& g)
             hifi::machineShell(surface, face(48, cabinet.programmeTop, getWidth() - 96, cabinet.programmeHeight), hifi::MachineFinish::pewter, cabinet.programmeHeight * cabinet.scale);
             hifi::machineShell(surface, face(48, cabinet.monitorTop, getWidth() - 96, cabinet.monitorHeight), hifi::MachineFinish::champagne, cabinet.monitorHeight * cabinet.scale);
         };
-        const bool moving = cabinetMotion.draw(g, [&](juce::Graphics& material) { metal(material, false); });
-        const auto pane = [&](juce::Graphics& dest, juce::Rectangle<float> area)
+        const bool moving = cabinetMotion.inMotion();
+        const auto pane = [&](juce::Graphics& dest, juce::Rectangle<float> area, bool permanent = false)
         {
-            if (moving) cabinetMotion.glass.draw(dest, area);
+            if (!dest.clipRegionIntersects(area.getSmallestIntegerContainer().expanded(2))) return;
+            if (moving && !permanent) cabinetMotion.glass.draw(dest, area);
             else hifi::lacquerGlass(dest, area);
         };
-        const auto glass = [&](juce::Graphics& surface)
+        const auto glass = [&](juce::Graphics& surface, bool permanent)
         {
+            const auto brandArea = juce::Rectangle<int>((getWidth() - 200) / 2, 22, 200, 40);
+            if (surface.clipRegionIntersects(brandArea)) brand::drawWordmark(surface, brandArea);
             // One smoked glass joins the readout filter and the tube stage.
-            hifi::programmeWindow(surface, face(84, cabinet.programmeTop + 30, cabinet.content - 216, 102),
-                face(getWidth() - 284, cabinet.programmeTop + 30, 200, 68),
-                cabinet.control(98, cabinet.programmeTop + 38, cabinet.content - 244, 86));
+            const auto screen = face(84, cabinet.programmeTop + 30, cabinet.content - 216, 102);
+            const auto tubes = face(getWidth() - 284, cabinet.programmeTop + 30, 200, 68);
+            if (surface.clipRegionIntersects(screen.getUnion(tubes).expanded(4)))
+                hifi::programmeWindow(surface, screen, tubes,
+                    cabinet.control(98, cabinet.programmeTop + 38, cabinet.content - 244, 86));
             if (firstSetupOnInterface)
             {
                 const auto window = defaultIngress.getBounds().withLeft(310).withRight(getWidth() - 84).expanded(0, 2);
-                pane(surface, window.toFloat());
+                pane(surface, window.toFloat(), permanent);
                 hifi::screenLabel(surface, juce::String::fromUTF8("Windows 默认输出"),
                     window.withTrimmedLeft(14).withWidth(112), 13.f, hifi::copper);
                 surface.setColour(hifi::copper.withAlpha(.38f));
@@ -47643,12 +49589,12 @@ void SystemControlView::paint(juce::Graphics& g)
             }
             else
             {
-                pane(surface, defaultIngress.getBounds().toFloat());
-                pane(surface, outputActivity.getBounds().toFloat());
+                pane(surface, defaultIngress.getBounds().toFloat(), permanent);
+                pane(surface, outputActivity.getBounds().toFloat(), permanent);
             }
-            pane(surface, monitorMatchStatus.getBounds().toFloat());
+            pane(surface, monitorMatchStatus.getBounds().toFloat(), permanent);
             const auto monitorFace = monitorPanelLayout(cabinet);
-            pane(surface, monitorFace.feedback.toFloat());
+            pane(surface, monitorFace.feedback.toFloat(), permanent);
             // The ivory dial scale needs a dark instrument recess on the champagne fascia.
             hifi::inset(surface, monitorFace.recess);
             if (!firstSetupOnInterface)
@@ -47657,8 +49603,8 @@ void SystemControlView::paint(juce::Graphics& g)
                 hifi::screenText(surface, juce::String::fromUTF8("主音量"), title, 13.f, hifi::ink, juce::Justification::centred);
                 hifi::screenText(surface, "MASTER", title.translated(0, 18), 10.f, hifi::copper, juce::Justification::centred);
             }
-            pane(surface, monitorFace.readout.toFloat());
-            pane(surface, monitorFace.bridge.toFloat());
+            pane(surface, monitorFace.readout.toFloat(), permanent);
+            pane(surface, monitorFace.bridge.toFloat(), permanent);
             const juce::Colour engraved(0xff1b1d20);
             hifi::label(surface, juce::String::fromUTF8("声音接口  /  INTERFACE"), legend(84, cabinet.interfaceTop + 10, 300, 16), 13, engraved);
             if (firstSetupOnInterface)
@@ -47722,27 +49668,14 @@ void SystemControlView::paint(juce::Graphics& g)
             hifi::label(surface, juce::String::fromUTF8("声音组合  /  PROGRAMME"), legend(84, cabinet.programmeTop + 10, 300, 16), 13, engraved);
             hifi::label(surface, juce::String::fromUTF8("监听控制器  /  MONITOR"), legend(84, cabinet.monitorTop + 10, 200, 16), 13, engraved);
         };
-        if (moving)
+        frontPlate.retainForReturn(g, getLocalBounds());
+        auto& plate = listeningCabinetSurface;
+        const auto resizeBlank = [&]
         {
-            juce::Graphics::ScopedSaveState save(g);
-            brand::drawWordmark(g, {(getWidth() - 200) / 2, 22, 200, 40});
-            glass(g);
-        }
-        else
-        {
-            // Reuse the complete fixed enclosure during meter and status repaints.
-            if (listeningCabinetSurface.getWidth() != getWidth() * 2 || listeningCabinetSurface.getHeight() != getHeight() * 2)
-            {
-                listeningCabinetSurface = juce::Image(juce::Image::ARGB, getWidth() * 2, getHeight() * 2, true);
-                juce::Graphics surface(listeningCabinetSurface);
-                surface.addTransform(juce::AffineTransform::scale(2));
-                metal(surface, true);
-                glass(surface);
-            }
-            juce::Graphics::ScopedSaveState materialState(g);
-            g.setOpacity(1.0f);
-            g.drawImage(listeningCabinetSurface, getLocalBounds().toFloat());
-        }
+            // Preserve the side rails, mounting ears and screw heads.
+            hifi::drawCabinetSheet(g, getLocalBounds(), plate.bounds, plate.sheet, plate.density, 92);
+        };
+        plate.paintLayers(g, getLocalBounds(), moving, background, metal, glass, resizeBlank);
         // The input screen changes width when the input menu or test key
         // appears. Draw its glass at the same bounds as the live readout.
         if (!firstSetupOnInterface) pane(g, sourceActivity.getBounds().toFloat());
@@ -47761,60 +49694,134 @@ void SystemControlView::paint(juce::Graphics& g)
         int plateX = 10;
         while (plateX > 2 && float(plateX) + juce::jlimit(30.0f, 38.0f, float(l.width - 2 * plateX) * .03f) > 40.5f) --plateX;
         const auto plate = r(plateX, 86, l.width - 2 * plateX, 524);
-        const auto programme = r(44, 98, l.width - 88, 110);
+        const hifi::SettingsBands bands{settingsSection == SettingsSection::devices};
+        const auto programme = r(44, bands.routeTop(), l.width - 88, bands.routeHeight());
         const int third = (l.width - 124) / 3;
-        const int surfaceLayout = int(settingsSection) * 4 + int(asioSelected()) * 2 + int(bufferDetailsOpen);
-        if (settingsSurfaceLayout != surfaceLayout || settingsCabinetSurface.getWidth() != getWidth() * 2 || settingsCabinetSurface.getHeight() != getHeight() * 2)
+        const bool brief = canFoldDeviceSettings() && !bufferDetailsOpen;
+        // One physical plate. The three sections change the controls and
+        // apertures only. Never put a live value or a legend on this sheet.
+        const bool moving = cabinetMotion.inMotion();
+        settingsCabinetSurface.paint(g, getLocalBounds(), moving, [&](juce::Graphics& surface)
         {
-            settingsSurfaceLayout = surfaceLayout;
-            settingsCabinetSurface = juce::Image(juce::Image::ARGB, getWidth() * 2, getHeight() * 2, true);
-            juce::Graphics surface(settingsCabinetSurface); surface.addTransform(juce::AffineTransform::scale(2));
-            drawEnclosure(surface);
-            {
-                juce::Graphics::ScopedSaveState lip(surface); surface.reduceClipRegion(getLocalBounds().reduced(12, 0));
-                hifi::machineShell(surface, plate, hifi::MachineFinish::pewter,
-                    (settingsSection == SettingsSection::processing ? 354.0f : 604.0f) * l.scale - plate.getY() - 2);
-            }
-            hifi::lacquerGlass(surface, programme.toFloat(), 4.0f);
-            hifi::lacquerGlass(surface, feedback.getBounds().toFloat());
-            if (settingsSection == SettingsSection::devices && !asioSelected())
-                hifi::lacquerGlass(surface, r(44, 424, l.width - 88, 48).toFloat());
-            if (settingsSection == SettingsSection::devices && !bufferDetailsOpen)
-                hifi::lacquerGlass(surface, r(44, 554, asioSelected() ? 2 * third + 24 : l.width - 88, 46).toFloat());
-            if (settingsSection == SettingsSection::processing)
-            {
-                hifi::lacquerGlass(surface, r(62 + third, 282, l.width - 110 - third, 66).toFloat());
-                hifi::lacquerGlass(surface, r(44, 438, l.width - 88, 106).toFloat());
-            }
-            if (settingsSection == SettingsSection::application)
-                hifi::lacquerGlass(surface, r(44, 276, l.width - 88, 126).toFloat());
+            drawEnclosure(surface, false);
+            juce::Graphics::ScopedSaveState lip(surface);
+            surface.reduceClipRegion(getLocalBounds().reduced(12, 0));
+            hifi::machineShell(surface, plate, hifi::MachineFinish::pewter, 604.f * l.scale - plate.getY() - 2);
+        });
+        const auto track = r(settingsDevices.getX() + 4, hifi::SettingsBands::trackY,
+                             settingsApplication.getRight() - settingsDevices.getX() - 8, 11);
+        if (g.clipRegionIntersects(track))
+        {
+            const auto pose = hifi::controlPose(*this, false, false, float(settingsSection), track);
+            hifi::paintSectionTravel(g, track, settingsDevices.getWidth(), pose);
+            if (track.contains(g.getClipBounds())) return;
         }
-        { juce::Graphics::ScopedSaveState material(g); g.setOpacity(1); g.drawImage(settingsCabinetSurface, getLocalBounds().toFloat()); }
-        const auto lamp = observed.phase == RouteProcess::Phase::faulted ? juce::Colour(0xffe59480) : confirmed ? hifi::copper : muted;
-        const juce::Rectangle<float> led(58.0f, 118 * l.scale - 3.0f, 6.0f, 6.0f);
-        g.setColour(lamp.withMultipliedAlpha(.12f)); g.fillEllipse(led.expanded(2.5f)); g.setColour(lamp); g.fillEllipse(led);
-        hifi::screenText(g, listeningState(), r(72, 106, l.width - 452, 24), 15.0f, ink);
-        hifi::screenText(g, ownsRoute() ? juce::String::fromUTF8(liveModePicker.isVisible()
-            ? "切换共享模式可能短暂断音" : liveEncodingPicker.isVisible() || liveRatePicker.isVisible() || livePeriod.isVisible()
-            ? "切换输出设置会短暂断音" : liveReservePicker.isVisible() || livePrefillPicker.isVisible()
-            ? "切换缓冲可能短暂断音" : inputModeDisplay.isVisible() ? "停止处理后可更改连接设置"
-            : "灰色选项需停止处理后调整") : juce::String::fromUTF8("下次连接使用这些选择"),
-            r(l.width - 372, 106, 312, 24), 11.0f, muted, juce::Justification::centredRight);
-        const auto inputName = asioInputSelected() ? juce::String::fromUTF8("ASIO 输入") : source.displayText();
-        const auto outputName = asioSelected() ? asioDriver.getText() : output.getText();
-        const auto routeTitle = (inputName.isNotEmpty() ? inputName : juce::String::fromUTF8("INPUT 未选择"))
-            + juce::String::fromUTF8(" → ") + (outputName.isNotEmpty() ? outputName : juce::String::fromUTF8("OUTPUT 未选择"));
-        hifi::screenText(g, routeTitle, r(60, 132, l.width - 120, 32), 26.0f, ink, juce::Justification::centredLeft, 1);
+        const juce::Rectangle<int> logo((getWidth() - 200) / 2, 22, 200, 40);
+        if (g.clipRegionIntersects(logo)) brand::drawWordmark(g, logo);
+        const auto pane = [&](juce::Rectangle<int> box, float radius = 3.f)
+        {
+            if (!g.clipRegionIntersects(box.expanded(3))) return;
+            if (moving) cabinetMotion.glass.draw(g, box.toFloat());
+            else hifi::lacquerGlass(g, box.toFloat(), radius);
+        };
+        pane(programme, 4.f);
+        pane(feedback.getBounds());
+        if (brief)
+            pane(r(48, 496, l.width - 96, 80), 5.f);
+        else if (settingsSection == SettingsSection::devices && !asioSelected())
+            pane(r(44, 424, l.width - 88, 48));
+        if (settingsSection == SettingsSection::devices && !bufferDetailsOpen && !brief)
+            pane(r(44, 554, asioSelected() ? 2 * third + 24 : l.width - 88, 46));
+        if (settingsSection == SettingsSection::processing)
+        {
+            pane(r(62 + third, 154, l.width - 110 - third, 80));
+            pane(r(44, 246, l.width - 88, 254), 5.f);
+            g.setColour(hifi::accent.withAlpha(.18f));
+            g.drawHorizontalLine(int(326 * l.scale), 62.f, float(l.width - 62));
+            g.drawVerticalLine(l.width / 2, 262 * l.scale, 308 * l.scale);
+        }
+        if (settingsSection == SettingsSection::application)
+        {
+            pane(r(44, 154, l.width - 88, 168));
+            g.setColour(hifi::accent.withAlpha(.18f));
+            g.drawHorizontalLine(int(238 * l.scale), 62.f, float(l.width - 62));
+        }
+        if (g.clipRegionIntersects(programme))
+        {
+            const bool actions = inputActions.isVisible() || systemConnect.isVisible()
+                || (inputPairPlayback.isVisible() && programme.intersects(inputPairPlayback.getBounds()))
+                || soundRecovery.isVisible() || inputTestButton.isVisible() || inputTestStart.isVisible();
+            const int stateY = bands.stateY(actions);
+            const auto lamp = observed.phase == RouteProcess::Phase::faulted ? juce::Colour(0xffe59480) : confirmed ? hifi::copper : muted;
+            const juce::Rectangle<float> led(58.0f, (stateY + 12) * l.scale - 3.0f, 6.0f, 6.0f);
+            g.setColour(lamp.withMultipliedAlpha(.12f)); g.fillEllipse(led.expanded(2.5f)); g.setColour(lamp); g.fillEllipse(led);
+            hifi::screenText(g, listeningState(), r(72, stateY, l.width - 452, 24), 15.0f, ink);
+            if (!bands.devices)
+            {
+                // Never show the pending DAC as the output in use. With no
+                // selection, the status already explains the stopped state.
+                if (ownsRoute() || output.getSelectedId() || asioSelected())
+                    hifi::screenText(g, frontDeviceName(), r(l.width - 372, stateY, 312, 24),
+                                     14.f, muted, juce::Justification::centredRight, 1);
+            }
+            else
+            {
+                hifi::screenText(g, ownsRoute() ? juce::String::fromUTF8(liveModePicker.isVisible()
+                    ? "切换共享模式可能短暂断音" : liveEncodingPicker.isVisible() || liveRatePicker.isVisible() || livePeriod.isVisible()
+                    ? "切换输出设置会短暂断音" : liveReservePicker.isVisible() || livePrefillPicker.isVisible()
+                    ? "切换缓冲可能短暂断音" : inputModeDisplay.isVisible() ? "停止处理后可更改连接设置"
+                    : "灰色选项需停止处理后调整") : juce::String::fromUTF8("下次连接使用这些选择"),
+                    r(l.width - 372, stateY, 312, 24), 11.0f, muted, juce::Justification::centredRight);
+                const auto inputName = asioInputSelected() ? juce::String::fromUTF8("ASIO 输入") : source.displayText();
+                if (dailySettings())
+                {
+                    const int middle = l.width / 2;
+                    const auto deviceY = settingsEndpointBand.getStart(), deviceHeight = settingsEndpointBand.getLength();
+                    hifi::screenText(g, juce::String::fromUTF8("输入"), r(60, deviceY, 44, deviceHeight), 13.f, muted);
+                    hifi::screenText(g, juce::String::fromUTF8("播放设备"), r(middle + 4, deviceY, 68, deviceHeight), 13.f, muted);
+                    const auto unset = juce::String::fromUTF8(ownsRoute() ? "待确认" : "未选择");
+                    if (!source.isVisible())
+                        hifi::screenText(g, inputName.isNotEmpty() ? inputName : unset,
+                                         r(108, deviceY, middle - 128, deviceHeight), 18.f, ink, juce::Justification::centredLeft, 1);
+                    if (!output.isVisible())
+                    {
+                        const auto display = ownsRoute() ? frontDeviceName() : asioSelected() ? asioDriver.getText() : output.getText();
+                        hifi::screenText(g, display.isNotEmpty() ? display : unset,
+                                         r(middle + 76, deviceY, middle - 136 - (brief && refresh.isVisible() ? 112 : 0), deviceHeight),
+                                         18.f, ink, juce::Justification::centredLeft, 1);
+                    }
+                }
+                else
+                {
+                    const auto outputName = asioSelected() ? asioDriver.getText() : output.getText();
+                    const auto routeTitle = (inputName.isNotEmpty() ? inputName : juce::String::fromUTF8("INPUT 未选择"))
+                        + juce::String::fromUTF8(" → ") + (outputName.isNotEmpty() ? outputName : juce::String::fromUTF8("OUTPUT 未选择"));
+                    hifi::screenText(g, routeTitle, r(60, settingsEndpointBand.getStart(), l.width - 120, 32), 26.0f, ink, juce::Justification::centredLeft, 1);
+                }
+            }
+        }
         const juce::Colour engraved(0xff24272a);
         const auto legend = [&](const char* caption, int x, int y, int w) { text(g, juce::String::fromUTF8(caption), r(x, y, w, 22), 12, engraved); };
         if (settingsSection == SettingsSection::devices)
         {
-            legend("输入接收", 48, 268, third);
-            legend(asioInputSelected() ? "左输入通道" : "输入采样率", 62 + third, 268, third);
-            if (asioInputSelected()) legend("右输入通道", 76 + 2 * third, 268, third);
-            else if (inputEncodingDisplay.isVisible()) legend("输入位深 / 格式", 76 + 2 * third, 268, third);
-            legend("输出模式", 48, 344, third); legend("输出采样率", 62 + third, 344, third);
-            legend(asioSelected() ? "驱动原生格式" : "输出位深 / 格式", 76 + 2 * third, 344, third);
+            const int column = (l.width - 112) / 2;
+            if (brief)
+            {
+                const auto mark = [&](const char* name, int x, int y)
+                { text(g, juce::String::fromUTF8(name), r(x, y, column - 8, 26), 16, engraved); };
+                mark("输出模式", 56, 276);
+                mark("采样率", 64 + column, 276);
+                mark("位深与格式", 56, 382);
+            }
+            else
+            {
+                legend("输入接收", 48, 268, third);
+                legend(asioInputSelected() ? "左输入通道" : "输入采样率", 62 + third, 268, third);
+                if (asioInputSelected()) legend("右输入通道", 76 + 2 * third, 268, third);
+                else if (inputEncodingDisplay.isVisible()) legend("输入位深 / 格式", 76 + 2 * third, 268, third);
+                legend("输出模式", 48, 344, third); legend("输出采样率", 62 + third, 344, third);
+                legend(asioSelected() ? "驱动原生格式" : "输出位深 / 格式", 76 + 2 * third, 344, third);
+            }
             if (asioSelected())
             {
                 legend("ASIO 驱动", 48, 424, third); legend("左输出通道", 62 + third, 424, third); legend("右输出通道", 76 + 2 * third, 424, third);
@@ -47822,6 +49829,7 @@ void SystemControlView::paint(juce::Graphics& g)
             else
             {
                 const auto& status = observed.routeStatus;
+                const int screenTop = brief ? 518 : 430;
                 const auto actualPeriod = status["actualPeriodFrames"];
                 const auto actualBuffer = status["renderBufferFrames"];
                 if (audioRunning() && actualPeriod.isInt() && actualBuffer.isInt()
@@ -47838,83 +49846,95 @@ void SystemControlView::paint(juce::Graphics& g)
                     if (livePeriod.isVisible() || outputPeriodDisplay.isVisible())
                     {
                         const int half = (l.width - 112) / 2;
-                        hifi::screenText(g, timing, r(56, 430, half, 36), 15.0f, ink, juce::Justification::centred);
+                        hifi::screenText(g, timing, r(56, screenTop, half, 36), 15.0f, ink, juce::Justification::centred);
                         if (!deviceTiming.isVisible())
-                            hifi::screenText(g, delay, r(56 + half, 430, half, 36), 15.0f, ink, juce::Justification::centred);
+                            hifi::screenText(g, delay, r(56 + half, screenTop, half, 36), 15.0f, ink, juce::Justification::centred);
                     }
                     else
                     {
                         const auto cycle = juce::String::fromUTF8("实际周期 ") + actualPeriod.toString()
                             + juce::String::fromUTF8(" 帧 · ") + period.value;
-                        hifi::screenText(g, cycle + "    /    " + timing, r(56, 430, l.width - 112, 17), 12.0f, muted);
-                        hifi::screenText(g, delay, r(56, 449, l.width - 112, 17), 12.0f, muted);
+                        hifi::screenText(g, cycle + "    /    " + timing, r(56, screenTop, l.width - 112, 17), 12.0f, muted);
+                        hifi::screenText(g, delay, r(56, screenTop + 19, l.width - 112, 17), 12.0f, muted);
                     }
                 }
-                else
+                else if (!brief || !deviceSetupDisplay.isVisible())
                 {
-                    const auto minimum = minimumReserveAfterFault();
-                    const auto description = minimum > 0 ? juce::String::fromUTF8("本次启动需要至少 ")
-                        + juce::String(minimum) + juce::String::fromUTF8(" 帧处理余量") : outputModePurpose(mode.getSelectedId());
-                    hifi::screenText(g, description, r(56, 432, l.width - 112, 30), 12.0f, muted);
+                    const auto hint = ownsRoute() && !audioRunning() ? juce::String::fromUTF8("输出格式待确认")
+                        : outputDeviceNote(ownsRoute(), status, minimumReserveAfterFault(), mode.getSelectedId());
+                    if (brief) hifi::screenText(g, hint, r(66, 502, l.width - 132, 68), 16.f, ink, juce::Justification::centred, 2);
+                    else hifi::screenText(g, hint, r(56, 432, l.width - 112, 30), 12.0f, muted);
                 }
             }
-            if (livePeriod.isVisible() || outputPeriodDisplay.isVisible())
+            const auto periodArea = brief ? r(64 + column, 382, column - 8, 26) : r(48, 482, third, 22);
+            const bool liveCycle = livePeriod.isVisible() || outputPeriodDisplay.isVisible();
+            auto cycleLabel = juce::String::fromUTF8(liveCycle ? "实际输出周期" : asioSelected() ? "输出周期" : brief ? "输出缓冲周期" : "请求输出周期");
+            const auto requested = observed.routeStatus["requestedOutputPeriodFrames"];
+            if (liveCycle && requested.isInt() && int(requested) > 0 && requested != observed.routeStatus["actualPeriodFrames"])
+                cycleLabel += juce::String::fromUTF8(" · 请求 ") + requested.toString() + juce::String::fromUTF8(" 帧");
+            text(g, cycleLabel, periodArea, brief ? 16 : 12, engraved);
+            if (!brief)
             {
-                auto label = juce::String::fromUTF8("实际输出周期");
-                const auto requested = observed.routeStatus["requestedOutputPeriodFrames"];
-                if (requested.isInt() && int(requested) > 0 && requested != observed.routeStatus["actualPeriodFrames"])
-                    label += juce::String::fromUTF8(" · 请求 ") + requested.toString() + juce::String::fromUTF8(" 帧");
-                text(g, label, r(48, 482, third, 22), 12, engraved);
+                if (inputQueueDisplay.isVisible()) legend("当前入口排队", 76 + 2 * third, 482, third);
+                const bool retargeted = audioRunning() && liveInputTargetChanged(observed.routeStatus);
+                if (bufferDetailsOpen) { legend("处理余量", 48, 548, third); legend(retargeted ? "入口缓冲目标" : "入口预填充", 62 + third, 548, third); }
+                else if (liveReservePicker.isVisible() || livePrefillPicker.isVisible())
+                {
+                    const int half = (l.width - 112) / 2;
+                    if (!liveReservePicker.isVisible())
+                        hifi::screenText(g, juce::String::fromUTF8("处理余量 ") + reserve.getText(),
+                            r(56, 560, half - 8, 32), 12.0f, muted);
+                    if (!livePrefillPicker.isVisible())
+                        hifi::screenText(g, juce::String::fromUTF8(retargeted ? "入口缓冲目标 " : "入口预填充 ") + prefill.getText(),
+                            r(64 + half, 560, half - 8, 32), 12.0f, muted);
+                }
+                else hifi::screenText(g, juce::String::fromUTF8("处理余量 ") + reserve.getText()
+                    + juce::String::fromUTF8(retargeted ? "   /   入口缓冲目标 " : "   /   入口预填充 ") + prefill.getText(),
+                    r(56, 560, asioSelected() ? 2 * third + 8 : l.width - 112, 32), 12.0f, muted);
             }
-            else legend(asioSelected() ? "输出周期" : "请求输出周期", 48, 482, third);
-            if (inputQueueDisplay.isVisible()) legend("当前入口排队", 76 + 2 * third, 482, third);
-            const bool retargeted = audioRunning() && liveInputTargetChanged(observed.routeStatus);
-            if (bufferDetailsOpen) { legend("处理余量", 48, 548, third); legend(retargeted ? "入口缓冲目标" : "入口预填充", 62 + third, 548, third); }
-            else if (liveReservePicker.isVisible() || livePrefillPicker.isVisible())
-            {
-                const int half = (l.width - 112) / 2;
-                if (!liveReservePicker.isVisible())
-                    hifi::screenText(g, juce::String::fromUTF8("处理余量 ") + reserve.getText(),
-                        r(56, 560, half - 8, 32), 12.0f, muted);
-                if (!livePrefillPicker.isVisible())
-                    hifi::screenText(g, juce::String::fromUTF8(retargeted ? "入口缓冲目标 " : "入口预填充 ") + prefill.getText(),
-                        r(64 + half, 560, half - 8, 32), 12.0f, muted);
-            }
-            else hifi::screenText(g, juce::String::fromUTF8("处理余量 ") + reserve.getText()
-                + juce::String::fromUTF8(retargeted ? "   /   入口缓冲目标 " : "   /   入口预填充 ") + prefill.getText(),
-                r(56, 560, asioSelected() ? 2 * third + 8 : l.width - 112, 32), 12.0f, muted);
         }
         else if (settingsSection == SettingsSection::processing)
         {
-            legend("全链过采样 · 本会话", 48, 276, third);
+            text(g, juce::String::fromUTF8("效果架过采样"), r(48, 154, third, 26), 15.f, engraved);
             const bool running = audioRunning();
             const bool switching = running && graphEditing();
             const auto problem = running ? juce::String() : processingProblem();
-            const auto warning = problem.isNotEmpty() ? juce::Colour(0xffe59480) : switching ? hifi::copper : muted;
-            hifi::screenText(g, juce::String::fromUTF8(switching ? "正在切换处理…" : problem.isNotEmpty() ? "当前内部设定不可用"
-                : running ? "切换时可能短暂静音" : "启动时检查效果器是否支持"),
-                r(72 + third, 285, l.width - 134 - third, 18), 12.0f, warning);
+            const auto warning = problem.isNotEmpty() ? juce::Colour(0xffe59480) : switching ? hifi::copper : hifi::ink;
             const auto factor = oversampling.getSelectedId();
             const auto baseRate = sessionBaseRate();
             // The lifecycle poll validates and caches the current worker topology.
             const bool clockConfirmed = preparedProcessingFactor == factor && preparedProcessingBaseRate == baseRate
                 && observed.processId == processingOwnerPid && observed.ownerCreated == processingOwnerCreated
                 && juce::int64(observed.routeStatus["workerPid"]) == juce::int64(processingWorkerPid);
-            const auto plan = factor && supportedAudioSampleRate(baseRate) && (!running || clockConfirmed)
-                ? juce::String::fromUTF8(running ? "当前内部 " : "启动设定 ")
+            const auto clock = factor && supportedAudioSampleRate(baseRate) && (!running || clockConfirmed)
+                ? juce::String::fromUTF8(running ? "当前处理 " : "启动设定 ")
                     + juce::String(baseRate * factor / 1000., 1) + " kHz"
-                : juce::String::fromUTF8("等待确认处理采样率");
-            hifi::screenText(g, plan, r(72 + third, 304, l.width - 134 - third, 19), 13.0f, warning);
+                : juce::String::fromUTF8(running ? "等待确认处理采样率" : "选择播放采样率后显示处理频率");
+            const bool noRack = !running && !factor && problem.isEmpty();
+            const auto primary = processingPreset.isVisible() ? juce::String::fromUTF8("选择预设后可调倍率")
+                : noRack ? juce::String::fromUTF8("先在效果架中添加效果并保存")
+                : problem.isNotEmpty() ? juce::String::fromUTF8("过采样设置不可用") : clock;
+            const auto hint = problem.isNotEmpty() ? problem :
+                juce::String::fromUTF8(switching ? "正在切换处理…" : running ? "切换时可能短暂静音"
+                    : noRack ? "过采样随效果架保存，可能增加延迟" : "倍率越高，处理负担越大。启动时核对效果器支持情况");
+            hifi::screenText(g, primary, r(76 + third, running ? 159 : 162, l.width - 140 - third, 23), 16.f, warning);
+            hifi::screenText(g, hint, r(76 + third, running ? 181 : 186, l.width - 140 - third, running ? 22 : 41),
+                13.f, problem.isNotEmpty() ? warning : hifi::accent, juce::Justification::centredLeft, running ? 1 : 2);
             if (running)
             {
                 const auto latency = clockConfirmed && !switching && !outputSwitch && processingWorkerPid > 0
                     ? SignalInspector::duration(observed.routeStatus, "workerLatencyFrames", "workerPreparedRate").value
                     : juce::String::fromUTF8("等待确认");
                 hifi::screenText(g, juce::String::fromUTF8("处理链延迟 ") + latency,
-                    r(72 + third, 324, l.width - 134 - third, 19), 13.0f, warning);
+                    r(76 + third, 203, l.width - 140 - third, 24), 14.f, warning);
             }
         }
-        else legend("外观", 48, 424, third);
+        else
+        {
+            const auto name = appearanceButton.isEnabled() ? "机柜外观"
+                : ownsRoute() ? "机柜外观    停止处理后可切换" : "机柜外观    当前操作结束后可切换";
+            text(g, juce::String::fromUTF8(name), r(48, 334, l.width - 96, 26), 15.f, engraved);
+        }
     }
     if (advancedSettingsOpen) { g.setColour(border.withAlpha(.5f)); g.drawHorizontalLine(int(616 * l.scale), 32, float(l.width - 32)); }
 }
@@ -49509,7 +51529,7 @@ juce::var SystemControlView::embeddedMixerChecks(const juce::File& directory)
                     && fresh.outputActivity.isVisible() && fresh.sourceActivity.isVisible()
                     && !fresh.deskManualPair.isVisible() && fresh.source.isVisible() && fresh.output.isVisible()
                     && fresh.source.getWidth() == face.column && fresh.defaultIngress.getBottom() <= fresh.source.getY()
-                    && !fresh.listeningCabinetSurface.isValid();
+                    && !fresh.listeningCabinetSurface.sheet.isValid();
             }
             fresh.layoutInputActions();
             check("settings and single-ended recall restore their own controls without moving master or starting audio",
@@ -49549,6 +51569,19 @@ juce::var SystemControlView::embeddedMixerChecks(const juce::File& directory)
                 && bool(state["master"]["mute"]) == muteFirst && double(state["master"]["gainDb"]) == (muteFirst ? -30.0 : -38.5)
                 && level.firstPowerOpensWiring() && level.monitorGain.getDoubleClickReturnValue() == firstListeningGainDb
                 && stale && !stale("-8") && level.session == first && !level.ownsRoute() && !level.controls.connected());
+            {
+                auto reopened = std::make_unique<SystemControlView>(false);
+                reopened->stopTimer();
+                reopened->stateRoot = root.getChildFile("reopened").getChildFile("Routes");
+                reopened->preferencesFile = juce::File{};
+                reopened->selectSession(first);
+                check("quiet master survives reopening without the first-connection prompt or a level change",
+                    quietMasterReset(state["cabinetPresentation"]) && !reopened->firstConnectionPending
+                    && reopened->monitorGain.getDoubleClickReturnValue() == firstListeningGainDb
+                    && reopened->monitorGain.getValue() == double(state["master"]["gainDb"])
+                    && reopened->stoppedMasterMute() == std::optional<bool>(muteFirst)
+                    && !reopened->ownsRoute() && !reopened->controls.connected());
+            }
             auto number = level.monitorNumberAction();
             check("new rack accepts a typed volume without losing pre-wiring mute or quiet reset",
                 number && number("-42.25 dB") && level.stoppedMasterGain() == -42.25f
@@ -50647,6 +52680,56 @@ juce::var SystemControlView::uiTests(const juce::File& evidence)
         recovery.updateControls();
         check("unknown defaults cannot claim stopped ingress routing", recovery.stoppedDefaultRoles().isEmpty() && !recovery.soundRecovery.isVisible()
             && recovery.feedback.getText() == recovery.notice);
+        if (recovery.endpointNotifications.registered())
+        {
+            const juce::ScopedValueSetter<bool> manual(recovery.manualWasapiRoute, true);
+            const juce::ScopedValueSetter<bool> saved(recovery.snapshotAccepted, true);
+            const juce::ScopedValueSetter<std::optional<SystemOutputBinding>> player(recovery.processingOnlyInputPlayback,
+                SystemOutputBinding{"recovery-input", "recovery-input", "recovery-output", "loopback"});
+            const juce::ScopedValueSetter<RouteProcess::Phase> stopped(recovery.observed.phase, RouteProcess::Phase::stopped);
+            const juce::ScopedValueSetter<bool> completed(recovery.observed.cleanupComplete, true);
+            const juce::ScopedValueSetter<juce::var> route(recovery.observed.routeStatus,
+                juce::JSON::parse(R"({"phase":"stopped","sourceMode":"loopback","sourceId":"recovery-input","outputId":"recovery-output","outputBackend":"wasapi","renderEverStarted":true})"));
+            recovery.defaultOutputs[0] = recovery.defaultOutputs[1] = {L"recovery-output", 0, true};
+            recovery.updateControls();
+            check("a player stop explains how to listen directly while keeping the receipt under Details",
+                recovery.feedback.getText().startsWith(juce::String::fromUTF8("直听前先调低音量"))
+                && recovery.feedback.getTooltip().contains("CABLE Input") && recovery.feedback.getTooltip().contains(recovery.notice)
+                && !recovery.soundRecovery.isVisible() && !recovery.ownsRoute() && !recovery.takeoverRequested);
+            {
+                const juce::ScopedValueSetter<bool> knownHardware(recovery.endpoints[1].hardwareBacked, true);
+                const juce::ScopedValueSetter<bool> requiresCheck(recovery.systemWiringRequiresPreparation, true);
+                const juce::ScopedValueSetter<juce::File> directory(recovery.routeDirectory, evidence.getChildFile("player-stop"));
+                const juce::ScopedValueSetter<juce::File> file(recovery.session,
+                    recovery.routeDirectory.getChildFile("worker-session.aura"));
+                const juce::ScopedValueSetter<juce::var> preset(recovery.savedProcessingSession,
+                    juce::JSON::parse(R"({"master":{"gainDb":-30,"mute":false}})"));
+                recovery.start.setEnabled(true);
+                recovery.start.getProperties().set("auraButtonRole", "wiring");
+                check("a gain readout alone cannot authorize a player restart", !recovery.playerRepeatReady());
+                juce::String presetError;
+                recovery.savedProcessingSession = makeFactoryPreset("first-listen", presetError);
+                check("the previous player shortcut requires a saved worker and a known listening device",
+                    presetError.isEmpty() && recovery.playerRepeatReady());
+                recovery.defaultRolesPending = true;
+                const bool pendingBlocked = !recovery.playerRepeatReady();
+                recovery.defaultRolesPending = false;
+                recovery.defaultOutputs[0] = {L"recovery-input", 0, true};
+                const bool routedBlocked = !recovery.playerRepeatReady();
+                recovery.defaultOutputs[0] = recovery.defaultOutputs[1];
+                recovery.endpoints[1].hardwareBacked = false;
+                const bool unknownBlocked = !recovery.playerRepeatReady();
+                recovery.endpoints[1].hardwareBacked = true;
+                recovery.session = evidence.getChildFile("different-preset.aura");
+                check("the player shortcut retires on role, hardware or session changes", pendingBlocked
+                    && routedBlocked && unknownBlocked && !recovery.playerRepeatReady());
+            }
+            recovery.defaultRolesPending = true; recovery.updateControls();
+            check("a pending Windows query clears the player handback", recovery.feedback.getText() == recovery.notice);
+            recovery.defaultRolesPending = false;
+            recovery.processingOnlyInputPlayback->physical = "unrelated"; recovery.updateControls();
+            check("changing the listening device retires player-specific advice", recovery.feedback.getText() == recovery.notice);
+        }
         recovery.defaultOutputs[0] = {L"RECOVERY-INPUT",0,true}; recovery.defaultOutputs[1] = {L"recovery-input",0,true};
         recovery.defaultOutputs[2] = {L"recovery-output",0,true};
         recovery.updateControls();
@@ -52455,6 +54538,19 @@ juce::var SystemControlView::uiTests(const juce::File& evidence)
         check("nonlive PROGRAMME clears stale display and accessible latency", staleCleared);
         check("current running snapshot enables monitor knob at acknowledged gain", attached
             && gainView.monitorGain.isEnabled() && gainView.monitorGain.getValue() == -12);
+        {
+            auto quiet = stoppedDocument.clone();
+            quiet.getDynamicObject()->setProperty("cabinetPresentation", juce::JSON::parse(R"({"quietMasterReset":true})"));
+            const juce::ScopedValueSetter<juce::var> current(gainView.savedProcessingSession, quiet);
+            gainView.updateControls();
+            check("a playing listening rack retains its quiet master reset and acknowledged level",
+                attached && gainView.monitorGain.isEnabled() && gainView.monitorGain.getValue() == -12
+                && gainView.monitorGain.getDoubleClickReturnValue() == firstListeningGainDb);
+        }
+        gainView.updateControls();
+        check("returning to a legacy rack restores unity reset without submitting a gain edit",
+            attached && gainView.monitorGain.getDoubleClickReturnValue() == 0
+            && gainView.monitorGain.getValue() == -12 && !control::pop(server.data->commands, crossedStart));
         {
             const juce::ScopedValueSetter<juce::File> original(gainView.session,
                 evidence.getNonexistentChildFile("detached-live-source", ".aura"));

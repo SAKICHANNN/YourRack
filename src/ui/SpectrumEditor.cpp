@@ -48,25 +48,40 @@ bool SpectrumAnalysis::analyse() {
     return true;
 }
 SpectrumEditor::SpectrumEditor(SpectrumProcessor& owner) : AudioProcessorEditor(owner), effect(owner) {
-    setName(u("频谱仪")); setSize(880, 480);
+    setName(u("频谱仪")); setComponentID("spectrum-editor"); setSize(880, 480);
     setLookAndFeel(&look);
-    hold.setButtonText(u("保持")); hold.setComponentID("spectrum-hold");
-    range.setButtonText("96 dB"); range.setComponentID("spectrum-range");
+    hold.setButtonText(u("冻结")); hold.setComponentID("spectrum-hold");
+    range.setButtonText(u("量程 96 dB")); range.setComponentID("spectrum-range");
     remember.setButtonText(u("记作参考")); remember.setComponentID("spectrum-remember-reference");
     clearReference.setButtonText(u("清除参考")); clearReference.setComponentID("spectrum-clear-reference");
-    for (auto* button : {&hold, &range, &remember, &clearReference}) addAndMakeVisible(button);
+    int order = 1;
+    for (auto* button : {&clearReference, &remember, &hold, &range}) {
+        addAndMakeVisible(button);
+        button->setWantsKeyboardFocus(true);
+        button->setExplicitFocusOrder(order++);
+    }
     hold.onClick = [this] {
         held = !held; hold.setToggleState(held, juce::dontSendNotification);
-        hold.setButtonText(held ? u("继续") : u("保持"));
+        hold.setButtonText(held ? u("继续") : u("冻结"));
         if (!held) {
             analysis.clear(); valid = false; abnormal = false; updatedAt = 0;
             if (observing) { effect.endObservation(); observing = effect.beginObservation(); }
         }
-        updateReferenceButtons(); repaint();
+        updateReferenceButtons(); repaint(screenBounds());
     };
-    range.onClick = [this] { wide = !wide; range.setButtonText(wide ? "144 dB" : "96 dB"); repaint(); };
-    remember.onClick = [this] { rememberReference(); updateReferenceButtons(); repaint(); };
-    clearReference.onClick = [this] { effect.clearSpectrumReference(); updateReferenceButtons(); repaint(); };
+    range.onClick = [this] {
+        wide = !wide;
+        range.setButtonText(u(wide ? "量程 144 dB" : "量程 96 dB"));
+        repaint(screenBounds());
+    };
+    remember.onClick = [this] { rememberReference(); updateReferenceButtons(); repaint(screenBounds()); };
+    clearReference.onClick = [this] {
+        const bool focused = clearReference.hasKeyboardFocus(false);
+        effect.clearSpectrumReference();
+        updateReferenceButtons();
+        if (focused) (remember.isEnabled() ? remember : hold).grabKeyboardFocus();
+        repaint(screenBounds());
+    };
     range.setTooltip(u("Hann 4096 点。纵轴为频点正弦峰值 dBFS；不是 RMS、响度或噪声频带能量。非整频点正弦会产生谱泄漏与幅度偏差。分析仅在打开本面板时运行。在频谱内移动鼠标，读取最近实际 FFT 频点；保持后仍可查看，不插值。"));
     hold.setTooltip(u("冻结当前频谱；继续时重新积累新的音频。声音始终直通。"));
     remember.setTooltip(u("记住当前左右频谱，保留在这一台机器中；收起再打开仍可对照，不写入会话文件。全静音、异常或未积累完整的频谱不能记作参考。节目内容变化也会改变频谱，差值不是传递函数或音质测量。"));
@@ -77,12 +92,23 @@ SpectrumEditor::~SpectrumEditor() {
     stopTimer(); if (observing) effect.endObservation(); setLookAndFeel(nullptr);
 }
 void SpectrumEditor::resized() {
-    const int y = getHeight() - 50;
-    remember.setBounds(354, y, 124, 32); clearReference.setBounds(488, y, 124, 32);
-    hold.setBounds(628, y, 92, 32); range.setBounds(730, y, 92, 32);
+    auto head = getLocalBounds().reduced(42, 12).removeFromTop(34);
+    const auto wideHead = getWidth() >= 840;
+    range.setBounds(head.removeFromRight(wideHead ? 126 : 108));
+    head.removeFromRight(8);
+    hold.setBounds(head.removeFromRight(wideHead ? 96 : 80));
+    head.removeFromRight(18);
+    remember.setBounds(head.removeFromRight(wideHead ? 108 : 90));
+    head.removeFromRight(8);
+    clearReference.setBounds(head.removeFromRight(wideHead ? 108 : 90));
 }
-juce::Rectangle<float> SpectrumEditor::plotBounds() const { return {108, 121, float(getWidth() - 194), 209}; }
-juce::Rectangle<int> SpectrumEditor::screenBounds() const noexcept { return {58, 72, getWidth() - 116, getHeight() - 130}; }
+juce::Rectangle<float> SpectrumEditor::plotBounds() const {
+    return screenBounds().toFloat().withTrimmedLeft(48.f).withTrimmedRight(28.f)
+        .withTrimmedTop(40.f).withTrimmedBottom(88.f);
+}
+juce::Rectangle<int> SpectrumEditor::screenBounds() const noexcept {
+    return {42, 58, getWidth() - 84, getHeight() - 78};
+}
 double SpectrumEditor::displayedRate() const noexcept { return rate > 0 ? rate : effect.observationSampleRate(); }
 bool SpectrumEditor::currentCaptureIsFresh() const noexcept {
     return observing && !held && rate > 0 && effect.observationSampleRate() == rate
@@ -102,13 +128,21 @@ bool SpectrumEditor::rememberReference() {
 }
 void SpectrumEditor::updateReferenceButtons() {
     remember.setEnabled(canRememberReference());
-    clearReference.setEnabled(effect.spectrumReference() != nullptr);
+    const bool saved = effect.spectrumReference() != nullptr;
+    if (clearReference.isVisible() != saved) {
+        clearReference.setVisible(saved);
+        remember.setButtonText(u(saved ? "更新参考" : "记作参考"));
+    }
+    clearReference.setEnabled(saved);
 }
 void SpectrumEditor::mouseMove(const juce::MouseEvent& event) {
     const auto plot = plotBounds();
     const float position = plot.contains(event.position) ? (event.position.x - plot.getX()) / plot.getWidth() : -1;
     if (position == probePosition) return;
+    const auto before = probeReading();
     probePosition = position;
+    const auto after = probeReading();
+    if ((!before && !after) || (before && after && before->bin == after->bin)) return;
     repaint(screenBounds());
 }
 void SpectrumEditor::mouseDrag(const juce::MouseEvent& event) { mouseMove(event); }
@@ -202,16 +236,22 @@ void SpectrumEditor::timerCallback() { if (refreshDisplay()) repaint(screenBound
 void SpectrumEditor::updatePlotColumns(juce::Rectangle<float> plot, double sampleRate, double lower, double upper) {
     plottedBounds = plot;
     plottedRate = sampleRate;
-    plotColumnCount = std::min(2048, int(plot.getWidth()) + 1);
-    if (plotColumnCount <= 0 || upper <= lower) return;
+    // Store distinct plotted columns, not a fixed-width raster. At most one
+    // new column per FFT bin, even on a display wider than the transform.
+    plotColumnCount = 0;
+    binColumns.fill(-1);
+    if (plot.getWidth() <= 0 || upper <= lower) return;
     const double logSpan = std::log(upper / lower);
-    binColumns[0] = -1;
+    int last = -1;
     for (int bin = 1; bin < SpectrumAnalysis::bins; ++bin) {
         const double frequency = bin * sampleRate / SpectrumAnalysis::size;
-        auto& column = binColumns[std::size_t(bin)];
-        if (frequency < lower || frequency > upper) { column = -1; continue; }
-        const auto x = plot.getX() + float(std::log(frequency / lower) / logSpan) * plot.getWidth();
-        column = juce::jlimit(0, plotColumnCount - 1, int(x - plot.getX()));
+        if (frequency < lower || frequency > upper) continue;
+        const int x = juce::roundToInt(std::log(frequency / lower) / logSpan * plot.getWidth());
+        if (last != x) {
+            columnX[std::size_t(plotColumnCount++)] = x;
+            last = x;
+        }
+        binColumns[std::size_t(bin)] = plotColumnCount - 1;
     }
 }
 void SpectrumEditor::drawPlotUnderlay(juce::Graphics& g, double lower, double upper, float floor, bool showReference) const {
@@ -219,7 +259,8 @@ void SpectrumEditor::drawPlotUnderlay(juce::Graphics& g, double lower, double up
     for (int i = 0; i <= 4; ++i) {
         const float y = plot.getY() + plot.getHeight() * i / 4;
         hifi::screenLine(g, plot.getX(), y, plot.getRight(), y, amber.withAlpha(.1f));
-        hifi::screenLabel(g, juce::String(int(floor * i / 4)), {64, int(y) - 7, 40, 15}, 10, amber.withAlpha(.6f));
+        hifi::screenText(g, juce::String(int(floor * i / 4)), {int(plot.getX()) - 44, int(y) - 9, 35, 18},
+                         12.f, amber.withAlpha(.78f), juce::Justification::centredRight);
     }
     if (upper <= lower || plot.getWidth() <= 0) return;
     const double logSpan = std::log(upper / lower);
@@ -227,35 +268,33 @@ void SpectrumEditor::drawPlotUnderlay(juce::Graphics& g, double lower, double up
         const auto x = plot.getX() + float(std::log(hz / lower) / logSpan) * plot.getWidth();
         hifi::screenLine(g, x, plot.getY(), x, plot.getBottom(), amber.withAlpha(.08f));
         hifi::screenText(g, hz >= 1000 ? juce::String(hz / 1000, 0) + "k" : juce::String(hz, 0),
-            {int(x) - 18, 336, 36, 16}, 10, amber.withAlpha(.6f), juce::Justification::centred);
+            {int(x) - 20, int(plot.getBottom()) + 4, 40, 18}, 12.f, amber.withAlpha(.78f), juce::Justification::centred);
     }
     if (showReference) for (std::size_t ch : {1u, 0u})
         hifi::screenPath(g, referenceTraces[ch], (ch == 0 ? amber : cyan).withAlpha(.4f), 1.2f);
 }
 void SpectrumEditor::buildTrace(const std::array<float, SpectrumAnalysis::bins>& levels, float floor,
                                 juce::Path& trace, juce::Path* stems) const {
-    std::array<float, 2048> columns;
+    std::array<float, SpectrumAnalysis::bins> columns;
     std::fill_n(columns.begin(), plotColumnCount, floor);
-    std::array<bool, 2048> present{};
     for (std::size_t bin = 1; bin < binColumns.size(); ++bin) {
         const auto column = binColumns[bin];
         if (column < 0) continue;
         const auto index = std::size_t(column);
         columns[index] = std::max(columns[index], juce::jlimit(floor, 0.0f, levels[bin]));
-        present[index] = true;
     }
     trace.clear();
     if (stems) stems->clear();
     const auto bottom = plottedBounds.getBottom();
-    for (int x = 0; x < plotColumnCount; ++x) if (present[std::size_t(x)]) {
+    for (std::size_t i = 0; i < std::size_t(plotColumnCount); ++i) {
+        const auto x = columnX[i];
         if (!stems && x % 8 >= 4) {
-            // Dashed reference columns retain isolated bins and local peaks.
-            const auto index = std::size_t(x);
-            const bool isolated = x == 0 || x + 1 == plotColumnCount || !present[index - 1] || !present[index + 1];
-            if (!isolated && !(columns[index] > columns[index - 1] && columns[index] >= columns[index + 1])) continue;
+            const bool isolated = i == 0 || i + 1 == std::size_t(plotColumnCount)
+                || columnX[i - 1] + 1 != x || columnX[i + 1] != x + 1;
+            if (!isolated && !(columns[i] > columns[i - 1] && columns[i] >= columns[i + 1])) continue;
         }
         const float position = plottedBounds.getX() + float(x);
-        const float y = bottom - (columns[std::size_t(x)] - floor) / -floor * plottedBounds.getHeight();
+        const float y = bottom - (columns[i] - floor) / -floor * plottedBounds.getHeight();
         if (stems) { stems->startNewSubPath(position, bottom); stems->lineTo(position, y); }
         trace.startNewSubPath(position, y); trace.lineTo(position + .8f, y);
     }
@@ -263,32 +302,12 @@ void SpectrumEditor::buildTrace(const std::array<float, SpectrumAnalysis::bins>&
 void SpectrumEditor::paint(juce::Graphics& g) {
     const auto glass = screenBounds();
     const auto plot = plotBounds();
-    if (!fascia.isValid() || fascia.getWidth() != getWidth() * 2 || fascia.getHeight() != getHeight() * 2) {
-        plotUnderlay = {};
-        fascia = juce::Image(juce::Image::RGB, getWidth() * 2, getHeight() * 2, false);
-        juce::Graphics face(fascia); face.addTransform(juce::AffineTransform::scale(2));
-        hifi::machineShell(face, getLocalBounds(), hifi::MachineFinish::aluminium, float(getHeight()));
-        face.setFont(juce::Font(juce::FontOptions(21))); face.setColour(juce::Colour(0xff353a39));
-        face.drawText(u("AURA  /  频谱仪"), juce::Rectangle<int>{58, 22, 460, 30}, juce::Justification::centredLeft);
-        face.setColour(juce::Colour(0xff737b7f)); face.fillRoundedRectangle(glass.toFloat().expanded(3), 8);
-        hifi::lacquerGlass(face, glass.toFloat(), 6);
-        face.setFont(juce::Font(juce::FontOptions(11))); face.setColour(juce::Colour(0xff353a39));
-        face.drawText(u("STEREO SPECTRUM  /  信号直通"), juce::Rectangle<int>{58, getHeight() - 47, 284, 20}, juce::Justification::centredLeft);
-    }
-    g.drawImage(fascia, getLocalBounds().toFloat());
     const bool live = currentMeasurementIsLive();
     const double shownRate = displayedRate();
     const double upper = std::min(20000.0, .49 * shownRate), lower = std::max(20.0, shownRate / SpectrumAnalysis::size);
     const float floor = wide ? -144.0f : -96.0f;
     const auto* reference = effect.spectrumReference();
     const auto probe = probeReading();
-    hifi::screenLabel(g, "L", {80, 88, 24, 18}, 13, amber);
-    hifi::screenLabel(g, "R", {110, 88, 24, 18}, 13, cyan);
-    hifi::screenLabel(g, "dBFS / BIN", {148, 88, 150, 18}, 11, amber.withAlpha(.65f));
-    if (reference) hifi::screenLabel(g, u("参考 ") + juce::String(reference->sampleRate / 1000, 1) + " kHz",
-        {306, 88, 232, 18}, 10, amber.withAlpha(.6f));
-    static constexpr const char* statusLabels[]{"另一面板正在观察", "保持", "停止", "信号异常", "正在积累音频", "等待音频", "实时"};
-    hifi::screenText(g, u(statusLabels[std::size_t(displayStatus())]), {getWidth() - 308, 88, 222, 18}, 12, amber, juce::Justification::centredRight);
     const bool mappingChanged = plottedBounds != plot || plottedRate != shownRate;
     const bool graphScaleChanged = mappingChanged || plottedFloor != floor;
     if (mappingChanged) updatePlotColumns(plot, shownRate, lower, upper);
@@ -302,22 +321,38 @@ void SpectrumEditor::paint(juce::Graphics& g) {
             buildTrace(reference->levels[ch], floor, referenceTraces[ch], nullptr);
     }
     plottedReference = referenceRevision;
-    if (graphScaleChanged || referenceChanged) plotUnderlay = {};
-    const auto scale = g.getInternalContext().getPhysicalPixelScaleFactor();
-    const auto underlayBounds = glass.withY(110).withBottom(356).expanded(4, 0).getIntersection(getLocalBounds());
-    // Rasterize just the stationary scope layer on an integer pixel grid.
-    // Keep the original vector drawing for other DPI scales or vector exports.
-    if ((scale == 1.0f || scale == 2.0f) && !g.getInternalContext().isVectorDevice() && !underlayBounds.isEmpty()) {
-        const auto pixelBounds = underlayBounds * int(scale);
-        if (!plotUnderlay.isValid() || plotUnderlay.getBounds() != pixelBounds.withZeroOrigin()) {
-            plotUnderlay = juce::Image(juce::Image::RGB, pixelBounds.getWidth(), pixelBounds.getHeight(), false);
-            juce::Graphics underlay(plotUnderlay);
-            underlay.addTransform(juce::AffineTransform::translation(float(-underlayBounds.getX()), float(-underlayBounds.getY())).scaled(scale));
-            underlay.drawImage(fascia, getLocalBounds().toFloat());
-            drawPlotUnderlay(underlay, lower, upper, floor, showReference);
+    // The case, grid and reference stay still during measurement. Cache them
+    // together once at the peer's native density, including fractional DPI.
+    panel.paint(g, getLocalBounds(), {shownRate, floor, referenceRevision}, [&](juce::Graphics& face) {
+        hifi::machineShell(face, getLocalBounds(), hifi::MachineFinish::aluminium, float(getHeight()));
+        face.setColour(juce::Colour(0xff2b3033));
+        face.setFont(juce::Font(juce::FontOptions(21.f, juce::Font::bold)));
+        face.drawText(u("频谱仪"), juce::Rectangle<int>{44, 12, 94, 34}, juce::Justification::centredLeft);
+        if (getWidth() >= 835) {
+            face.setFont(juce::Font(juce::FontOptions(14.f)));
+            face.drawText(u("信号直通"), juce::Rectangle<int>{130, 12, 100, 34}, juce::Justification::centredLeft);
         }
-        g.drawImage(plotUnderlay, underlayBounds.toFloat());
-    } else drawPlotUnderlay(g, lower, upper, floor, showReference);
+        face.setColour(juce::Colour(0xff737b7f));
+        face.fillRoundedRectangle(glass.toFloat().expanded(3), 8);
+        hifi::lacquerGlass(face, glass.toFloat(), 6);
+        drawPlotUnderlay(face, lower, upper, floor, showReference);
+        auto row = glass.reduced(17, 7).removeFromTop(22);
+        hifi::screenText(face, u("左 L"), row.removeFromLeft(54), 14.f, amber);
+        hifi::screenText(face, u("右 R"), row.removeFromLeft(54), 14.f, cyan);
+        hifi::screenText(face, "dBFS", row.removeFromLeft(65), 13.f, amber.withAlpha(.8f));
+        if (reference)
+            hifi::screenText(face, u("参考 ") + juce::String(reference->sampleRate / 1000, 1) + " kHz",
+                             row.removeFromLeft(166), 13.f, amber.withAlpha(.8f));
+        const auto edge = float(glass.getBottom() - 59);
+        hifi::screenLine(face, float(glass.getX() + 14), edge, float(glass.getRight() - 14), edge, amber.withAlpha(.22f));
+    });
+    if (!g.clipRegionIntersects(glass)) return;
+    static constexpr const char* statusLabels[]{"另一面板正在观察", "已冻结", "已停止", "信号异常", "正在接收音频", "等待音频", "实时"};
+    const auto status = displayStatus();
+    const auto statusText = (shownRate > 0 ? juce::String(shownRate / 1000, 1) + " kHz   " : juce::String())
+        + u(statusLabels[std::size_t(status)]);
+    hifi::screenText(g, statusText, glass.reduced(17, 7).removeFromTop(22).removeFromRight(214),
+                     13.f, status == DisplayStatus::abnormal ? juce::Colour(0xffff8173) : amber, juce::Justification::centredRight);
     if (upper > lower && plot.getWidth() > 0) {
         if (valid && (live || held)) {
             if (traceDirty) {
@@ -341,28 +376,36 @@ void SpectrumEditor::paint(juce::Graphics& g) {
             const double rounded = std::round(double(db) * 10) / 10;
             return (rounded > 0 ? "+" : "") + juce::String(rounded == 0 ? 0.0 : rounded, 1);
         };
-        hifi::screenLabel(g, juce::String(probe->frequency, 2) + " Hz / BIN " + juce::String(probe->bin), {80, 358, 274, 16}, 10, amber);
-        hifi::screenLabel(g, "L " + levelText(probe->leftDb) + " dBFS", {366, 358, 180, 16}, 10, amber);
-        hifi::screenLabel(g, "R " + levelText(probe->rightDb) + " dBFS", {558, 358, 180, 16}, 10, cyan);
-        if (reference) {
-            if (probe->leftReferenceDb && probe->rightReferenceDb) {
-                hifi::screenLabel(g, u("参考 / dBFS"), {80, 380, 274, 16}, 10, amber.withAlpha(.65f));
-                hifi::screenLabel(g, "L " + levelText(*probe->leftReferenceDb), {366, 380, 180, 16}, 10, amber.withAlpha(.65f));
-                hifi::screenLabel(g, "R " + levelText(*probe->rightReferenceDb), {558, 380, 180, 16}, 10, cyan.withAlpha(.65f));
-                hifi::screenLabel(g, u("当前 − 参考 / dB"), {80, 400, 274, 16}, 10, amber.withAlpha(.65f));
-                hifi::screenLabel(g, "L " + (probe->leftDifferenceDb ? levelText(*probe->leftDifferenceDb) : "--"), {366, 400, 180, 16}, 10, amber);
-                hifi::screenLabel(g, "R " + (probe->rightDifferenceDb ? levelText(*probe->rightDifferenceDb) : "--"), {558, 400, 180, 16}, 10, cyan);
-            } else hifi::screenLabel(g, u("参考与当前采样率不同 · 差值不可用"), {80, 400, 658, 16}, 10, amber.withAlpha(.65f));
+        auto row = glass.reduced(18, 5).removeFromBottom(49);
+        auto label = row.removeFromLeft(row.getWidth() * 32 / 100);
+        auto leftReadout = row.removeFromLeft(row.getWidth() / 2);
+        auto rightReadout = row;
+        const auto frequency = juce::String(probe->frequency, 2) + " Hz";
+        hifi::screenText(g, frequency, label.removeFromTop(25), 16.f, amber);
+        hifi::screenText(g, "L   " + levelText(probe->leftDb) + " dBFS", leftReadout.removeFromTop(25), 15.f, amber);
+        hifi::screenText(g, "R   " + levelText(probe->rightDb) + " dBFS", rightReadout.removeFromTop(25), 15.f, cyan);
+        if (probe->leftReferenceDb && probe->rightReferenceDb) {
+            const bool hasDiff = probe->leftDifferenceDb || probe->rightDifferenceDb;
+            hifi::screenText(g, u(hasDiff ? "参考值  /  差值" : "参考值"), label, 12.f, amber.withAlpha(.8f));
+            const auto pair = [&](float ref, const std::optional<float>& diff) {
+                return levelText(ref) + " dBFS" + (hasDiff ? "   /   " + (diff ? levelText(*diff) + " dB" : juce::String("--")) : juce::String());
+            };
+            hifi::screenText(g, pair(*probe->leftReferenceDb, probe->leftDifferenceDb), leftReadout, 12.f, amber.withAlpha(.85f));
+            hifi::screenText(g, pair(*probe->rightReferenceDb, probe->rightDifferenceDb), rightReadout, 12.f, cyan.withAlpha(.85f));
+        } else if (reference) {
+            hifi::screenText(g, u("采样率不同，无法比较"), glass.reduced(18, 5).removeFromBottom(24), 13.f, amber);
+        } else {
+            hifi::screenText(g, u("频点 ") + juce::String(probe->bin), label, 12.f, amber.withAlpha(.75f));
         }
     } else {
-        hifi::screenLabel(g, "HANN 4096  /  " + (shownRate > 0 ? juce::String(shownRate / 4096, 2) + " Hz / BIN" : juce::String("-- Hz / BIN")),
-            {80, 358, 600, 16}, 10, amber.withAlpha(.6f));
-    }
-    if (reference && !probe) {
-        const auto note = shownRate > 0 && reference->sampleRate != shownRate ? u("参考与当前采样率不同 · 差值不可用")
-            : held ? u("参考保留 · 当前频谱已保持") : live ? u("参考保留 · 移动探针查看差值")
-            : u("参考保留 · 等待有效的当前频谱");
-        hifi::screenLabel(g, note, {80, 400, 658, 16}, 10, amber.withAlpha(.65f));
+        const auto info = glass.reduced(18, 5).removeFromBottom(49);
+        const auto note = reference && shownRate > 0 && !showReference ? u("采样率不同，无法比较")
+            : !held && !live ? (reference ? u("已保留参考") : u("信号直通"))
+            : reference && live ? u("指向频谱查看左右电平和差值") : u("指向频谱查看频率和左右电平");
+        hifi::screenText(g, note, info.withTrimmedRight(212), 14.f, amber);
+        const auto scaleText = "HANN 4096   " + (shownRate > 0 ? juce::String(shownRate / 4096, 2) + u(" Hz / 频点") : juce::String());
+        hifi::screenText(g, scaleText, info.withTrimmedLeft(info.getWidth() - 212), 12.f,
+                         amber.withAlpha(.72f), juce::Justification::centredRight);
     }
 }
 juce::String SpectrumEditor::screenshot(const juce::File& file) {

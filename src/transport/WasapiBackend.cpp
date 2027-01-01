@@ -665,6 +665,7 @@ struct WasapiBackend::State
     std::atomic<uint64_t> discontinuitiesAfterRenderStart{0}, timestampErrors{0}, misses{0}, dropped{0}, clipped{0}, conversionFailures{0};
     std::atomic<uint64_t> candidateMisses{0}, candidateDropped{0};
     std::atomic<bool> stoppedOnActiveDeadline{false};
+    std::atomic<uint64_t> sharedWriteDeferrals{0};
     std::atomic<uint64_t> discontinuitiesBeforeRenderStart{0};
     std::atomic<int> firstCapturePacketDiscontinuity{-1};
     std::atomic<uint32_t> outputBits{0}, outputValid{0};
@@ -1083,6 +1084,7 @@ bool WasapiBackend::start(const Config& config, transport::Shared& channel, HAND
     state->discontinuitiesAfterRenderStart = 0; state->timestampErrors = 0; state->misses = 0; state->dropped = 0;
     state->candidateMisses = 0; state->candidateDropped = 0;
     state->stoppedOnActiveDeadline = false;
+    state->sharedWriteDeferrals = 0;
     state->discontinuitiesBeforeRenderStart = 0;
     state->firstCapturePacketDiscontinuity = -1;
     state->clipped = 0; state->conversionFailures = 0;
@@ -2511,6 +2513,18 @@ void WasapiBackend::renderMain()
                 }
             }
             if (!activeWake && !adopted) continue;
+            // Decide before GetBuffer. No wait, silent substitution, extra
+            // submission or cursor advance for any frames left until next wake.
+            if (count && !s.config.exclusiveOutput && active->buffer.queue > active->buffer.burst
+                && !adopted && handover == Handover::idle && !draining && !s.drainRequested.load()
+                && !s.stopping.load() && !s.stopCapture.load()
+                && SUCCEEDED(s.externalFault.load()) && SUCCEEDED(s.captureError.load()))
+            {
+                const auto ready = s.pipeline.readyPrefix(count, renderCursor.offset);
+                const auto prefix = active->buffer.writablePrefix(padding, ready);
+                if (prefix < count) s.sharedWriteDeferrals.fetch_add(1, std::memory_order_relaxed);
+                count = prefix;
+            }
             if (service) { service->countKnown = true; service->frames = count; }
             if (!count) continue;
             const auto acquireBuffer = [&] {
@@ -2941,6 +2955,7 @@ WasapiBackend::Diagnostics WasapiBackend::diagnostics() const noexcept
     result.discontinuitiesBeforeRenderStart = beforeRender;
     result.captureWaveformConcealedFrames = s.captureWaveformConcealedFrames.load(std::memory_order_relaxed);
     result.stoppedOnActiveDeadline = s.stoppedOnActiveDeadline.load(std::memory_order_relaxed);
+    result.sharedWriteDeferrals = s.sharedWriteDeferrals.load(std::memory_order_relaxed);
     result.graphCandidateDeadlineMisses = s.candidateMisses.load(std::memory_order_relaxed);
     result.graphCandidateLateDropped = s.candidateDropped.load(std::memory_order_relaxed);
     result.firstCapturePacketDiscontinuity = firstPacket;

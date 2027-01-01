@@ -1,13 +1,13 @@
 #pragma once
 #include <juce_gui_basics/juce_gui_basics.h>
-#include <cmath>
+#include "ViewportTravel.h"
 #include <optional>
 
 namespace aura
 {
 // Only the host's exposed metal is a handle. A plugin may use every
 // point of its own editor, including apparently blank pixels and wheels.
-class PanelViewport final : public juce::Viewport, private juce::Timer
+class PanelViewport final : public juce::Viewport
 {
     struct RailLook final : juce::LookAndFeel_V4
     {
@@ -69,7 +69,7 @@ public:
     }
     ~PanelViewport() override
     {
-        stopTimer();
+        travel.cancel();
         if (grip) grip->removeMouseListener(this);
         // Base-owned scrollbars outlive the shared look pointer.
         getVerticalScrollBar().setLookAndFeel(nullptr);
@@ -139,7 +139,7 @@ public:
     }
     void visibleAreaChanged(const juce::Rectangle<int>&) override
     {
-        if (!moving) cancelMotion();
+        if (!moving && !travel.writing()) cancelMotion();
         updatePointer();
     }
     void enablementChanged() override
@@ -150,9 +150,8 @@ public:
 private:
     void cancelMotion()
     {
-        stopTimer();
+        travel.cancel();
         drag.reset();
-        fraction = {};
     }
     juce::ScrollBar* createScrollBarComponent(bool vertical) override { return new Rail(*this, vertical); }
     bool fromGrip(const juce::MouseEvent& e) const { return grip && e.originalComponent == grip.getComponent(); }
@@ -175,62 +174,18 @@ private:
     }
     void moveWheel(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel, bool horizontal)
     {
-        if (!allowed() || drag || e.mods.isCtrlDown() || e.mods.isCommandDown() || e.mods.isAltDown()) return;
-        const auto edge = limit();
-        if (edge.isOrigin()) return;
-        const bool sideways = edge.x && (horizontal || e.mods.isShiftDown() || !edge.y);
-        auto dx = wheel.deltaX, dy = wheel.deltaY;
-        if (sideways) { if (dx == 0) dx = dy; dy = 0; }
-        if (!std::isfinite(dx) || !std::isfinite(dy) || (dx == 0 && dy == 0)) return;
-        const auto origin = getViewPosition();
-        // Windows also delivers fine deltas as ordinary wheel events.
-        // Preserve subpixel travel and let a finger take over where the
-        // panel actually is, even in the middle of a wheel animation.
-        const bool direct = wheel.isSmooth || wheel.isInertial || juce::jmax(std::abs(dx), std::abs(dy)) <= .0625f;
-        const auto advance = [&](int here, int target, int bound, float delta, float& remainder)
-        {
-            const auto step = -juce::jlimit(-1.f, 1.f, delta) * 320.f;
-            const bool carry = !direct && isTimerRunning() && (target - here) * step > 0;
-            const auto pos = juce::jlimit(0.f, float(bound), (carry ? target : here) + step + (direct ? remainder : 0.f));
-            const int rounded = juce::roundToInt(pos);
-            remainder = direct ? pos - rounded : 0.f;
-            return rounded;
-        };
-        const juce::Point<int> next {advance(origin.x, end.x, edge.x, dx, fraction.x),
-                                     advance(origin.y, end.y, edge.y, dy, fraction.y)};
-        if (!direct && isTimerRunning() && end == next) return;
-        stopTimer();
-        if (next == origin) return;
-        // A trackpad already supplies momentum. Mouse notches get immediate
-        // feedback followed by a short ease-out, with no idle callback.
-        if (direct) { moveTo(next); return; }
-        end = next;
-        begin = origin + (end - origin) / 4;
-        started = juce::Time::getMillisecondCounterHiRes();
-        moveTo(begin);
-        startTimerHz(90);
+        if (allowed() && !drag) travel.wheel(wheel, e.mods, 320.f, horizontal);
     }
     void moveTo(juce::Point<int> position)
     {
         const juce::ScopedValueSetter<bool> guard(moving, true);
         setViewPosition(position);
     }
-    void timerCallback() override
-    {
-        if (!allowed()) { cancelMotion(); return; }
-        const auto u = juce::jlimit(0., 1., 1. - (juce::Time::getMillisecondCounterHiRes() - started) / 125.);
-        const auto delta = (begin - end).toDouble() * (u * u * u);
-        const auto next = end + delta.roundToInt();
-        if (next == end) stopTimer();
-        if (next != getViewPosition()) moveTo(next);
-    }
     struct Drag { juce::Point<int> pointer, origin; };
     juce::SharedResourcePointer<RailLook> railLook;
     juce::Component::SafePointer<juce::Component> grip;
     std::optional<Drag> drag;
-    juce::Point<int> begin, end;
-    juce::Point<float> fraction;
-    double started = 0;
+    hifi::ViewportTravel travel{*this};
     bool moving = false, gripEnabled = false;
 };
 } // namespace aura

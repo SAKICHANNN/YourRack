@@ -1,0 +1,33 @@
+YourRack · Windows x64
+https://github.com/SAKICHANNN/YourRack
+
+先试听一个播放器
+
+1. 完整解压，双击 YourRack.exe。先调低耳放或音箱音量。
+2. 在播放器里把输出设为虚拟声卡的播放端。以已安装的 VB-CABLE 为例，选 CABLE Input，使用共享模式。
+3. 在 YourRack 点「设置系统声音」或「设置输入和输出」。选 CABLE Input 的「回采」作为输入，右侧选实际的耳机、声卡或 DAC。先用共享输出和「直通（无效果）」。
+4. 点「只接播放器」。如果提示增大缓冲，核对延迟变化后确认。这条路径保留 Windows 默认输出。
+5. 播放音乐，观察 INPUT 和 OUTPUT。两边都有电平后缓慢提高音量。点「添加效果」，从均衡或直觉调音开始。
+
+没装虚拟声卡也可以先搭建效果架。压缩包不含驱动和第三方插件。
+设备菜单可能同时列出 CABLE Output。它是配对的录音端，也可以作为输入，播放器仍然选 CABLE Input。不要选麦克风或把输出送回输入。
+想处理跟随 Windows 默认输出的应用时，再选「接通 Windows」。先核对停止选项。「恢复原设备」会绕过主音量，「保留虚拟设备」可能导致停止后无声。
+停止前调低硬件音量。直出可能明显更响。停止后检查 Windows 和播放器的输出，必要时点「恢复直出」或手动切回听音设备。
+更多说明见 docs/LISTENING.md。程序界面为中文。
+
+Start with one player
+
+Extract the entire ZIP and run YourRack.exe as a normal user. Lower the hardware volume first.
+With VB-CABLE already installed, set your player to CABLE Input in shared mode.
+Open 设置系统声音 or 设置输入和输出. Choose CABLE Input · 回采 for input and your headphones or DAC for output.
+Start with shared output and 直通 (dry). Choose 只接播放器 to leave Windows defaults unchanged.
+Play audio and watch both meters before raising the level. Use 添加效果 to add an effect.
+Lower your hardware volume before stopping. Check the playback device in Windows and in your player afterwards.
+The Chinese-language app can also use CABLE Output as a paired recording input. See docs/LISTENING.md.
+The ZIP includes no driver or commercial plugin. Settings and saved sessions can live outside this folder.
+
+Source and license
+
+The application is released under AGPL-3.0-or-later. Read LICENSE and THIRD_PARTY.md.
+Source and build instructions are at https://github.com/SAKICHANNN/YourRack
+When sharing a compiled build, provide its exact corresponding source and retain the notices.

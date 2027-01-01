@@ -6,11 +6,27 @@ The desktop target is Windows x64. Use a short local path and a build directory 
 
 Install Visual Studio 2022 or Build Tools 2022 with the **Desktop development with C++** workload and a Windows SDK, CMake 3.22 or newer, Git, and Python 3.10 or newer. The reference build used MSVC 14.44, Windows SDK 10.0.26100, CMake 3.31 and Python 3.14.
 
-In PowerShell with those tools available, run the following commands.
+### Portable ZIP
+
+Use PowerShell with the tools above on the PATH. This route builds the x64 Release app with the static MSVC runtime, leaves out plugin test fixtures and exports the built-in presets. It also includes the listening guide, headphone data, notices and a SHA-256 manifest. No Python packages are needed.
 
 ```powershell
 git clone https://github.com/SAKICHANNN/YourRack.git
-cd YourRack
+Set-Location YourRack
+python scripts/build-portable.py
+```
+
+Extract the entire `dist/YourRack-0.2.0-Windows-x64.zip` and run **YourRack.exe**. Keep the folders beside it. See [Connect a player](LISTENING.md) before using a virtual device. A virtual cable and third-party plugins are separate installs.
+
+Build in a fresh directory when switching between toolchains. The script reuses `build/portable-x64` and refuses to overwrite an existing ZIP. For a second build, use `--output dist/my-build.zip`. Set `--jobs 1` if memory is tight.
+
+### Development build
+
+The following commands build the application with its test fixtures. Start in the parent directory or skip the first two commands if you already have the source tree open.
+
+```powershell
+git clone https://github.com/SAKICHANNN/YourRack.git
+Set-Location YourRack
 cmake -S . -B build/windows -G "Visual Studio 17 2022" -A x64
 cmake --build build/windows --config Release --target AuraRack --parallel 2
 .\build\windows\AuraRack_artefacts\Release\YourRack.exe
@@ -58,6 +74,6 @@ This check uses a hard link to verify that Windows can distinguish an alias of a
 
 ## Windows 中文速查
 
-安装 Visual Studio 2022 的「使用 C++ 的桌面开发」工作负载、Windows SDK、CMake、Git 和 Python。用上方第一组命令编译并打开程序。首次配置会下载固定版本的依赖，并修改这个项目专用的 JUCE 副本，请勿指向其他项目共用的 JUCE 目录。
+安装 Visual Studio 2022 的「使用 C++ 的桌面开发」工作负载、Windows SDK、CMake、Git 和 Python。用上方第一组命令或在源码根目录运行 `python scripts/build-portable.py`。将 `dist` 中的 ZIP 完整解压后双击 `YourRack.exe`，保留旁边的数据文件。重新打包可用 `--output dist/my-build.zip` 指定新文件名。首次配置会下载固定版本的依赖，并修改这个项目专用的 JUCE 副本，请勿指向其他项目共用的 JUCE 目录。
 
 内部构建目标是 `AuraRack`，启动文件是 `YourRack.exe`。普通使用无需安装本仓库的驱动或 APO。先看[接线与恢复](LISTENING.md#中文接线指南)。

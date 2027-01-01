@@ -54,9 +54,10 @@ public:
         configure(hz, *parameter(effect, prefix + "Hz"), " Hz");
         configure(gain, *parameter(effect, prefix + "Gain"), " dB");
         hifi::installSignalMeter(gain);
+        gain.onDragStart = [this] { if (onGainGesture) onGainGesture(); };
         if (index > 0 && index < 4) configure(q, *parameter(effect, prefix + "Q"), " Q");
         hz.setTooltip(u("中心 / 搁架频率；有效频率限制在当前采样率的 45% 以下。双击恢复默认值。") + hz.getTooltip());
-        gain.setTooltip(u("频段增益；提升可能造成过载，请用 PREAMP 留出余量。双击恢复 0 dB。灯环共用本机器输出峰值（dBFS），不代表独立频段电平。") + gain.getTooltip());
+        gain.setTooltip(u("频段增益；提升可能造成过载，请用前级预留余量。双击恢复 0 dB。灯环共用本机器输出峰值（dBFS），不代表独立频段电平。") + gain.getTooltip());
         q.setTooltip(u("Q 越大，钟形滤波越窄。双击恢复默认值。") + q.getTooltip());
         gainControl = dynamic_cast<juce::AudioParameterFloat*>(parameter(effect, prefix + "Gain"));
         compare.setComponentID(prefix + "Compare"); compare.setWantsKeyboardFocus(true);
@@ -72,7 +73,30 @@ public:
         // callback can reach this object after removal.
         if (gainControl != nullptr) gainControl->removeListener(this);
     }
-    std::function<void()> onBeforeWrite;
+    std::function<void()> onBeforeWrite, onGainGesture;
+    bool editingValue() const
+    {
+        return isControlTextBeingEdited(gain) || isControlTextBeingEdited(hz) || isControlTextBeingEdited(q);
+    }
+    void showOverview(bool show)
+    {
+        overview = show;
+        hz.setVisible(!show);
+        if (band > 0 && band < 4) q.setVisible(!show);
+        compare.setVisible(!show);
+    }
+    void highlight(bool state)
+    {
+        if (selected == state) return;
+        selected = state;
+        if (overview) repaint(0, 0, getWidth(), 44);
+    }
+    void showFrequency(double value)
+    {
+        if (frequency == value) return;
+        frequency = value;
+        if (overview) repaint(0, 0, getWidth(), 44);
+    }
     // Message thread only. The recall is editor-local; save/close use the live parameters.
     void refreshCompare()
     {
@@ -94,27 +118,55 @@ public:
     void clearCompare() { seen = generation.load(std::memory_order_acquire); recorded.reset(); refreshCompare(); }
     void paint(juce::Graphics& g) override
     {
+        if (overview)
+        {
+            auto label = getLocalBounds().withHeight(42);
+            if (!g.clipRegionIntersects(label.expanded(2))) return;
+            const auto colour = bandColours[size_t(band)];
+            // Frequencies can cross after tuning or loading a profile. Name
+            // the actual region, never assume that band three is still 1 kHz.
+            const auto name = u(frequency < 160 ? "低音" : frequency < 500 ? "中低音"
+                : frequency < 2000 ? "中音" : frequency < 5000 ? "中高音" : "高音");
+            const auto caption = juce::String(band + 1) + "   " + name;
+            if (selected)
+                hifi::screenBar(g, {label.getCentreX() - 25.f, 0.f, 50.f, 1.5f}, colour);
+            hifi::screenText(g, caption, label.removeFromTop(24), 14, colour, juce::Justification::centred);
+            const auto hzText = juce::String(frequency, frequency == std::round(frequency) ? 0 : 1) + " Hz";
+            hifi::screenText(g, hzText, label, 12, selected ? hifi::accent : hifi::muted, juce::Justification::centred);
+            return;
+        }
         hifi::chassis(g, getLocalBounds().reduced(2)); screw(g, 11, 13); screw(g, float(getWidth() - 11), 13);
         hifi::label(g, u("频段 ") + juce::String(band + 1), {18, 14, 132, 20}, 14, bandColours[size_t(band)]);
         hifi::label(g, u(band == 0 ? "低频搁架" : band == 4 ? "高频搁架" : "钟形均衡"), {18, 38, 132, 18}, 12, hifi::muted);
-        const int cell = (getWidth() - 180) / 3;
-        hifi::label(g, u("频率 / Hz"), {172, 14, cell - 16, 17}, 12, hifi::muted);
-        hifi::label(g, u("增益 / dB"), {172 + cell, 14, cell - 16, 17}, 12, hifi::muted);
-        if (band > 0 && band < 4) hifi::label(g, u("宽度 / Q"), {172 + 2 * cell, 14, cell - 16, 17}, 12, hifi::muted);
+        const auto caption = [&](const juce::Slider& control, const char* name)
+        {
+            hifi::screenText(g, u(name), control.getBounds().withY(control.getY()-19).withHeight(18), 12,
+                             hifi::accent, juce::Justification::centred);
+        };
+        caption(hz, "频率");
+        caption(gain, "增益");
+        if (band > 0 && band < 4) caption(q, "宽度 Q");
         else
         {
-            const auto shelf = juce::Rectangle<int>(172 + 2 * cell, 34, cell - 16, 80);
+            const auto shelf = q.getBounds();
             hifi::inset(g, shelf);
-            hifi::label(g, u("固定斜率 / S = 1"), shelf.reduced(12).withHeight(22), 12, bandColours[size_t(band)]);
-            hifi::label(g, u("单调搁架响应"), shelf.reduced(12).withTrimmedTop(30).withHeight(20), 12, hifi::muted);
+            hifi::screenText(g, u("固定斜率   S = 1"), shelf, 12, bandColours[size_t(band)], juce::Justification::centred);
         }
     }
     void resized() override
     {
+        if (overview)
+        {
+            gain.setBounds(getLocalBounds().withTrimmedTop(42).withTrimmedBottom(6));
+            return;
+        }
         const int cell = (getWidth() - 180) / 3;
-        hz.setBounds(172, 34, cell - 16, 84); gain.setBounds(172 + cell, 34, cell - 16, 84);
-        q.setBounds(172 + 2 * cell, 34, cell - 16, 84);
-        compare.setBounds(18, 72, 132, 26);
+        const int top = getHeight() < 126 ? 25 : 34;
+        const int height = getHeight() - top - 8;
+        hz.setBounds(172, top, cell - 16, height);
+        gain.setBounds(172 + cell, top, cell - 16, height);
+        q.setBounds(172 + 2 * cell, top, cell - 16, height);
+        compare.setBounds(18, juce::jmin(72, getHeight() - 36), 132, 26);
     }
 private:
     void configure(juce::Slider& slider, juce::RangedAudioParameter& p, const char* suffix)
@@ -159,6 +211,8 @@ private:
         refreshCompare();
     }
     int band;
+    bool overview = false, selected = false;
+    double frequency = 0.;
     ParameterSlider<> hz, q;
     ParameterSlider<MeteredSlider> gain;
     juce::AudioParameterFloat* gainControl = nullptr;
@@ -177,6 +231,7 @@ ParametricEqEditor::ParametricEqEditor(ParametricEqProcessor& owner) : AudioProc
     for (int i = 0; i < 5; ++i) { bands[size_t(i)] = std::make_unique<BandControls>(owner, i); addAndMakeVisible(*bands[size_t(i)]); }
     for (int i = 0; i < 5; ++i)
     {
+        bands[size_t(i)]->onGainGesture = [this, i] { selectBand(i); };
         auto& selector = bandSelectors[size_t(i)]; addAndMakeVisible(selector);
         selector.setComponentID("eqSelectBand" + juce::String(i + 1)); selector.setWantsKeyboardFocus(true);
         selector.setButtonText(juce::String(i + 1) + u(i == 0 ? " 低棚" : i == 4 ? " 高棚" : " 钟形"));
@@ -185,16 +240,21 @@ ParametricEqEditor::ParametricEqEditor(ParametricEqProcessor& owner) : AudioProc
         selector.setColour(juce::TextButton::textColourOnId, bandColours[size_t(i)]);
         selector.onClick = [this, i] { endDrag(); selectBand(i); };
     }
+    detailView.setComponentID("eqDetails");
+    detailView.setWantsKeyboardFocus(true);
+    detailView.setTooltip(u("展开单段频率、增益、宽度和 A/B 对照，保留当前调音。"));
+    detailView.onClick = [this] { showDetails(!detailed); };
+    addAndMakeVisible(detailView);
     actions.setComponentID("eqActions"); actions.setWantsKeyboardFocus(true);
     actions.setTooltip(u("载入、保存、导出本实例 EQ 参数，或恢复全部默认值。"));
     addAndMakeVisible(actions); actions.onClick = [this] { showActions(); };
     for (auto& band : bands) band->onBeforeWrite = [this] { endDrag(); };
     auto& p = *parameter(owner, "preamp");
     preamp.setComponentID("preamp"); preamp.setTitle(u("均衡器前级衰减"));
-    preamp.setSliderStyle(juce::Slider::LinearHorizontal); preamp.setTextBoxStyle(juce::Slider::TextBoxRight, false, 90, 27);
+    preamp.setRotaryParameters(juce::MathConstants<float>::pi * 1.25f, juce::MathConstants<float>::pi * 2.75f, true);
     preamp.setTextValueSuffix(" dB"); preamp.setDoubleClickReturnValue(true, 0);
     hifi::installSignalMeter(preamp);
-    preamp.setTooltip(u("进入均衡器前的衰减，范围 −24 至 0 dB；没有限幅。HEADROOM 可按正增益之和另留 1 dB，仅在点击时应用衰减。灯带与灯环共用本机器输出峰值（dBFS），包含机柜微调、旁通与干湿混合，不是前级内部测量。"));
+    preamp.setTooltip(u("进入均衡器前的衰减，范围 −24 至 0 dB；没有限幅。「预留余量」可按正增益之和另留 1 dB，仅在点击时应用衰减。灯带与灯环共用本机器输出峰值（dBFS），包含机柜微调、旁通与干湿混合，不是前级内部测量。"));
     addAndMakeVisible(preamp); preampAttachment = std::make_unique<juce::SliderParameterAttachment>(p, preamp);
     configureParameterText(preamp, p);
     flat.setComponentID("eqFlat"); flat.setTooltip(u("将五段频率、增益、Q 和前级恢复为默认值。"));
@@ -265,7 +325,9 @@ ParametricEqEditor::ParametricEqEditor(ParametricEqProcessor& owner) : AudioProc
     copyTuningButton.onClick = [this] { copyTuning(); };
     for (auto* control : effect.getParameters()) control->addListener(this);
     updateHistoryControls(); setWantsKeyboardFocus(true);
-    selectBand(0); setSize(980, 420);
+    selectedBand = 2;
+    arrangeControls();
+    setSize(980, 420);
     refreshResponsePresentation();
     startTimerHz(15);
 }
@@ -331,38 +393,87 @@ void ParametricEqEditor::restoreAppliedTuning()
     refreshResponsePresentation();
     repaint();
 }
+void ParametricEqEditor::arrangeControls()
+{
+    detailView.setButtonText(u(detailed ? "返回常用" : "精细调节"));
+    detailView.setToggleState(detailed, juce::dontSendNotification);
+    for (auto* control : {&compareA, &compareB, &copyTuningButton}) control->setVisible(detailed);
+    preamp.setSliderStyle(detailed ? juce::Slider::LinearHorizontal : juce::Slider::RotaryHorizontalVerticalDrag);
+    preamp.setTextBoxStyle(detailed ? juce::Slider::TextBoxRight : juce::Slider::TextBoxBelow, false,
+                           detailed ? 90 : 112, detailed ? 27 : 24);
+    for (size_t i = 0; i < bands.size(); ++i)
+    {
+        bands[i]->showOverview(!detailed);
+        bandSelectors[i].setVisible(detailed);
+    }
+    highlightBand(selectedBand);
+}
+void ParametricEqEditor::showDetails(bool show)
+{
+    if (detailed == show || historyGestures || dragging >= 0 || profileChooser
+        || isControlTextBeingEdited(preamp)
+        || std::any_of(bands.begin(), bands.end(), [](const auto& band) { return band->editingValue(); })) return;
+    detailed = show;
+    arrangeControls();
+    resized();
+    updateProbe({-1.f, -1.f});
+    refreshResponsePresentation();
+    repaint();
+}
 void ParametricEqEditor::resized()
 {
-    compareA.setBounds(getWidth() - 492, 18, 36, 26); compareB.setBounds(getWidth() - 450, 18, 36, 26);
-    copyTuningButton.setBounds(getWidth() - 408, 18, 116, 26);
-    undoEq.setBounds(getWidth() - 284, 18, 62, 26); redoEq.setBounds(getWidth() - 214, 18, 62, 26);
-    actions.setBounds(getWidth() - 144, 18, 122, 26);
+    const int right = getWidth() - 24;
+    detailView.setBounds(right - 110, 15, 110, 30);
+    actions.setBounds(right - 216, 15, 98, 30);
+    redoEq.setBounds(right - 284, 15, 62, 30);
+    undoEq.setBounds(right - 352, 15, 62, 30);
+    compareA.setBounds(right - 566, 15, 36, 30);
+    compareB.setBounds(right - 524, 15, 36, 30);
+    copyTuningButton.setBounds(right - 482, 15, 114, 30);
+    const auto bank = bandBounds();
+    const int cellWidth = bank.getWidth() / 6;
+    const int selectorWidth = juce::jlimit(64, 84, (getWidth() - 438) / 5);
     for (int i = 0; i < 5; ++i)
     {
-        bandSelectors[size_t(i)].setBounds(22 + 84 * i, 58, 80, 30);
-        bands[size_t(i)]->setBounds(bandBounds());
+        bandSelectors[size_t(i)].setBounds(22 + selectorWidth * i, 58, selectorWidth - 4, 30);
+        bands[size_t(i)]->setBounds(detailed ? bank : bank.withX(bank.getX() + i * cellWidth).withWidth(cellWidth));
     }
-    preamp.setBounds(508, 58, getWidth() - 668, 30);
-    headroom.setBounds(getWidth() - 148, 58, 126, 30);
+    if (detailed)
+    {
+        const int start = 88 + 5 * selectorWidth;
+        preamp.setBounds(start, 58, getWidth() - 160 - start, 30);
+        headroom.setBounds(getWidth() - 148, 58, 126, 30);
+    }
+    else
+    {
+        preamp.setBounds(bank.withTrimmedLeft(cellWidth * 5).withTrimmedTop(42).withTrimmedBottom(6));
+        headroom.setBounds(right - 484, 15, 116, 30);
+    }
     probeReadout.setBounds(getWidth() - 332, responseScreenBounds().getY() + 5, 290, 16);
     if (linear)
     {
-        phaseInformation.setBounds(30, 16, 400, 28);
+        phaseInformation.setBounds(30, 16, getWidth() - (detailed ? 630 : 548), 28);
         const auto bottom = responseScreenBounds().getBottom();
         linearInformation.setBounds(38, bottom - 16, 212, 14);
         restoreApplied.setBounds(258, bottom - 21, 132, 19);
+    }
+}
+void ParametricEqEditor::highlightBand(int index)
+{
+    for (size_t i = 0; i < bands.size(); ++i)
+    {
+        const bool selected = int(i) == index;
+        bands[i]->setVisible(!detailed || selected);
+        bands[i]->highlight(selected);
+        bandSelectors[i].setToggleState(selected, juce::dontSendNotification);
     }
 }
 void ParametricEqEditor::selectBand(int index)
 {
     if (index < 0 || index >= int(bands.size()) || index == selectedBand) return;
     selectedBand = index;
-    for (size_t i = 0; i < bands.size(); ++i)
-    {
-        bands[i]->setVisible(int(i) == index);
-        bandSelectors[i].setToggleState(int(i) == index, juce::dontSendNotification);
-    }
-    repaint();
+    highlightBand(index);
+    repaint(responseScreenBounds());
 }
 bool ParametricEqEditor::canChangePhase() const
 {
@@ -410,7 +521,12 @@ void ParametricEqEditor::showActions()
                 }
     });
 }
-juce::Rectangle<int> ParametricEqEditor::bandBounds() const { return {22, getHeight() - 158, getWidth() - 44, 126}; }
+juce::Rectangle<int> ParametricEqEditor::bandBounds() const
+{
+    const int reduction = juce::jlimit(0, 22, 420 - getHeight());
+    const int height = detailed ? 126 - reduction : 146 - reduction;
+    return {22, getHeight() - height - (reduction > 0 ? 24 : 32), getWidth() - 44, height};
+}
 juce::Rectangle<float> ParametricEqEditor::plot() const
 { const auto screen = responseScreenBounds(); return {69, float(screen.getY() + 26), float(getWidth() - 105), float(screen.getHeight() - 60)}; }
 double ParametricEqEditor::displayRate() const
@@ -428,7 +544,10 @@ void ParametricEqEditor::setPreviewSampleRate(double rate)
     }
 }
 juce::Rectangle<int> ParametricEqEditor::responseScreenBounds() const
-{ return {22, 96, getWidth() - 44, bandBounds().getY() - 104}; }
+{
+    const int top = detailed ? 96 : 56;
+    return {22, top, getWidth() - 44, bandBounds().getY() - top - 8};
+}
 ParametricEqEditor::ResponseKey ParametricEqEditor::responseKey() const
 { return {effect.settings(), displayRate(), plot()}; }
 bool ParametricEqEditor::refreshResponseCurve()
@@ -465,6 +584,8 @@ bool ParametricEqEditor::refreshResponsePresentation()
         linear && prepared ? std::optional{effect.linearAudibleSettings()} : std::nullopt};
     if (observedResponsePresentation && *observedResponsePresentation == state) return false;
     observedResponsePresentation = state;
+    for (size_t i = 0; i < bands.size(); ++i)
+        bands[i]->showFrequency(std::min(double(state.curve.settings.bands[i].frequencyHz), state.curve.rate * .45));
     refreshProbe();
     if (isShowing()) repaint(responseScreenBounds());
     return true;
@@ -494,29 +615,57 @@ juce::String ParametricEqEditor::reserveHeadroom()
 }
 void ParametricEqEditor::paint(juce::Graphics& g)
 {
-    g.fillAll(hifi::base); hifi::chassis(g, {18, 10, getWidth() - 36, 40});
-    hifi::label(g, linear ? u("五段均衡 · 线性相位") : u("五段均衡 · IIR"), {30, 16, 430, 28}, 20, hifi::ink);
-    if (g.clipRegionIntersects(responseScreenBounds()))
-    {
-    hifi::inset(g, responseScreenBounds());
-    refreshResponseCurve();
-    const auto area = cachedResponseKey->area;
-    const double responseRate = cachedResponseKey->rate, maxHz = std::min(20000.0, responseRate * .45);
+    const auto area = plot();
+    const double responseRate = displayRate(), maxHz = std::min(20000.0, responseRate * .45);
     const auto x = [&](double hz) { return area.getX() + float(std::log(hz / 20.0) / std::log(maxHz / 20.0)) * area.getWidth(); };
     const auto y = [&](double db) { return area.getCentreY() - float(db / 24.0) * area.getHeight() * .5f; };
-    for (int db : {-24, -12, 0, 12, 24})
+    plate.paint(g, getLocalBounds(), {detailed, linear, responseRate}, [&](juce::Graphics& ink)
     {
-        hifi::screenLine(g, area.getX(), float(int(y(db))), area.getRight(), float(int(y(db))),
-            db ? hifi::muted.withAlpha(.13f) : hifi::accent.withAlpha(.3f));
-        hifi::screenLabel(g, juce::String(db), {29, int(y(db)) - 8, 33, 17}, 10, hifi::muted);
-    }
-    for (double hz : {20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0})
-        if (hz <= maxHz)
+        ink.fillAll(hifi::base);
+        hifi::chassis(ink, {18, 10, getWidth() - 36, 40});
+        const int captionWidth = getWidth() - (detailed ? 630 : 548);
+        const auto title = captionWidth < 130 ? (linear ? u("线性相位 EQ") : u("最小相位 EQ"))
+                                              : (linear ? u("五段均衡 · 线性相位") : u("五段均衡 · 最小相位"));
+        hifi::label(ink, title,
+            {30, 16, captionWidth, 28}, captionWidth < 198 ? 15.f : 18.f, hifi::ink);
+        hifi::inset(ink, responseScreenBounds());
+        for (int db : {-24, -12, 0, 12, 24})
         {
-            hifi::screenLine(g, float(int(x(hz))), area.getY(), float(int(x(hz))), area.getBottom(), hifi::muted.withAlpha(.13f));
-            hifi::screenText(g, hz >= 1000 ? juce::String(hz / 1000, 0) + "k" : juce::String(hz, 0),
-                {int(x(hz)) - 20, int(area.getBottom()) + 3, 40, 14}, 9, hifi::muted, juce::Justification::centred);
+            hifi::screenLine(ink, area.getX(), float(int(y(db))), area.getRight(), float(int(y(db))),
+                db ? hifi::muted.withAlpha(.13f) : hifi::accent.withAlpha(.3f));
+            hifi::screenLabel(ink, juce::String(db), {29, int(y(db)) - 8, 33, 17}, 10, hifi::muted);
         }
+        for (double hz : {20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0})
+            if (hz <= maxHz)
+            {
+                hifi::screenLine(ink, float(int(x(hz))), area.getY(), float(int(x(hz))), area.getBottom(), hifi::muted.withAlpha(.13f));
+                hifi::screenText(ink, hz >= 1000 ? juce::String(hz / 1000, 0) + "k" : juce::String(hz, 0),
+                    {int(x(hz)) - 20, int(area.getBottom()) + 3, 40, 14}, 9, hifi::muted, juce::Justification::centred);
+            }
+        if (detailed)
+        {
+            hifi::inset(ink, {preamp.getX()-56, 54, getWidth()-preamp.getX()+34, 38});
+            hifi::label(ink, u("前级"), {preamp.getX()-48, 64, 44, 18}, 12, hifi::accent);
+        }
+        else
+        {
+            const auto bank = bandBounds();
+            hifi::chassis(ink, bank.reduced(2));
+            const int cell = bank.getWidth() / 6;
+            for (int index = 1; index < 6; ++index)
+            {
+                const float px = float(bank.getX() + index * cell);
+                ink.setColour(juce::Colours::black.withAlpha(index == 5 ? .65f : .32f));
+                ink.drawLine(px, float(bank.getY()+14), px, float(bank.getBottom()-10), index == 5 ? 2.f : 1.f);
+            }
+            auto master = bank.withTrimmedLeft(5 * cell).withHeight(42);
+            hifi::screenText(ink, u("前级"), master.removeFromTop(24), 14, hifi::accent, juce::Justification::centred);
+            hifi::screenText(ink, u("整体衰减"), master, 12, hifi::muted, juce::Justification::centred);
+        }
+    });
+    if (g.clipRegionIntersects(responseScreenBounds()))
+    {
+    refreshResponseCurve();
     const auto& settings = cachedResponseKey->settings;
     const auto& observed = observedResponsePresentation;
     const bool showApplied = linear && effect.isPrepared() && observed && observed->applied
@@ -550,15 +699,21 @@ void ParametricEqEditor::paint(juce::Graphics& g)
                 hifi::screenPath(g, probe, hifi::accent, 1.4f);
             }
         }
-        for (int i = 0; i < 5; ++i)
+        // The selected handle stays legible even when two bands overlap.
+        for (int pass = 0; pass < 6; ++pass)
         {
+            const int i = pass == 5 ? selectedBand : pass;
+            if (i < 0 || (pass < 5 && i == selectedBand)) continue;
             const auto& band = settings.bands[size_t(i)];
             if (!std::isfinite(band.frequencyHz) || !std::isfinite(band.gainDb)) continue;
             const float px = x(std::min(double(band.frequencyHz), maxHz)), py = y(band.gainDb);
-            g.setColour(bandColours[size_t(i)].withAlpha(.17f)); g.fillEllipse(px - 10, py - 10, 20, 20);
-            g.setColour(bandColours[size_t(i)]); g.drawEllipse(px - 7, py - 7, 14, 14, i == selectedBand ? 2.f : 1.1f);
-            hifi::screenText(g, juce::String(i + 1), {int(px) - 8, int(py) - 7, 16, 14}, 9,
-                bandColours[size_t(i)], juce::Justification::centred);
+            const bool selected = i == selectedBand;
+            const auto colour = bandColours[size_t(i)];
+            g.setColour(colour.withAlpha(selected ? .20f : .12f)); g.fillEllipse(px - 13, py - 13, 26, 26);
+            g.setColour(hifi::base); g.fillEllipse(px - 9, py - 9, 18, 18);
+            g.setColour(colour); g.drawEllipse(px - 9, py - 9, 18, 18, selected ? 2.f : 1.f);
+            hifi::screenText(g, juce::String(i + 1), {int(px) - 8, int(py) - 8, 16, 16}, 11,
+                colour, juce::Justification::centred);
         }
     }
     const auto legendY = responseScreenBounds().getY() + 5;
@@ -572,9 +727,9 @@ void ParametricEqEditor::paint(juce::Graphics& g)
         hifi::screenLabel(g, showApplied ? u("已应用响应 / dB · 拖点调节频率与增益") : u("目标响应 / dB · 拖点调节频率与增益"),
             {38, legendY, getWidth() - 405, 16}, 10, hifi::muted);
     }
-    hifi::screenLabel(g, linear ? linearCaption : u("圆点：单段增益 · 曲线：含前级的总响应"), {38, responseScreenBounds().getBottom() - 16, getWidth() - 400, 14}, 10, hifi::muted);
+    hifi::screenLabel(g, linear ? linearCaption : u("圆点为单段增益，曲线包含前级"), {38, responseScreenBounds().getBottom() - 16, getWidth() - 400, 14}, 10, hifi::muted);
     const auto rate = juce::String(displayRate() / 1000, 1) + " kHz"
-        + (effect.isPrepared() ? juce::String() : u(" 预览 · 尚未准备"));
+        + (effect.isPrepared() ? juce::String() : u(" 预览"));
     juce::String delay;
     if (linear)
     {
@@ -586,11 +741,14 @@ void ParametricEqEditor::paint(juce::Graphics& g)
     hifi::screenLabel(g, rate + delay + (responseClipped || (twoCurves && appliedResponseClipped) ? u(" · 超出图幅") : juce::String()),
         {getWidth() - 348, responseScreenBounds().getBottom() - 16, 320, 14}, 10, hifi::accent);
     }
-    hifi::inset(g, {452, 54, getWidth() - 474, 38}); hifi::label(g, u("前级"), {460, 64, 44, 18}, 12, hifi::accent);
-    hifi::label(g, profileNotice.isNotEmpty() ? profileNotice : linear
-        ? u("灯环：机器输出峰值 dBFS · 提升请留前级余量 · 线性相位可能前振铃；固定延迟")
-        : u("灯环：机器输出峰值 dBFS · 曲线为目标响应 · 提升请留前级余量；IIR 会改变相位"),
-        {27, getHeight() - 26, getWidth() - 54, 20}, 10, profileNotice.isNotEmpty() ? hifi::accent : hifi::muted);
+    if (g.getClipBounds().getBottom() < getHeight() - 29) return;
+    const auto bank = effect.tuningComparisonSelection() == 1 ? u("B 组   ·   ") : juce::String();
+    const auto message = profileNotice.isNotEmpty() ? profileNotice : detailed
+        ? (linear ? u("灯环显示整体输出峰值   ·   线性相位延迟固定，可能出现前振铃")
+                  : u("灯环显示整体输出峰值   ·   提升增益后可用「预留余量」降低前级"))
+        : u("灯环显示整体输出峰值   ·   双击旋钮复位");
+    hifi::screenLabel(g, bank + message, {27, getHeight() - (getHeight()<420 ? 22 : 26), getWidth() - 54, 20},
+        11, profileNotice.isNotEmpty() ? hifi::accent : hifi::muted);
 }
 juce::String ParametricEqEditor::saveProfile(const juce::File& file, bool draft)
 {
@@ -733,7 +891,7 @@ std::optional<ParametricEqEditor::BandHit> ParametricEqEditor::bandAt(juce::Poin
             area.getX() + float(std::log(std::min(double(b.frequencyHz), maxHz) / 20.0) / std::log(maxHz / 20.0)) * area.getWidth(),
             area.getCentreY() - b.gainDb / 24 * area.getHeight() * .5f);
         const float distance = position.getDistanceFrom(centre);
-        if (distance < radius)
+        if (distance < radius || (hit && distance == radius && i == selectedBand))
         {
             radius = distance;
             hit = BandHit{i, centre};
@@ -837,7 +995,7 @@ void ParametricEqEditor::refreshProbe()
     probeWidthBand = widthBandAt(probePoint);
     if (probePosition < 0)
     {
-        probeReadout.setText(u("移动鼠标查看频率 / 总增益"), juce::dontSendNotification);
+        probeReadout.setText(u("指向曲线查看总增益"), juce::dontSendNotification);
         return;
     }
     const double maxHz = std::min(20000.0, displayRate() * .45);
@@ -917,6 +1075,7 @@ void ParametricEqEditor::updateHistoryControls()
     const bool idle = !historyGestures && dragging < 0 && !profileChooser;
     undoEq.setEnabled(idle && !undoStates.empty()); redoEq.setEnabled(idle && !redoStates.empty());
     compareA.setEnabled(idle); compareB.setEnabled(idle);
+    detailView.setEnabled(idle);
     const auto tuningBank = effect.tuningComparisonSelection();
     compareA.setToggleState(tuningBank == 0, juce::dontSendNotification);
     compareB.setToggleState(tuningBank == 1, juce::dontSendNotification);

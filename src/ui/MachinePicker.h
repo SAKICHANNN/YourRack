@@ -1,7 +1,11 @@
 #pragma once
+#include "BrowseList.h"
+#include "LibraryKey.h"
+#include "ChassisGlass.h"
 #include "audio/GraphicEqText.h"
 #include "audio/HeadphoneProfiles.h"
 #include "audio/PluginLibrary.h"
+#include "audio/PluginDiscovery.h"
 #include "ListeningControlSearch.h"
 #include "HifiLookAndFeel.h"
 #include "GraphicEqPhaseControl.h"
@@ -62,6 +66,7 @@ public:
         // The rack remains mounted under the library. Tab within this layer
         // rather than focusing a covered fader or toolbar button.
         setFocusContainerType(FocusContainerType::keyboardFocusContainer);
+        addAndMakeVisible(plate);
         addAndMakeVisible(search); addAndMakeVisible(list); addAndMakeVisible(add);
         addAndMakeVisible(cancel); addAndMakeVisible(import); addAndMakeVisible(purpose);
         addAndMakeVisible(clearSearch);
@@ -96,17 +101,15 @@ public:
             key.onClick = [this, i] { refineListeningSearch(i); };
             addChildComponent(key);
         }
+        addChildComponent(groupLamp);
         for (size_t i = 0; i < groups.size(); ++i)
         {
             auto& key = groups[i]; const auto group = Group(int(i) + int(Group::all));
             key.setButtonText(groupName(group)); key.setTitle(juce::String::fromUTF8("分类：") + groupName(group));
             key.setComponentID("machinePickerGroup" + juce::String(int(group)));
             key.setClickingTogglesState(true); key.setRadioGroupId(0x7150);
-            key.setColour(juce::TextButton::buttonColourId, juce::Colour(0xffb7b2a5));
-            key.setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff181d19));
-            key.setColour(juce::TextButton::textColourOffId, juce::Colour(0xff282e28));
-            key.setColour(juce::TextButton::textColourOnId, hifi::accent);
             key.onClick = [this, group] { setGroup(group); };
+            key.navigate = [this, i](int code) { return navigateGroup(i, code); };
             addChildComponent(key);
         }
         purpose.setTitle(juce::String::fromUTF8("所选机器用途"));
@@ -119,8 +122,8 @@ public:
         purpose.setJustificationType(juce::Justification::centredLeft);
         search.setTitle(juce::String::fromUTF8("搜索效果名称或用途"));
         search.onTextChange = [this] { searchChanged(); };
-        search.onReturnKey = [this] { choose(); };
-        search.onEscapeKey = [this] { escapeSearchOrCancel(); };
+        search.onReturnKey = [this] { if (!search.isComposing()) choose(); };
+        search.onEscapeKey = [this] { if (!search.isComposing()) escapeSearchOrCancel(); };
         search.addKeyListener(this);
         // Transparent so the painted tray and the per-row glass slots show through.
         list.setModel(this); list.setRowHeight(rowHeight);
@@ -128,7 +131,7 @@ public:
         list.setColour(juce::ListBox::outlineColourId, juce::Colours::transparentBlack);
         list.setTitle(juce::String::fromUTF8("效果列表"));
         add.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff815230));
-        add.onClick = [this] { choose(); };
+        add.onClick = [this] { choose({}, true); };
         cancel.onClick = [this] { if (onCancel) onCancel(); };
         import.onClick = [this] { if (onImport) onImport(); };
         searchIndex.reserve(choices.size());
@@ -141,19 +144,20 @@ public:
                 if (choice.builtin == effect.id)
                 {
                     starterTerms << " " << juce::String::fromUTF8(effect.title) << " " << juce::String::fromUTF8(effect.shortPurpose)
-                        << " " << juce::String::fromUTF8(effect.purpose);
+                        << " " << juce::String::fromUTF8(effect.purpose) << " " << juce::String::fromUTF8(effect.searchAlias);
                     break;
                 }
             searchIndex.push_back({choice.name + " " + choice.builtin + " " + choice.keywords + starterTerms + " "
                 + choice.plugin.category + " " + choice.plugin.pluginFormatName + " " + choice.plugin.manufacturerName
                 + " " + groupName(choice.group)
                 + (choice.builtin.isNotEmpty() ? juce::String::fromUTF8(" 内置 Internal") : juce::String()),
-                compactName(choice.name), compactName(choice.builtin)});
+                compactName(choice.name), compactName(choice.builtin), listeningCaption(choice)});
         }
         filter();
     }
     ~MachinePicker() override
     {
+        if (pluginLookup) pluginLookup->store(true, std::memory_order_relaxed);
         if (headphonePreview) headphonePreview->store(true, std::memory_order_relaxed);
         search.removeKeyListener(this); list.setModel(nullptr); setLookAndFeel(nullptr);
     }
@@ -165,19 +169,26 @@ public:
         SearchField()
         {
             setJustification(juce::Justification::centredLeft);
-            setTextToShowWhenEmpty(effectPrompt, hifi::muted);
+            setHints({"效果名或听感，例如「低音轰头」「人声听不清」", "例如「人声听不清」", "如「低音轰头」", "搜听感"});
         }
 
+        void setHints(std::initializer_list<const char*> options)
+        {
+            hints.clear();
+            for (const auto* option : options) hints.add(juce::String::fromUTF8(option));
+            fitHint();
+        }
+        void resized() override
+        {
+            juce::TextEditor::resized();
+            fitHint();
+        }
+
+        bool isComposing() const noexcept { return composing; }
         juce::String focusedHint() const
         {
-            if (!hasKeyboardFocus(false) || isReadOnly() || composing || getTotalNumChars() != 0
-                || getTextToShowWhenEmpty() != effectPrompt) return {};
-            const auto width = float(hintBounds().getWidth());
-            const auto fits = [&](const juce::String& hint) { return juce::GlyphArrangement::getStringWidth(getFont(), hint) <= width; };
-            if (fits(effectPrompt)) return effectPrompt;
-            for (const auto* example : {"例如「人声听不清」", "如「低音轰头」", "搜听感"})
-                if (auto hint = juce::String::fromUTF8(example); fits(hint)) return hint;
-            return {};
+            if (!hasKeyboardFocus(false) || isReadOnly() || composing || getTotalNumChars() != 0) return {};
+            return getTextToShowWhenEmpty();
         }
 
         void paint(juce::Graphics& g) override
@@ -208,10 +219,20 @@ public:
             auto area = getBorder().subtractedFrom(getLocalBounds()).withTrimmedTop(getTopIndent());
             return area.withLeft(juce::jmax(area.getX() + getLeftIndent(), getCaretRectangleForCharIndex(0).getRight() + 4));
         }
-        const juce::String effectPrompt = juce::String::fromUTF8("效果名或听感，例如「低音轰头」「人声听不清」");
+        // JUCE paints the unfocused hint. Give it the same complete phrase
+        // as the focused field, including the caret and clear-key insets.
+        void fitHint()
+        {
+            const auto width = float(getWidth() - getBorder().getLeftAndRight() - getLeftIndent() - 8);
+            juce::String result;
+            for (const auto& hint : hints)
+                if (juce::GlyphArrangement::getStringWidth(getFont(), hint) <= width) { result = hint; break; }
+            setTextToShowWhenEmpty(result, hifi::muted);
+        }
+        juce::StringArray hints;
         bool composing = false;
     } search;
-    juce::ListBox list;
+    BrowseList list;
     juce::TextButton add{juce::String::fromUTF8("装入机器")}, cancel{juce::String::fromUTF8("取消")},
         import{juce::String::fromUTF8("导入插件…")};
     void setActionCaption(juce::String caption)
@@ -220,6 +241,66 @@ public:
         updateActionCaption(selectedChoice());
     }
     const juce::String& actionCaption() const { return defaultCaption; }
+    void enableLocalFileSearch(std::function<void(LocalPluginFiles)> ready)
+    {
+        offersLocalFiles = true;
+        import.setButtonText(juce::String::fromUTF8("查找本机插件…"));
+        import.setTitle(juce::String::fromUTF8("按名称查找本机插件"));
+        import.setTooltip(juce::String::fromUTF8("只列出常用安装目录中的文件。选好插件后再单独导入。"));
+        localFilesReady = std::move(ready);
+        import.onClick = [this]
+        {
+            if (pluginLookup || !isEnabled()) return;
+            auto cancelled = pluginLookup = std::make_shared<std::atomic<bool>>(false);
+            import.setEnabled(false);
+            import.setButtonText(juce::String::fromUTF8("正在查找…"));
+            juce::Component::SafePointer<MachinePicker> safe(this);
+            static juce::ThreadPool pool(juce::ThreadPool::Options{}.withThreadName("YourRack file search")
+                .withNumberOfThreads(1).withDesiredThreadPriority(juce::Thread::Priority::low));
+            pool.addJob([safe, cancelled]
+            {
+                if (cancelled->load(std::memory_order_relaxed)) return;
+                auto result = listLocalPluginFiles(installedPluginLocations(), *cancelled);
+                if (cancelled->load(std::memory_order_relaxed)) return;
+                juce::MessageManager::callAsync([safe, cancelled, files = std::move(result)]() mutable
+                {
+                    if (!safe || safe->pluginLookup != cancelled) return;
+                    safe->pluginLookup.reset();
+                    safe->import.setEnabled(true);
+                    safe->import.setButtonText(juce::String::fromUTF8("查找本机插件…"));
+                    // Keep owner actions on the message thread. The handoff
+                    // may synchronously replace this picker with its results.
+                    const auto handoff = safe->localFilesReady;
+                    if (handoff) handoff(std::move(files));
+                });
+            });
+        };
+    }
+    bool cancelLocalFileSearch()
+    {
+        if (!pluginLookup) return false;
+        pluginLookup->store(true, std::memory_order_relaxed);
+        pluginLookup.reset();
+        import.setEnabled(true);
+        import.setButtonText(juce::String::fromUTF8("查找本机插件…"));
+        return true;
+    }
+    void useLocalFileList(const juce::String& query)
+    {
+        fileList = true;
+        list.setTitle(juce::String::fromUTF8("待导入的插件文件"));
+        purpose.setTitle(juce::String::fromUTF8("所选插件文件位置"));
+        search.setTitle(juce::String::fromUTF8("搜索本机插件文件"));
+        search.setHints({"输入插件名或格式", "搜插件"});
+        import.setButtonText(juce::String::fromUTF8("其他位置…"));
+        import.setTooltip(juce::String::fromUTF8("选择插件文件、插件包或文件夹"));
+        cancel.setButtonText(juce::String::fromUTF8("返回"));
+        setActionCaption(juce::String::fromUTF8("导入所选"));
+        search.setText(query, false);
+        filter();
+    }
+    bool isLocalFileList() const noexcept { return fileList; }
+    bool isSuggestionPage() const noexcept { return firstEffects; }
     void showHeadphonePhaseSelector(double processingRate)
     {
         using PhaseMode = GraphicEqDesign::PhaseMode;
@@ -274,6 +355,28 @@ public:
     void paint(juce::Graphics& g) override
     {
         g.fillAll(juce::Colours::black.withAlpha(.64f));
+    }
+private:
+    // Let JUCE occlude the live rack only under the solid metal rectangle.
+    // The surrounding veil remains translucent and accepts no control input.
+    struct Plate final : juce::Component
+    {
+        explicit Plate(MachinePicker& picker) : owner(picker)
+        {
+            setOpaque(true);
+            setInterceptsMouseClicks(false, false);
+            setAccessible(false);
+        }
+        void paint(juce::Graphics& g) override
+        {
+            g.fillAll(juce::Colour(0xff050707));
+            g.setOrigin(-getX(), -getY());
+            owner.paintPlate(g);
+        }
+        MachinePicker& owner;
+    };
+    void paintPlate(juce::Graphics& g)
+    {
         if (face.isEmpty()) return;
         const auto shell = shellBounds();
         const float scale = cacheScale(g);
@@ -288,11 +391,20 @@ public:
             hifi::controlFascia(g, face, false);
             hifi::screenLabel(g, title, face.withTrimmedLeft(26).withTrimmedTop(20).withHeight(26), 19);
         }
-        if (visible.empty())
+        if (const auto action = emptySearchAction(); !action.isEmpty())
+        {
+            const auto message = fileList ? (searching ? "没有匹配的插件文件" : "常用目录中没有找到插件")
+                : searching ? "内置效果和已导入的插件中没有匹配项" : "还没有导入插件";
+            hifi::screenText(g, juce::String::fromUTF8(message),
+                list.getBounds().reduced(8, 0).withY(action.getY() - 34).withHeight(26),
+                15.f, hifi::ink, juce::Justification::centred);
+        }
+        else if (visible.empty())
         {
             const auto slot = list.getBounds().withHeight(list.getRowHeight());
             g.drawImage(rowSlot(slot.getWidth(), slot.getHeight(), scale), slot.toFloat());
-            hifi::screenLabel(g, juce::String::fromUTF8(hearingKeys.front().isVisible() ? "可在下方选择具体听感"
+            hifi::screenLabel(g, juce::String::fromUTF8(fileList ? (searching ? "未找到匹配文件" : "常用安装目录中未找到插件")
+                : hearingKeys.front().isVisible() ? "可在下方选择具体听感"
                 : filteredGroup == Group::plugins ? "尚未导入插件"
                 : searching ? "没有匹配的效果，试试「低音太多」或「声场太窄」"
                 : filteredGroup != Group::all ? "此分类暂无效果" : "暂无可选项目"),
@@ -303,35 +415,91 @@ public:
             if (hearingKeys.front().isVisible() && purpose.getWidth() >= 460)
                 hifi::screenLabel(g, juce::String::fromUTF8("细化搜索"),
                     purpose.getBounds().withTrimmedLeft(12).withWidth(68), 12.f, hifi::accent);
-            auto window = selectionWindow().reduced(10, 1);
-            hifi::screenLabel(g, juce::String(int(visible.size())) + juce::String::fromUTF8(" 台"),
-                window.removeFromLeft(58), 11.f, hifi::muted);
-            if (const auto* current = selectedChoice())
-                hifi::screenText(g, current->name, window, 12.5f, hifi::copper, juce::Justification::centredRight);
+            auto window = selectionWindow().reduced(12, 1);
+            const auto* current = selectedChoice();
+            if (joinedDetails())
+            {
+                if (current)
+                    hifi::screenText(g, current->name, window, 13.5f, hifi::copper, juce::Justification::centredLeft);
+                else if (const auto n = countWidth())
+                    hifi::screenText(g, juce::String(int(visible.size())) + juce::String::fromUTF8(" 个效果"),
+                        purpose.getBounds().withX(purpose.getRight()).withWidth(n-12), 13.f, hifi::muted, juce::Justification::centredRight);
+            }
+            else
+            {
+                hifi::screenLabel(g, juce::String(int(visible.size())) + juce::String::fromUTF8(fileList ? " 项" : " 个"),
+                    window.removeFromLeft(58), 11.f, hifi::muted);
+                if (current)
+                    hifi::screenText(g, current->name, window, 12.5f, hifi::copper, juce::Justification::centredRight);
+            }
         }
+    }
+public:
+    bool offerFileLookup() const
+    {
+        return !firstEffects && visible.empty() && onImport && !topic
+            && (fileList || (offersLocalFiles && (searching || filteredGroup == Group::plugins)));
+    }
+    juce::Rectangle<int> emptySearchAction() const
+    {
+        const auto bay = list.getBounds();
+        if (!offerFileLookup() || bay.getHeight() < 86 || bay.getWidth() < 192) return {};
+        return bay.withSizeKeepingCentre(juce::jmin(214, bay.getWidth() - 24), 36).translated(0, 16);
+    }
+    void placeFileLookup()
+    {
+        // Move the one explicit lookup action into the empty well. Neither
+        // typing, clearing the query nor pressing Return starts a scan.
+        const auto action = emptySearchAction();
+        list.setVisible(action.isEmpty());
+        if (!action.isEmpty()) import.setBounds(action);
     }
     void resized() override
     {
         if (getWidth() <= 40 || getHeight() <= 40) return;
         if (effectiveGroup() != filteredGroup) { filter(); return; }
-        const bool rail = !firstEffects && !searching && showsGroups();
-        const bool wrap = rail && wrapGroupKeys();
-        const int railHeight = rail ? (wrap ? 72 : 38) : 0;
-        const int baseHeight = firstEffects ? 194 : 264 + railHeight;
-        // Search occupies a small, fixed bay. Result changes don't move the
-        // confirmation controls or re-rasterize the entire cabinet shell.
+        const bool catalogue = !firstEffects && showsGroups();
+        const bool rail = catalogue && !searching;
+        const bool wrap = catalogue && wrapGroupKeys();
+        const int railHeight = catalogue ? (wrap ? 72 : 38) : 0;
+        const bool wide = shortCabinet();
+        const int inset = shallowCabinet() ? 6 : wide ? 10 : 20;
+        const int listTop = (shallowCabinet() ? 65 : wide ? 73 : 131) + (rail ? railHeight : 0);
+        const int baseHeight = listTop + (firstEffects ? (wide ? 54 : 63) : (wide ? 88 : 133));
         const bool common = !searching && filteredGroup == Group::starter;
-        const int rows = searching ? 3 : juce::jlimit(1, common ? int(starterEffects.size()) : 5, int(visible.size()));
-        const int pitch = common ? juce::jlimit(52, rowHeight, (getHeight() - 40 - baseHeight) / rows) : rowHeight;
-        const int height = juce::jmin(baseHeight + pitch * rows, getHeight()-40);
-        face = { (getWidth()-juce::jmin(660, getWidth()-40))/2, 20, juce::jmin(660, getWidth()-40), height };
+        // Size the catalogue for the window, once, independently of how
+        // many effects match. Search borrows the category rail's height.
+        // The field, confirmation and cancel contacts never follow a row.
+        const int reclaimed = searching ? railHeight : 0;
+        const int room = getHeight() - 2 * inset - baseHeight - reclaimed;
+        const int capacity = juce::jlimit(1, 9, room / 56);
+        const int rows = catalogue ? capacity : searching ? juce::jlimit(3, 6, room / 72)
+                       : offerFileLookup() ? juce::jmin(3, capacity)
+                       : juce::jlimit(1, common ? int(starterEffects.size()) : capacity, int(visible.size()));
+        const int slotHeight = juce::jlimit(52, rowHeight, room / rows);
+        const int height = wide ? getHeight() - 2 * inset
+                                : juce::jmin(baseHeight + reclaimed + slotHeight * rows, getHeight() - 40);
+        const int bay = juce::jmax(1, height - baseHeight);
+        const auto fitRows = [bay](int minimum) { return juce::jlimit(52, rowHeight, bay / juce::jmax(1, bay / minimum)); };
+        const int pitch = shallowCabinet() && bay < 104 ? juce::jlimit(32, 51, bay / 2)
+                        : wide ? fitRows(52) : reclaimed ? fitRows(56) : slotHeight;
+        const int faceWidth = juce::jmin(wide ? 908 : 660, getWidth()-40);
+        face = { (getWidth()-faceWidth)/2, inset, faceWidth, height };
+        plate.setBounds(shellBounds());
         add.setVisible(!firstEffects);
         browseAll.setVisible(suggestedDestination.isNotEmpty());
         browseAll.setBounds(face.getRight()-174, face.getY()+16, 148, 30);
-        search.setBounds(face.getX()+80, face.getY()+83, face.getWidth()-106, 34);
+        if (wide)
+        {
+            const int start = face.getX() + faceWidth / 3;
+            const int end = browseAll.isVisible() ? browseAll.getX() - 16 : face.getRight() - 26;
+            search.setBounds(start, face.getY() + (shallowCabinet() ? 11 : 15), end - start, 34);
+        }
+        else search.setBounds(face.getX()+80, face.getY()+83, face.getWidth()-106, 34);
         clearSearch.setBounds(search.getRight()-56, search.getY()+2, 54, search.getHeight()-4);
         const bool showStarterKey = hasStarterChoices && suggestedDestination.isEmpty();
         const int keyCount = int(groups.size()) - int(!showStarterKey);
+        juce::Rectangle<int> activeKey;
         for (size_t i = 0; i < groups.size(); ++i)
         {
             const bool starterKey = i == groups.size() - 1;
@@ -344,20 +512,54 @@ public:
             const int bank = position / columns, column = position % columns;
             const int count = bank ? keyCount - columns : columns;
             const int left = column * width / count, right = (column + 1) * width / count;
-            groups[i].setBounds(face.getX()+26+left, face.getY()+127+bank*34, right-left-3, 30);
+            if (!groups[i].isVisible()) continue;
+            groups[i].setBounds(face.getX()+26+left, face.getY()+(wide ? 70 : 127)+bank*34, right-left, 30);
+            if (!wrap && groups[i].getToggleState()) activeKey = groups[i].getBounds();
         }
-        const int listTop = 131 + railHeight;
+        // At two rows the active key carries the state alone. A travelling
+        // lamp across the lower row would point to an unrelated category.
+        const auto bank = juce::Rectangle<int>{face.getX()+26, face.getY()+(wide ? 70 : 127), face.getWidth()-52, 30};
+        groupLamp.follow(bank, activeKey);
         const juce::Rectangle<int> listBounds{face.getX()+26, face.getY()+listTop,
-            face.getWidth()-52, juce::jmax(1, face.getHeight()-baseHeight)};
-        if (list.getBounds() != listBounds) faceCache = {};
+            face.getWidth()-52, bay};
+        const bool listResized = list.getBounds() != listBounds;
+        // Glass spans the list and its keys. Filtering only changes how
+        // much of the glass is occupied, not the baked artwork underneath.
+        const auto well = listBounds.expanded(5, 0).withTop(face.getY() + (shallowCabinet() ? 63 : wide ? 68 : 125))
+            .withBottom(listBounds.getBottom() + 4);
+        if (std::exchange(trayBounds, well) != well) faceCache = {};
         if (list.getRowHeight() != pitch) list.setRowHeight(pitch);
         list.setBounds(listBounds);
-        purpose.setBounds(face.getX()+26, face.getBottom()-121, face.getWidth()-52, 42);
+        // Keep the current row in view when the native editor is shortened.
+        if (const auto selected = list.getSelectedRow(); selected >= 0 && (wide || listResized))
+            list.scrollToEnsureRowIsOnscreen(selected);
         layoutHearingKeys();
         auto footer = juce::Rectangle<int>(face.getX()+26, face.getBottom()-48, face.getWidth()-52, 30);
         if (firstEffects)
         {
             cancel.setBounds(footer.removeFromRight(92));
+            import.setVisible(offersLocalFiles && footer.getWidth() >= 112);
+            if (import.isVisible()) import.setBounds(footer.removeFromLeft(juce::jmin(136, footer.getWidth() - 8)));
+            placeFileLookup();
+            return;
+        }
+        if (wide)
+        {
+            auto actions = footer.removeFromRight(shortActionWidth()).translated(0, 4);
+            auto options = actions.translated(0, -36);
+            const int secondaryWidth = (actions.getWidth() - 8) * 40 / 100;
+            cancel.setBounds(actions.removeFromLeft(secondaryWidth));
+            add.setBounds(actions.withTrimmedLeft(8));
+            if (eqPhase.getParentComponent()) import.setVisible(bool(onImport));
+            headphonePhase.setBounds(options);
+            if (import.isVisible() && eqPhase.isVisible())
+            {
+                import.setBounds(options.removeFromLeft(secondaryWidth));
+                options.removeFromLeft(8);
+            }
+            else import.setBounds(options);
+            eqPhase.setBounds(options);
+            placeFileLookup();
             return;
         }
         const int available = juce::jmax(3, footer.getWidth()-16);
@@ -368,9 +570,18 @@ public:
         if (eqPhase.isVisible() && importFitsBesideEqPhase()) footer.removeFromLeft(144);
         eqPhase.setBounds(footer.withWidth(juce::jmin(190, footer.getWidth())));
         if (eqPhase.getParentComponent()) import.setVisible(bool(onImport) && (!eqPhase.isVisible() || importFitsBesideEqPhase()));
+        placeFileLookup();
     }
     bool keyPressed(const juce::KeyPress& key) override
     {
+        if (search.isComposing()) return false;
+        if (key.getModifiers().getRawFlags() == juce::ModifierKeys::commandModifier
+            && (key.getKeyCode() == 'F' || key.getKeyCode() == 'f') && search.isShowing() && search.isEnabled())
+        {
+            search.grabKeyboardFocus();
+            search.selectAll();
+            return true;
+        }
         if (key == juce::KeyPress::escapeKey) { escapeSearchOrCancel(); return true; }
         return false;
     }
@@ -415,14 +626,78 @@ public:
 private:
     struct SearchEntry
     {
-        juce::String text, compactTitle, compactId;
+        juce::String text, compactTitle, compactId, caption;
     };
+    // Keep the first line about the audible change. The full description,
+    // including safety limits, remains in the selection panel and accessible name.
+    static juce::String listeningCaption(const Choice& choice)
+    {
+        if (choice.group == Group::none) return {};
+        const auto& id = choice.builtin;
+        const auto separator = juce::String::fromUTF8(" · ");
+        if (id.isEmpty())
+        {
+            if (choice.group != Group::plugins) return {};
+            juce::StringArray parts;
+            if (choice.purpose.startsWith("ID "))
+                parts.add(choice.purpose.upToFirstOccurrenceOf(separator, false, false));
+            if (choice.plugin.manufacturerName.isNotEmpty()) parts.add(choice.plugin.manufacturerName);
+            if (choice.plugin.category.isNotEmpty()) parts.addIfNotAlreadyThere(choice.plugin.category);
+            return parts.joinIntoString(separator);
+        }
+        static constexpr std::pair<const char*, const char*> labels[] = {
+            {"intuitive-voicing", "按听感调节温暖、解析、声场宽度和纵深"},
+            {"intuitive-tone", "用六个推子调低音、人声和亮度，总音量会降低"},
+            {"__curve_minimum__", "在曲线上拖动频点，调节低音、中音和高音"},
+            {"parametric-eq", "自选五个频段，调节强弱和带宽"},
+            {"Warmth", "增加谐波，让声音更暖"},
+            {"crossfeed", "混入少量另一声道的声音，减轻耳机贴耳感"},
+            {"stereo-field", "调节声场宽度，或切换到单声道"},
+            {"stereo-compressor", "缩小强弱差距，左右声道一起变化"},
+            {"peak-limiter", "限制左右声道的采样峰值"},
+            {"__headphone_profiles__", "选择耳机型号，生成可编辑的校正曲线"},
+            {"Trim", "调高或调低这里的音量"},
+            {"High-pass", "减少低频隆隆声"},
+            {"dynamic-eq", "声音变强时压低指定频段，需设置削减上限"},
+            {"spectral-resonance", "只压低突出的共振频率"},
+            {"spectral-resonance-short", "更快地压低共振，低频分辨率较低"},
+            {"spectral-resonance-bass", "更细致地抑制低频共振"},
+            {"harmonic-color-4x", "混入谐波染色，使用 4 倍过采样"},
+            {"harmonic-color-8x", "混入谐波染色，使用 8 倍过采样"},
+            {"channel-alignment", "对齐左右声道的音量、极性和到达时间"},
+            {"precision-alignment", "微调小于一个采样点的左右时差"},
+            {"low-q-shelf", "整体增加或减少低音"},
+            {"high-q-shelf", "整体增加或减少高音"},
+            {"band-limit", "同时削弱过低和过高的频率"},
+            {"ms-encode", "将左右声道分成中央与两侧，处理后需解码"},
+            {"ms-decode", "把中央与两侧还原为左右声道"},
+            {"loudness-meter", "查看这里的响度，保留原声"},
+            {"spectrum-analyzer", "观察各频段的强弱，保留原声"},
+            {"matrix-ir", "加载脉冲响应，模拟音箱或房间的声音"},
+            {"listening-profile:low-volume-light", "轻度补偿低音，固定前级 −8.40 dB"},
+            {"listening-profile:low-volume-medium", "加强低音补偿，固定前级 −14.21 dB"},
+            {"__room_designer__", "摆放音箱和听音位，调节房间反射"},
+            {"__eqtext__", "从文件读取参数 EQ 或频响曲线"},
+            {"__eqpaste__", "粘贴 EQ 文本，预览后加入"},
+            {"__eqtext_linear__", "导入均衡曲线，会增加延迟，可能产生前振铃"}
+        };
+        for (const auto& [key, label] : labels)
+            if (id == key)
+            {
+                auto result = juce::String::fromUTF8(label);
+                if (choice.purpose.startsWith(juce::String::fromUTF8("效果延迟约 ")) && choice.purpose.contains(separator))
+                    result += separator + choice.purpose.upToFirstOccurrenceOf(separator, false, false);
+                return result;
+            }
+        return {};
+    }
     static juce::String compactName(const juce::String& name)
     {
-        return name.removeCharacters(juce::String::fromUTF8(" \t\r\n 　-_‐‑–—−")).toLowerCase();
+        return listeningNameKey(name);
     }
     void escapeSearchOrCancel()
     {
+        if (cancelLocalFileSearch()) return;
         if (search.getText().isNotEmpty()) clearSearch.onClick();
         else if (onCancel) onCancel();
     }
@@ -430,6 +705,8 @@ private:
     {
         // Reuse the idle description window. The results and confirmation
         // controls stay put when a topic changes or a result is selected.
+        const int offset = joinedDetails() ? (selectedChoice() ? 97 : 109) : shortCabinet() ? 52 : 121;
+        purpose.setBounds(face.getX()+26, face.getBottom()-offset, selectionWindow().getWidth() - countWidth(), 42);
         const bool show = topic && !firstEffects && !selectedChoice() && purpose.getWidth() >= 280;
         purpose.setVisible(!firstEffects && !show);
         auto row = purpose.getBounds().reduced(6, 5);
@@ -502,6 +779,11 @@ private:
     {
         using Phase = GraphicEqDesign::PhaseMode;
         const auto key = compactName(query);
+        if (const auto* named = namedListeningMatch(key))
+        {
+            if (juce::String(named->id) == "parametric-eq-linear-short") return Phase::shortLinearPhase;
+            if (juce::String(named->id) == "parametric-eq-linear") return Phase::linearPhase;
+        }
         return key.contains(juce::String::fromUTF8("短延迟")) || key.contains("shortlinear")
             ? Phase::shortLinearPhase : key.contains(juce::String::fromUTF8("线性相位")) || key.contains("linearphase")
             ? Phase::linearPhase : Phase::minimumPhase;
@@ -551,9 +833,39 @@ private:
         if (firstEffects) return Group::starter;
         return search.getText().trim().isNotEmpty() || !showsGroups() ? Group::all : browsingGroup;
     }
+    bool navigateGroup(size_t from, int code)
+    {
+        if (search.isComposing() || !groups[from].isVisible() || !groups[from].isEnabled()) return false;
+        if (code == juce::KeyPress::upKey || code == juce::KeyPress::downKey)
+        {
+            if (code == juce::KeyPress::upKey) search.grabKeyboardFocus();
+            else if (visible.empty() && import.isVisible()) import.grabKeyboardFocus();
+            else if (list.isVisible() && !visible.empty())
+            {
+                list.stopTravel();
+                if (list.getSelectedRow() < 0) list.selectRow(0);
+                list.grabKeyboardFocus();
+            }
+            return true;
+        }
+        if (code != juce::KeyPress::leftKey && code != juce::KeyPress::rightKey) return false;
+        // The optional starter key is last in storage but first on the
+        // faceplate. Cycling through visible keys preserves both orders.
+        const auto step = code == juce::KeyPress::leftKey ? groups.size() - 1 : size_t(1);
+        for (size_t i = (from + step) % groups.size(); i != from; i = (i + step) % groups.size())
+        {
+            if (!groups[i].isVisible() || !groups[i].isEnabled()) continue;
+            setGroup(Group(int(i) + int(Group::all)));
+            if (groups[i].isShowing()) groups[i].grabKeyboardFocus();
+            break;
+        }
+        return true;
+    }
     bool keyPressed(const juce::KeyPress& key, juce::Component*) override
     {
+        if (search.isComposing()) return false;
         if (key != juce::KeyPress::upKey && key != juce::KeyPress::downKey) return false;
+        list.stopTravel();
         if (!visible.empty())
         {
             const int current = list.getSelectedRow();
@@ -564,8 +876,15 @@ private:
         }
         return true;
     }
-    void choose(std::optional<MachineOpeningPointer> opening = {})
+    void choose(std::optional<MachineOpeningPointer> opening = {}, bool confirmed = false)
     {
+        // A filename is not an already scanned effect. Neither an automatic
+        // search match, Enter in the search box nor a double-click loads it.
+        if (fileList && !confirmed)
+        {
+            if (selectedChoice() && list.isShowing()) list.grabKeyboardFocus();
+            return;
+        }
         if (const auto* choice = selectedChoice(); choice && onChoose)
         {
             auto selection = *choice;
@@ -604,6 +923,13 @@ private:
     }
     void filter()
     {
+        // Save a position, never an insertion command. The snapshot and
+        // group order are immutable while this picker is open. Store rows
+        // rather than pixels so a resize during search is harmless.
+        const juce::ScopedValueSetter<bool> rebuilding(rebuildingList, true);
+        if (!firstEffects && !searching && !visible.empty() && list.getHeight() > 0)
+            scrollRows[size_t(filteredGroup)] = double(list.getViewport()->getViewPositionY()) / list.getRowHeight();
+        list.resetTravel(!firstEffects);
         firstPointerChoice = choices.size();
         const bool wasAutomatic = automaticSearchSelection;
         const int oldRow = list.getSelectedRow();
@@ -643,6 +969,12 @@ private:
         // In an existing rack the user may own either tool, so keep both there.
         const bool toneFirst = request && listeningSuggestion("intuitive-tone", *request).target.isNotEmpty()
             && std::any_of(choices.begin(), choices.end(), [](const auto& c) { return c.builtin == "intuitive-tone"; });
+        const auto* named = searching && !fileList ? namedListeningMatch(compactQuery) : nullptr;
+        juce::String namedId = named ? named->id : "";
+        // Linear and short-linear are phases of one catalogue row. Never
+        // point to its minimum-phase variant on a surface with no selector.
+        if (namedId.startsWith("parametric-eq-linear"))
+            namedId = eqPhase.getParentComponent() ? "parametric-eq" : "";
         std::vector<size_t> exactNames, equivalentNames, matchingNames, suggestions;
         if (filteredGroup == Group::starter) visible = starterRows;
         for (size_t i = 0; filteredGroup != Group::starter && i < choices.size(); ++i)
@@ -650,8 +982,9 @@ private:
             const auto& choice = choices[i];
             if (filteredGroup != Group::all && choice.group != filteredGroup) continue;
             const auto& index = searchIndex[i];
-            const bool equivalent = compactQuery.length() >= 3
-                && (index.compactTitle == compactQuery || index.compactId == compactQuery);
+            const bool nativeAlias = namedId.isNotEmpty() && namedId == choice.builtin;
+            const bool equivalent = nativeAlias || (compactQuery.length() >= 3
+                && (index.compactTitle == compactQuery || index.compactId == compactQuery));
             const bool compactMatch = compactQuery.length() >= 3
                 && (index.compactTitle.contains(compactQuery) || index.compactId.contains(compactQuery));
             const bool aliasMatch = std::any_of(choice.searchAliases.begin(), choice.searchAliases.end(),
@@ -676,7 +1009,7 @@ private:
                     continue;
                 }
             }
-            if (!compactMatch && !aliasMatch && !containsAllWords(index.text)) continue;
+            if (!nativeAlias && !compactMatch && !aliasMatch && !containsAllWords(index.text)) continue;
             if (searching && (choice.name.equalsIgnoreCase(query) || choice.builtin.equalsIgnoreCase(query)))
                 exactNames.push_back(i);
             else if (equivalent) equivalentNames.push_back(i);
@@ -689,25 +1022,42 @@ private:
         visible.insert(visible.begin(), matchingNames.begin(), matchingNames.end());
         visible.insert(visible.begin(), equivalentNames.begin(), equivalentNames.end());
         visible.insert(visible.begin(), exactNames.begin(), exactNames.end());
+        // A user can type a phrase they just read. Only fall back to the
+        // affirmative captions when no name, alias or listening cue matched.
+        // Never search the warnings in the full technical description.
+        if (searching && visible.empty() && !fileList && !topic && !request && compactQuery.length() >= 2)
+            for (size_t i = 0; i < choices.size(); ++i)
+                if (choices[i].builtin.isNotEmpty() && searchIndex[i].caption.containsIgnoreCase(query))
+                    visible.push_back(i);
         // Keep a deliberate selection as long as it is still among the
         // matches. An exact, unambiguous name can otherwise be selected
         // without treating related keywords as competing choices.
         const bool refineFirst = topic && exactNames.empty() && equivalentNames.empty();
-        const bool uniqueMatch = (visible.size() == 1 && !refineFirst) || (compactQuery.length() >= 3 && exactNames.size() == 1
+        const bool namedOnly = namedId.isNotEmpty() && exactNames.empty() && equivalentNames.size() == 1
+            && choices[equivalentNames.front()].builtin == namedId;
+        const bool uniqueMatch = namedOnly || (visible.size() == 1 && !refineFirst) || (compactQuery.length() >= 3 && exactNames.size() == 1
             && equivalentNames.empty() && choices[exactNames.front()].name.equalsIgnoreCase(query));
         list.updateContent();
         const auto retained = std::find(visible.begin(), visible.end(), old);
-        const bool keepSelection = retained != visible.end() && (!wasAutomatic || !searching);
+        const bool keepSelection = retained != visible.end() && !wasAutomatic;
         // A chosen example targets the suggested control, even when a plug-in
         // shares its name. An explicitly typed name retains normal priority.
         const bool followExample = refined && suggestions.size() == 1;
         if (keepSelection) list.selectRow(int(retained-visible.begin()));
         else if (followExample) list.selectRow(int(std::find(visible.begin(),visible.end(),suggestions.front()) - visible.begin()));
         else if (searching && uniqueMatch) list.selectRow(0);
-        else list.getViewport()->setViewPosition(0, 0);
         refreshSelectionDetails();
         automaticSearchSelection = searching && (uniqueMatch || followExample) && !keepSelection;
-        resized(); repaint();
+        resized();
+        if (!selectedChoice())
+        {
+            const auto row = firstEffects || searching ? 0. : scrollRows[size_t(filteredGroup)];
+            list.getViewport()->setViewPosition(0, juce::roundToInt(row * list.getRowHeight()));
+        }
+        // Children invalidate their own legends, selection and focus. Do
+        // not damage the translucent cabinet edges on every keystroke.
+        if (!faceCache.image.isValid()) plate.repaint();
+        else repaint(list.getBounds());
     }
     juce::String defaultCaption = juce::String::fromUTF8("装入机器");
     void updateActionCaption(const Choice* choice)
@@ -728,6 +1078,10 @@ private:
     }
     void selectedRowsChanged(int) override
     {
+        // ListBox notifies synchronously while filtering. Do not relayout
+        // a disappearing phase control or expose an intermediate choice.
+        if (rebuildingList) return;
+        list.stopTravel();
         automaticSearchSelection = false;
         refreshSelectionDetails();
     }
@@ -735,8 +1089,9 @@ private:
     {
         const auto* choice = selectedChoice(); add.setEnabled(choice != nullptr);
         add.setTooltip(choice && choice->builtin.isEmpty() ? choice->plugin.fileOrIdentifier : juce::String());
-        const auto* emptyHint = searching ? "清空搜索可返回列表"
-            : filteredGroup == Group::plugins ? "用「导入插件」选择本机的插件文件"
+        const auto* emptyHint = offerFileLookup() && !fileList ? "按文件名查找，选择导入后才会检查插件"
+            : searching ? "清空搜索可返回列表"
+            : filteredGroup == Group::plugins ? "尚未导入插件"
             : filteredGroup != Group::all ? "点「全部」浏览其他效果"
             : headphonePhase.getParentComponent() ? "暂无可选耳机型号" : "暂无可选效果";
         auto summary = !choice ? juce::String::fromUTF8(visible.empty() ? emptyHint
@@ -745,6 +1100,9 @@ private:
             : choice->purpose.isNotEmpty() ? choice->purpose
             : choice->plugin.category.isNotEmpty() ? juce::String::fromUTF8("插件类别：") + choice->plugin.category
             : juce::String::fromUTF8("插件未提供功能分类");
+        if (fileList)
+            summary = choice ? choice->plugin.fileOrIdentifier
+                : juce::String::fromUTF8(visible.empty() ? "检查插件名，或从「其他位置」选择文件" : "选择文件后可查看完整路径");
         if (headphonePhase.isVisible())
             if (const auto latency = headphoneLatencyCaption(choice); latency.isNotEmpty()) summary << "\n" << latency;
         if (eqPhase.getParentComponent())
@@ -762,8 +1120,9 @@ private:
             }
             const bool wasVisible = eqPhase.isVisible();
             eqPhase.setVisible(selectedEq.isNotEmpty());
-            import.setVisible(!firstEffects && bool(onImport) && (!eqPhase.isVisible() || importFitsBesideEqPhase()));
-            if (wasVisible != eqPhase.isVisible()) resized();
+            import.setVisible(firstEffects ? offersLocalFiles && face.getWidth() >= 256
+                : bool(onImport) && (!eqPhase.isVisible() || importFitsBesideEqPhase()));
+            if (!rebuildingList && wasVisible != eqPhase.isVisible()) resized();
             if (eqPhase.isVisible())
             {
                 const auto phase = static_cast<Phase>(eqPhase.getSelectedId() - 1);
@@ -778,10 +1137,10 @@ private:
         updateActionCaption(choice);
         purpose.setText(summary, juce::dontSendNotification);
         layoutHearingKeys();
-        repaint(selectionWindow());
+        repaint(joinedDetails() ? detailsScreen() : selectionWindow());
         purpose.setTooltip(summary); purpose.setDescription(summary);
     }
-    bool importFitsBesideEqPhase() const noexcept { return face.getWidth() >= 620; }
+    bool importFitsBesideEqPhase() const noexcept { return shortCabinet() || face.getWidth() >= 620; }
     juce::String headphoneLatencyCaption(const Choice* choice)
     {
         using Phase = GraphicEqDesign::PhaseMode;
@@ -912,14 +1271,17 @@ private:
         if (row < 0 || row >= int(visible.size())) return {};
         const auto& choice = choices[visible[size_t(row)]];
         const auto& hint = controlHints[visible[size_t(row)]].hint;
-        return choice.name + juce::String::fromUTF8(" · ") + (hint.isNotEmpty() ? hint + juce::String::fromUTF8(" · ") : juce::String())
-            + rowPurpose(choice);
+        const auto& caption = searchIndex[visible[size_t(row)]].caption;
+        const auto& cue = hint.isNotEmpty() || filteredGroup == Group::starter || fileList ? hint : caption;
+        const auto separator = juce::String::fromUTF8(" · ");
+        return choice.name + separator + (cue.isNotEmpty() ? cue + separator : juce::String()) + rowPurpose(choice);
     }
     juce::String getTooltipForRow(int row) override
     {
         if (row < 0 || row >= int(visible.size())) return {};
         const auto& choice = choices[visible[size_t(row)]];
         const auto& hint = controlHints[visible[size_t(row)]].hint;
+        if (fileList) return choice.plugin.fileOrIdentifier;
         return choice.name + "\n" + metadata(choice) + (hint.isNotEmpty() ? "\n" + hint : juce::String())
             + (choice.purpose.isNotEmpty() ? "\n" + choice.purpose : juce::String());
     }
@@ -934,24 +1296,26 @@ private:
         g.drawImage(rowSlot(width, height, cacheScale(g)), juce::Rectangle<float>(0, 0, float(width), float(height)));
         if (selected)
         {
-            // Selection only: a metal tab seated in the index groove and a faint lift inside the glass.
-            g.setColour(hifi::ink.withAlpha(.05f)); g.fillRoundedRectangle(15, 8, float(width-26), float(height-16), 2);
+            // This lamp marks a selection, never an audio change.
+            g.setColour(hifi::copper.withAlpha(.13f)); g.fillRoundedRectangle(15, 8, float(width-26), float(height-16), 2);
             g.setGradientFill(juce::ColourGradient(juce::Colour(0xffe9e0cf), 0, 12, juce::Colour(0xff8c8270), 0, float(height-12), false));
             g.fillRoundedRectangle(3.5f, 12, 4, float(height-24), 1);
             g.setColour(juce::Colours::black.withAlpha(.5f)); g.fillRect(7.5f, 12.0f, 1.0f, float(height-24));
         }
-        const bool showSymbol = width >= 420 && height >= 48 && choice.group != Group::none;
+        const bool singleLine = height < 52;
+        const bool showSymbol = width >= 420 && !singleLine && (fileList || choice.group != Group::none);
         const int left = showSymbol ? 68 : 24;
         if (selected)
         {
-            g.setColour(hifi::copper.withAlpha(.72f));
-            g.drawRoundedRectangle(14.5f, 6.5f, float(width-25), float(height-13), 2.5f, 1.f);
+            g.setColour(hifi::copper.withAlpha(1.f));
+            g.drawRoundedRectangle(14.5f, 6.5f, float(width-25), float(height-13), 2.5f, 1.75f);
         }
         if (showSymbol)
         {
+            const auto known = machineSymbol(choice.builtin);
             const auto symbol = choice.builtin == "__headphone_profiles__" ? MachineSymbol::phones
                 : choice.builtin == "__room_designer__" ? MachineSymbol::room
-                : choice.group == Group::equalizer ? MachineSymbol::eq : machineSymbol(choice.builtin);
+                : choice.group == Group::equalizer && known == MachineSymbol::module ? MachineSymbol::eq : known;
             paintMachineSymbol(g, {22, 0, 34, height}, symbol, isEnabled(), false);
         }
         const auto name = firstEffects ? juce::String::fromUTF8(starterCopy(choice).title) : choice.name;
@@ -962,25 +1326,30 @@ private:
         const auto badge = directApply ? juce::String::fromUTF8(firstEffects ? "添加并应用 ›" : "可直接应用")
             : firstEffects ? juce::String::fromUTF8(replacing() ? "更换 ›" : "添加 ›")
             : choice.credit.isNotEmpty() ? choice.credit
-            : choice.builtin.isNotEmpty() ? juce::String::fromUTF8("内置") : choice.plugin.pluginFormatName;
-        const int badgeWidth = firstEffects || directApply || badge.length() > 7 ? 112 : 58;
-        const int titleY = height < 60 ? 4 : 8;
+            : choice.builtin.isNotEmpty() ? juce::String() : choice.plugin.pluginFormatName;
+        const int badgeWidth = badge.isEmpty() ? 0 : firstEffects || directApply || badge.length() > 7 ? 112 : 58;
+        const int titleY = singleLine ? (height - 24) / 2 : height < 60 ? 4 : 8;
         hifi::screenLabel(g, name, {left, titleY, juce::jmax(1, width-left-badgeWidth-28), 24}, 15.5f,
             selected ? hifi::ink : hifi::accent);
         hifi::screenText(g, badge, {width-badgeWidth-20, titleY+3, badgeWidth, 19}, firstEffects || directApply ? 13.f : 11.5f,
             firstEffects || directApply ? hifi::copper : hifi::muted, juce::Justification::centredRight);
+        // In the shortest native windows keep two full choices. The selected
+        // machine's purpose stays in the fixed display below the list.
+        if (singleLine) return;
         // A keyword hit names the real matching controls in the existing row.
         // These hints are cached by filter(), never scanned during painting.
         // The selected summary below still keeps the full machine purpose.
         const auto& hint = match.hint;
         const auto separator = juce::String::fromUTF8(" · ");
         const bool nameInTitle = firstEffects && (choice.name == name || choice.name.startsWith(name + separator));
+        const auto& caption = searchIndex[visible[size_t(row)]].caption;
+        const bool brief = filteredGroup != Group::starter && !fileList && hint.isEmpty() && caption.isNotEmpty();
         const auto summary = firstEffects && !nameInTitle ? choice.name + separator + rowPurpose(choice)
-            : hint.isNotEmpty() ? hint : rowPurpose(choice);
-        const int subtitleY = height < 60 ? 26 : 34;
+            : hint.isNotEmpty() ? hint : brief ? caption : rowPurpose(choice);
+        const int subtitleY = height < 60 ? 25 : brief ? 30 : 34;
         hifi::screenText(g, summary,
-            {left, subtitleY, width-left-20, height-subtitleY-4}, 13.f, selected ? hifi::accent : hifi::muted,
-            juce::Justification::centredLeft, height < 60 ? 1 : 2);
+            {left, subtitleY, width-left-20, height-subtitleY-4}, brief ? 14.f : 13.f, selected ? hifi::accent : hifi::muted,
+            juce::Justification::centredLeft, height < 60 || (brief && width >= 510) ? 1 : 2);
     }
     juce::String rowPurpose(const Choice& choice) const
     {
@@ -1031,26 +1400,36 @@ private:
     }
     void paintCabinet(juce::Graphics& g, juce::Rectangle<int> shell) const
     {
-        hifi::machineShell(g, shell, hifi::MachineFinish::pewter, float(plateHeight));
+        const bool wide = shortCabinet();
+        hifi::machineShell(g, shell, hifi::MachineFinish::pewter, shallowCabinet() ? 58.f : wide ? 66.f : float(plateHeight));
         if (firstEffects || replacing())
         {
             const auto caption = replacing() ? juce::String::fromUTF8("更换 ") + suggestedDestination : juce::String::fromUTF8("常用效果");
-            engrave(g, caption, face.withTrimmedLeft(26).withTrimmedRight(188).withTrimmedTop(13).withHeight(27), 19, juce::Colour(0xff26251f));
+            engrave(g, caption, wide ? shortHeading() : face.withTrimmedLeft(26).withTrimmedRight(188).withTrimmedTop(13).withHeight(27), 19, juce::Colour(0xff26251f));
             const auto context = offersDirectApply() ? juce::String::fromUTF8("选择后应用，等待新效果就绪")
                 : replacing() ? detail : juce::String::fromUTF8("添加到 ") + suggestedDestination;
-            engrave(g, context, face.withTrimmedLeft(26).withTrimmedRight(26).withTrimmedTop(46).withHeight(21),
+            engrave(g, context, wide ? shortDetail() : face.withTrimmedLeft(26).withTrimmedRight(26).withTrimmedTop(46).withHeight(21),
                 replacing() ? 13.f : 11.f, replacing() ? juce::Colour(0xff67380f) : juce::Colour(0xff4b4840));
         }
         else
         {
-            engrave(g, title, face.withTrimmedLeft(26).withTrimmedTop(20).withHeight(26)
+            engrave(g, title, wide ? shortHeading() : face.withTrimmedLeft(26).withTrimmedTop(20).withHeight(26)
                 .withTrimmedRight(suggestedDestination.isNotEmpty() ? 188 : 26), 19, juce::Colour(0xff26251f));
-            engrave(g, detail, face.withTrimmedLeft(26).withTrimmedTop(51).withHeight(20).withTrimmedRight(26), 11, juce::Colour(0xff4b4840));
+            engrave(g, detail, wide ? shortDetail() : face.withTrimmedLeft(26).withTrimmedTop(51).withHeight(20).withTrimmedRight(26), 11, juce::Colour(0xff4b4840));
         }
-        engrave(g, juce::String::fromUTF8("搜索"), {face.getX()+26, face.getY()+83, 46, 34}, 13, juce::Colour(0xff303630));
+        engrave(g, juce::String::fromUTF8("搜索"), {search.getX()-(wide ? 42 : 54), search.getY(), wide ? 36 : 46, 34}, 13, juce::Colour(0xff303630));
         hifi::lacquerGlass(g, search.getBounds().expanded(3).toFloat(), 4.0f);
-        paintTray(g, list.getBounds().expanded(5, 0).withTop(list.getY()-2).withBottom(list.getBottom()+4).toFloat());
-        if (!firstEffects)
+        paintTray(g, trayBounds.toFloat());
+        if (!firstEffects && !fileList && trayBounds.getHeight() >= 112)
+        {
+            // Leave a glimpse of the same cabinet behind short result sets.
+            // Keep the light sources low so empty-state text stays legible.
+            const float zoom = juce::jmax(trayBounds.getWidth() / 1190.f, trayBounds.getHeight() / 840.f);
+            hifi::smokedInterior(g, trayBounds, {790.f, 585.f}, zoom, .81f);
+        }
+        if (joinedDetails())
+            hifi::lacquerGlass(g, detailsScreen().toFloat(), 3.0f);
+        else if (!firstEffects)
         {
             hifi::lacquerGlass(g, purpose.getBounds().toFloat(), 3.0f);
             hifi::lacquerGlass(g, selectionWindow().toFloat(), 3.0f);
@@ -1069,7 +1448,23 @@ private:
     // The rack ears sit outside the layout face so they never cover the existing control bounds.
     static constexpr int shellBleed = 16, plateHeight = 124, rowHeight = 68;
     juce::Rectangle<int> shellBounds() const { return face.expanded(shellBleed, 0); }
-    juce::Rectangle<int> selectionWindow() const { return {face.getX()+26, face.getBottom()-75, face.getWidth()-52, 22}; }
+    int shortActionWidth() const { return juce::jlimit(252, 326, face.getWidth() - 348); }
+    bool shortCabinet() const noexcept { return getWidth() >= 640 && getHeight() < 540; }
+    bool shallowCabinet() const noexcept { return shortCabinet() && getHeight() < 300; }
+    juce::Rectangle<int> shortHeading() const { return {face.getX()+26, face.getY()+(shallowCabinet() ? 3 : 7), search.getX()-face.getX()-74, 26}; }
+    juce::Rectangle<int> shortDetail() const { return shortHeading().translated(0, shallowCabinet() ? 24 : 26).withHeight(21); }
+    juce::Rectangle<int> detailsScreen() const { return selectionWindow().withHeight(67).withY(face.getBottom()-121); }
+    int countWidth() const
+    {
+        return joinedDetails() && !topic && !visible.empty() && !selectedChoice() && face.getWidth() >= 540 ? 100 : 0;
+    }
+    bool joinedDetails() const { return !firstEffects && !shortCabinet() && !fileList && !headphonePhase.getParentComponent(); }
+    juce::Rectangle<int> selectionWindow() const
+    {
+        if (joinedDetails()) return {face.getX()+26, face.getBottom()-119, face.getWidth()-52, 22};
+        if (shortCabinet()) return {face.getX()+26, face.getBottom()-80, face.getWidth()-52-shortActionWidth()-16, 23};
+        return {face.getX()+26, face.getBottom()-75, face.getWidth()-52, 22};
+    }
     hifi::LookAndFeel theme;
     juce::String title, detail, suggestedDestination, parkedSearch;
     const std::vector<Choice> choices;
@@ -1092,7 +1487,9 @@ private:
     const ListeningTopic* topic = nullptr;
     std::array<juce::TextButton, 3> hearingKeys;
     juce::String broaderQuery, refinedQuery;
-    std::array<juce::TextButton, 8> groups;
+    Plate plate{*this};
+    hifi::LibraryLamp groupLamp;
+    std::array<hifi::LibraryKey, 8> groups;
     juce::ComboBox headphonePhase;
     juce::ComboBox eqPhase;
     juce::String selectedEq, eqPhaseQuery;
@@ -1100,8 +1497,12 @@ private:
     double headphoneProcessingRate = 0;
     juce::String headphonePreviewKey, headphonePreviewCaption;
     std::shared_ptr<std::atomic<bool>> headphonePreview;
+    std::shared_ptr<std::atomic<bool>> pluginLookup;
+    std::function<void(LocalPluginFiles)> localFilesReady;
+    bool fileList = false, offersLocalFiles = false;
     juce::TextButton clearSearch{juce::String::fromUTF8("清空")}, browseAll{juce::String::fromUTF8("浏览全部效果 ›")};
-    bool automaticSearchSelection = false;
+    std::array<double, size_t(Group::starter) + 1> scrollRows{};
+    bool automaticSearchSelection = false, rebuildingList = false;
     Suggestion suggestion = Suggestion::add;
     bool firstEffects = false, searching = false, searchFromStarters = false;
     Group browsingGroup = Group::all, filteredGroup = Group::all;
@@ -1111,7 +1512,7 @@ private:
     size_t firstPointerChoice = size_t(-1);
     int firstPointerSource = -1;
     unsigned firstPointerPress = 0;
-    juce::Rectangle<int> face;
+    juce::Rectangle<int> face, trayBounds;
     ImageCache faceCache, rowCache;
 };
 }

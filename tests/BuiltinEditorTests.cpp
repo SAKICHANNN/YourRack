@@ -183,6 +183,7 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
         check("dense curve gesture still produces exactly one undo step per gesture", undoOnce && processor->curve() == target);
     }
     for (const auto size : {juce::Point<int>{780, 380}, juce::Point<int>{1020, 508}})
+    for (const bool byDial : {false, true})
     {
         auto processor = std::make_unique<GraphicEqProcessor>();
         std::string error;
@@ -191,7 +192,7 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
         panel->stopTimer(); panel->setCurveCommitAction([](auto, auto) {});
         panel->setSize(size.x, size.y);
         juce::RectangleList<int> damage;
-        for (const auto& area : panel->dragPaintBounds()) damage.add(area.getIntersection(panel->getLocalBounds()));
+        const auto previousHandle = panel->capturePointMove();
         const auto draw = [&](const juce::RectangleList<int>* clip)
         {
             juce::Image image(juce::Image::ARGB, size.x, size.y, true, juce::SoftwareImageType{});
@@ -200,10 +201,12 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
             panel->paint(graphics);
             return image;
         };
-        panel->graphDragging = true;
-        panel->beginDraftGesture();
+        panel->graphDragging = !byDial;
+        if (byDial) panel->gain.onDragStart(); else panel->beginDraftGesture();
         const auto previous = draw(nullptr);
-        panel->setSelectedPoint(1600, -5);
+        if (byDial) panel->gain.setValue(-5, juce::sendNotificationSync);
+        else panel->setSelectedPoint(1600, -5);
+        for (const auto& area : panel->dragPaintBounds(previousHandle)) damage.add(area.getIntersection(panel->getLocalBounds()));
         const auto full = draw(nullptr);
         const auto partial = draw(&damage);
         juce::Image::BitmapData before(previous, juce::Image::BitmapData::readOnly);
@@ -229,16 +232,48 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
                 }
                 else stalePixels += changed;
             }
-        const juce::String suffix = " at width " + juce::String(size.x);
+        const juce::String suffix = juce::String(byDial ? " by dial at width " : " at width ") + juce::String(size.x);
         check("Curve drag invalidation covers every changed faceplate pixel" + suffix,
             configured && changedPixels > 0 && stalePixels == 0 && damagedPixels < size.x * size.y / 2);
         check("Curve drag repaint reproduces each changed faceplate pixel" + suffix, differentChangedPixels == 0);
         auto* row = new juce::DynamicObject();
         row->setProperty("width", size.x); row->setProperty("height", size.y);
         row->setProperty("changedPixels", changedPixels); row->setProperty("damagedPixels", damagedPixels);
+        row->setProperty("dial", byDial);
         row->setProperty("stalePixels", stalePixels); row->setProperty("differentDamagePixels", differentDamagePixels);
         row->setProperty("differentChangedPixels", differentChangedPixels); row->setProperty("maximumRasterDelta", maximumRasterDelta);
         curveDragPaintEvidence.add(juce::var(row));
+
+        // Both the readout and the curve can cross the clipping boundary.
+        // Reverse direction mid-drag, then return to the saved target.
+        auto last = full;
+        bool complete = true, unchangedStatusSkipped = true;
+        for (const auto next : {GraphicEqPoint{17200, 11}, GraphicEqPoint{22, -10}, GraphicEqPoint{1000, 0}})
+        {
+            const auto prior = panel->capturePointMove();
+            if (byDial)
+            {
+                panel->frequency.setValue(next.frequencyHz, juce::sendNotificationSync);
+                panel->gain.setValue(next.gainDb, juce::sendNotificationSync);
+            }
+            else panel->setSelectedPoint(next.frequencyHz, next.gainDb);
+            juce::RectangleList<int> moved;
+            for (const auto& area : panel->dragPaintBounds(prior))
+                if (!area.isEmpty()) moved.add(area.getIntersection(panel->getLocalBounds()));
+            unchangedStatusSkipped &= moved.intersectsRectangle(panel->panelLayout().status) == !panel->draftChanged();
+            const auto reference = draw(nullptr), clipped = draw(&moved);
+            juce::Image::BitmapData old(last, juce::Image::BitmapData::readOnly);
+            juce::Image::BitmapData now(reference, juce::Image::BitmapData::readOnly);
+            juce::Image::BitmapData update(clipped, juce::Image::BitmapData::readOnly);
+            for (int y = 0; y < size.y && complete; ++y)
+                for (int x = 0; x < size.x; ++x)
+                    if (std::memcmp(old.getPixelPointer(x,y),now.getPixelPointer(x,y),4) != 0
+                        && (!moved.containsPoint(x,y) || std::memcmp(update.getPixelPointer(x,y),now.getPixelPointer(x,y),4) != 0))
+                    { complete = false; break; }
+            last = reference;
+        }
+        check("Curve drag reproduces both readout flips and restores the saved status without stale pixels" + suffix,
+            complete && unchangedStatusSkipped && !panel->draftChanged());
     }
     for (const auto mode : {ParametricEqProcessor::PhaseMode::minimumPhase, ParametricEqProcessor::PhaseMode::linearPhase})
     {
@@ -509,6 +544,32 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
             left && right && delay && !bool(delay->getProperties()["auraSignalMeter"]) && left->signalAvailable() && right->signalAvailable()
             && std::abs(left->signalDb()-20.f*std::log10(samples.getMagnitude(0,0,256)))<.001f
             && std::abs(right->signalDb()-20.f*std::log10(samples.getMagnitude(1,0,256)))<.001f);
+        auto* track = dynamic_cast<juce::Slider*>(findControl(*editor, "leftDelayMsTrack"));
+        bool linked = false;
+        if (track && delay)
+        {
+            const auto now = juce::Time::getCurrentTime();
+            const auto x = track->getPositionOfValue(0.);
+            const juce::Point<float> down(x, track->getHeight() * .5f);
+            const auto event = [&](float to, int clicks, bool dragging)
+            {
+                return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), {to, down.y},
+                    juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier), 1, 0, 0, 0, 0,
+                    track, track, now, down, now, clicks, dragging);
+            };
+            const auto to = track->getPositionOfValue(7.5);
+            track->mouseDown(event(x, 1, false));
+            track->mouseDrag(event(to, 1, true));
+            const auto during = alignment.settings();
+            linked = std::abs(during.leftDelayMs - 7.5f) < .025f && during.rightDelayMs == 0
+                && std::abs(delay->getValue() - during.leftDelayMs) < .0001;
+            track->mouseUp(event(to, 1, true));
+            track->mouseDoubleClick(event(to, 2, false));
+            linked &= alignment.settings().leftDelayMs == 0 && delay->getValue() == 0;
+            delay->setValue(.011, juce::sendNotificationSync);
+            linked &= std::abs(track->getValue() - .011) < .0001;
+        }
+        check(juce::String(precise ? "precision" : "integer") + " delay handle follows the pointer and knob and resets just its channel", linked);
         editor->setVisible(false);editor->removeFromDesktop();
     }
     for(const auto mode:{ParametricEqProcessor::PhaseMode::minimumPhase,ParametricEqProcessor::PhaseMode::linearPhase})
@@ -550,13 +611,29 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
         auto* frontPreamp=findControl(editor,"preamp");auto* frontHeadroom=findControl(editor,"eqHeadroom");
         auto* presets=findControl(editor,"eqActions");
         bool visible=viewport && editor.getWidth()<=viewport->getViewWidth();
+        bool everyday = visible && editor.detailView.isVisible() && !editor.detailed && !editor.compareA.isVisible()
+            && !editor.compareB.isVisible() && !editor.copyTuningButton.isVisible() && editor.preamp.isRotary();
+        for (int i = 1; i <= 5; ++i)
+        {
+            const auto id = "band"+juce::String(i);
+            auto* dial=dynamic_cast<juce::Slider*>(findControl(editor,id+"Gain"));
+            auto* frequency=findControl(editor,id+"Hz");
+            everyday &= dial && dial->isVisible() && dial->getParentComponent()->isVisible()
+                && dial->isRotary() && dial->getTextBoxHeight()>=24 && dial->isDoubleClickReturnEnabled()
+                && frequency && !frequency->isVisible() && viewport
+                && viewport->getViewArea().contains(editor.getLocalArea(dial,dial->getLocalBounds()));
+        }
+        check(juce::String(prefix)+"all five original gain controls are visible on the first page",everyday);
+        editor.detailView.onClick();
         for(auto* item:{frontPreamp,frontHeadroom,presets,static_cast<juce::Component*>(gain),hz,q})
             visible &= item && item->isVisible() && viewport && viewport->getViewArea().contains(editor.getLocalArea(item,item->getLocalBounds()));
         check(juce::String(prefix)+"curve deck and preamp actions fit minimum embedded first view",visible
             && !viewport->getVerticalScrollBar().isVisible()
             && !frontPreamp->getBounds().intersects(frontHeadroom->getBounds())
             && !frontHeadroom->getBounds().intersects(presets->getBounds()));
-        check(juce::String(prefix)+"first-view reflow retains exact parameters and latency",eq.settings()==beforeReflow && eq.getLatencySamples()==latency);
+        editor.detailView.onClick();
+        check(juce::String(prefix)+"first-view reflow retains exact parameters and latency",!editor.detailed && editor.selectedBand==2
+            && eq.settings()==beforeReflow && eq.getLatencySamples()==latency);
         const auto image=firstView.createComponentSnapshot(firstView.getLocalBounds(),true,1.5f);
         auto stream=directory.getChildFile(mode==ParametricEqProcessor::PhaseMode::linearPhase?"linear-peq-first-view.png":"peq-first-view.png").createOutputStream();
         check(juce::String(prefix)+"minimum first-view faceplate renders",stream && juce::PNGImageFormat().writeImageToStream(image,*stream));
@@ -1372,6 +1449,18 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
                         && rateCopy->maximumErrorDb()<=GraphicEqDesign::maximumErrorDb);
                 }
             auto stream=directory.getChildFile("graphic-eq-live-audition.png").createOutputStream();
+            const auto visibleGeneration = effect->requestedCurveGeneration();
+            const auto liveCurve = native->draftCurve();
+            native->detailView.onClick();
+            auto detailImage=directory.getChildFile("graphic-eq-live-details.png").createOutputStream();
+            check("live curve technical controls keep latency locked and use the same audio generation", native->isDetailView()
+                && native->phase.isVisible() && !native->phase.isEnabled() && native->mix.isVisible() && native->trim.isVisible()
+                && !native->applyCurve.isVisible() && detailImage
+                && juce::PNGImageFormat().writeImageToStream(native->createComponentSnapshot(native->getLocalBounds(),true,1.5f),*detailImage));
+            native->detailView.onClick();
+            check("live curve returns to everyday controls without resubmitting audio", !native->isDetailView()
+                && native->draftCurve()==liveCurve && effect->requestedCurveGeneration()==visibleGeneration
+                && !native->mix.isVisible() && !native->trim.isVisible() && !native->phase.isVisible());
             check("live curve native faceplate renders the acknowledged curve and fixed latency",stream
                 && juce::PNGImageFormat().writeImageToStream(native->createComponentSnapshot(native->getLocalBounds(),true,1.5f),*stream));
         }
@@ -1467,7 +1556,9 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
         {
             lastStartFocused=false;
             if(!panel||!peer||!target)return false;
-            panel->mix.grabKeyboardFocus();lastStartFocused=panel->mix.hasKeyboardFocus(false);if(!lastStartFocused)return false;
+            auto& origin = panel->isDetailView() ? static_cast<juce::Component&>(panel->mix)
+                                                 : static_cast<juce::Component&>(panel->detailView);
+            origin.grabKeyboardFocus();lastStartFocused=origin.hasKeyboardFocus(false);if(!lastStartFocused)return false;
             for(int step=0;step<32;++step)
             {
                 if(target->hasKeyboardFocus(false))return true;
@@ -1498,6 +1589,10 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
             cases.getLast().getDynamicObject()->setProperty("curveNavigation",juce::var(observation));
         }
         const auto draft=panel?panel->draftCurve():GraphicEqCurve{};
+        if(panel)panel->detailView.onClick();
+        check(prefix+" all three point dials also remain keyboard accessible with details open",panel&&panel->isDetailView()
+            &&reach(&panel->frequency,false)&&reach(&panel->frequency,true)&&reach(&panel->gain,false)&&reach(&panel->gain,true)
+            &&reach(&panel->preamp,false)&&reach(&panel->preamp,true));
         check(prefix+" curve navigation retains existing MIX and TRIM traversal",panel&&reach(&panel->mix,true)&&reach(&panel->trim,false)
             &&reach(&panel->trim,true)&&panel->draftCurve()==draft&&panel->mix.getValue()==100&&panel->trim.getValue()==0&&commits==0);
         if(panel){panel->setVisible(false);panel->removeFromDesktop();}if(editor)effect.editorBeingDeleted(editor.get());
@@ -1873,6 +1968,9 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
         const auto label = effect.getName() + " native A/B: ";
         std::unique_ptr<juce::AudioProcessorEditor> editor(effect.createEditorAndMakeActive());
         auto* native = dynamic_cast<BuiltinEditor*>(editor.get());
+        check(label + "comparison tools start folded", native && !native->toneA.isVisible()
+            && !native->toneB.isVisible() && !native->toneCopy.isVisible());
+        if (native) native->spectralDetails.onClick();
         check(label + "hardware buttons fit without covering band screen or starting menu", native && native->getWidth() == 1080 && !native->isResizable() && native->toneA.isVisible()
             && native->toneB.isVisible() && native->toneCopy.isVisible() && native->toneA.getBottom()<107
             && !native->toneCopy.getBounds().intersects(native->spectralStart.getBounds()));
@@ -1896,6 +1994,30 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
         native->spectralDetails.onClick();
         check(label + "full hardware renders", native->screenshot(directory.getChildFile(effect.getName()+"-ab-full.png")).isEmpty());
     }
+    const auto compactOutput = [&](auto& editor, const juce::String& file, juce::Point<int> minimum = {668, 364})
+    {
+        auto& device = *editor.getAudioProcessor();
+        juce::MemoryBlock before, after;
+        device.getStateInformation(before);
+        const auto initial = juce::Point<int>(editor.getWidth(), editor.getHeight());
+        bool fits = initial.y <= (minimum.x == 668 ? 400 : 426);
+        for (const auto size : {minimum, juce::Point<int>(1072, 498)})
+        {
+            fits &= NativeEditorViewport::fitOwnedEditor(editor, size, 12)
+                && editor.getWidth() == size.x && editor.getHeight() == size.y;
+            for (auto* a : editor.getChildren()) if (a->isVisible())
+            {
+                fits &= editor.getLocalBounds().contains(a->getBounds()) && !a->getBounds().isEmpty();
+                for (auto* b : editor.getChildren()) if (a != b && b->isVisible())
+                    fits &= !a->getBounds().intersects(b->getBounds());
+            }
+            if (size == minimum)
+                fits &= editor.screenshot(directory.getChildFile(file + "-compact.png")).isEmpty();
+        }
+        editor.setSize(initial.x, initial.y);
+        device.getStateInformation(after);
+        return fits && before == after;
+    };
     {
         LoudnessProcessor meter; juce::MemoryBlock before, after; meter.getStateInformation(before);
         meter.prepareToPlay(48000, 256); juce::MidiBuffer midi; juce::AudioBuffer<float> audio(2, 256);
@@ -1908,6 +2030,8 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
         std::unique_ptr<juce::AudioProcessorEditor> editor(meter.createEditor());
         auto* native = dynamic_cast<LoudnessEditor*>(editor.get());
         check("loudness actual native fascia renders live LUFS", native && native->screenshot(directory.getChildFile("loudness-meter.png")).isEmpty());
+        check("all three loudness windows and reset key fit a small drawer without changing meter state",
+            native && compactOutput(*native, "loudness-meter", {724, 318}));
         check("loudness actual native integrated reading is ready", meter.readObservation(reading) && reading.integratedReady
               && reading.integratedValid && std::abs(reading.integratedLufs + 20) < .1);
         auto* resetButton = native ? dynamic_cast<juce::Button*>(native->findChildWithID("loudnessReset")) : nullptr;
@@ -2100,7 +2224,13 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
             check("narrow viewport retains minimum EQ width and fills the available height",
                 editor->getWidth() == minimum.x && editor->getHeight() >= minimum.y
                 && viewport.visibleEditorArea().getHeight() == editor->getHeight());
-            check("preset menu starts outside the narrow viewport", actions && actions->isVisible() && !viewport.visibleEditorArea().contains(actions->getBounds()));
+            auto* details = findControl(*editor, "eqDetails");
+            check("a laptop rack opens the entire EQ including presets and precision without scrolling",
+                actions && details && actions->isVisible() && details->isVisible() && viewport.visibleEditorArea().contains(editor->getLocalBounds())
+                && editor->getComponentAt(actions->getBounds().getCentre()) == actions
+                && editor->getComponentAt(details->getBounds().getCentre()) == details);
+            viewport.setSize(560, 520);
+            check("a narrower fallback still begins with the preset menu partially offscreen", actions && actions->isVisible() && !viewport.visibleEditorArea().contains(actions->getBounds()));
             check("small native viewport top renders", viewport.screenshot(directory.getChildFile("eq-small-top.png")).isEmpty());
             viewport.reveal(actions);
             check("focus reveal brings complete EQ preset menu into small viewport", actions && viewport.visibleEditorArea().contains(actions->getBounds()));
@@ -2218,6 +2348,8 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
         check("band limit pressing the selected slope preserves exact state and keeps it latched", beforeRepeat == afterRepeat
             && slopeLatched("lowCut", 24) && slopeLatched("highCut", 48));
         check("band limit active two-ended panel renders", native && native->screenshot(directory.getChildFile("band-limit-active.png")).isEmpty());
+        check("both cut controls and the response fit in a 740 pixel drawer without retuning",
+            native && compactOutput(*native, "band-limit-active", {740, 350}));
         if (lowOn) lowOn->setToggleState(false, juce::sendNotificationSync);
         check("disabling one cutoff keeps the other and all stored tuning", !band.settings().lowCutEnabled && band.settings().highCutEnabled
             && band.settings().lowCutHz == 80 && band.settings().lowCutSlope == 24 && band.settings().highCutHz == 12000 && band.settings().highCutSlope == 48);
@@ -2231,6 +2363,45 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
         check("band limit crossed target panel renders without silently exchanging cutoffs", native
             && native->screenshot(directory.getChildFile("band-limit-crossed.png")).isEmpty()
             && band.settings().lowCutHz == 5000 && band.settings().highCutHz == 3000);
+        if (native)
+        {
+            bool distinct = true;
+            for (const int target : {20, 20000, 1000})
+            {
+                band.setParameterPlain("lowCutHz", target);
+                band.setParameterPlain("highCutHz", target);
+                const auto pair = native->handles(native->response());
+                distinct &= pair[0].point == pair[1].point && !pair[0].label.intersects(pair[1].label);
+                for (int i = 0; i < 2; ++i)
+                    distinct &= native->display().contains(pair[i].label)
+                        && int(native->plot().getY()) > pair[i].label.getBottom()
+                        && native->hit(pair[i].label.getCentre().toFloat(), pair) == i;
+            }
+            check("coincident cuts keep both drag handles separate at either edge and in the centre", distinct
+                && native->screenshot(directory.getChildFile("band-limit-coincident.png")).isEmpty());
+            const auto grab = native->handles(native->response())[1].label.getCentre().toFloat();
+            const auto event = [&](juce::Point<float> point, bool moved, int clicks = 1)
+            {
+                const auto now = juce::Time::getCurrentTime();
+                return juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), point,
+                    juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier), 1, 0, 0, 0, 0, native, native,
+                    now, grab, now, clicks, moved);
+            };
+            native->mouseDown(event(grab, false));
+            native->mouseDrag(event(grab.translated(0, 14), true));
+            check("grabbing a displaced label does not jump to its screen position", band.settings().highCutHz == 1000);
+            native->mouseDrag(event(grab.translated(19, 0), true));
+            check("high cut label moves only high cut before release", band.settings().highCutHz > 1000
+                && band.settings().lowCutHz == 1000 && band.settings().highCutEnabled && band.settings().lowCutEnabled);
+            native->mouseUp(event(grab.translated(19, 0), true));
+            native->mouseDoubleClick(event(native->handles(native->response())[1].label.getCentre().toFloat(), false, 2));
+            const auto edge = native->handles(native->response())[1].label.getCentre().toFloat();
+            native->mouseDown(event(edge, false));
+            native->mouseDrag(event(edge.translated(0, -8), true));
+            native->mouseUp(event(edge.translated(0, -8), true));
+            check("label reset and vertical motion preserve the high cut target above the rate cap",
+                band.settings().highCutHz == 20000 && band.settings().lowCutHz == 1000);
+        }
         band.releaseResources();
     }
     {
@@ -2277,6 +2448,8 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
         check("precision native faceplate shows fractional target and separately accounts for common64",prepared && effect
             && effect->getLatencySamples()==64 && graph->pdcLatency==64 && native
             && native->screenshot(directory.getChildFile("precision-alignment.png")).isEmpty());
+        check("precision timing controls and both delay tracks fit the narrow drawer without changing PDC",
+            native && compactOutput(*native, "precision-alignment", {704, 390}) && graph->pdcLatency == 64);
         if(editor)effect->editorBeingDeleted(editor.get());
         editor.reset();graph->stop();
     }
@@ -2302,6 +2475,8 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
         check("invalid native calibration text retains exact saved state", rejected && before == after && before.getSize() != 0);
         if (effect) effect->prepareToPlay(48000, 256);
         check("native calibration view renders real 48-frame target", native && native->screenshot(directory.getChildFile("channel-alignment.png")).isEmpty());
+        check("stereo trim, polarity and both timing tracks fit the narrow drawer without retuning",
+            native && compactOutput(*native, "channel-alignment", {704, 390}));
         if (effect) effect->releaseResources();
         juce::String error; const auto session = graph.session(&error); ProcessGraph restored;
         check("calibration state survives actual master session restore", effect && error.isEmpty()
@@ -2542,6 +2717,21 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
             check("stereo field output trim exposes a real signal ring without marking the width control",fieldTrim
                 && bool(fieldTrim->getProperties()["auraSignalMeter"]) && width && !bool(width->getProperties()["auraSignalMeter"]));
             editor->addToDesktop(0);editor->setVisible(true);
+            if (width)
+            {
+                width->showTextBox();
+                juce::Label* label = nullptr;
+                for (auto* child : width->getChildren()) if (auto* item = dynamic_cast<juce::Label*>(child)) label = item;
+                juce::Component::SafePointer<juce::TextEditor> text(label ? label->getCurrentTextEditor() : nullptr);
+                if (text) text->setText("37.2", false);
+                const auto initial = editor->getLocalBounds();
+                const bool resized = NativeEditorViewport::fitOwnedEditor(*editor, {668, 364}, 12);
+                check("narrowing the stereo window retains the live width editor without applying the draft",
+                    resized && text && text->getText() == "37.2" && label && label->getCurrentTextEditor() == text.getComponent()
+                    && field->settings().widthPercent == 100);
+                width->hideTextBox(true);
+                editor->setSize(initial.getWidth(), initial.getHeight());
+            }
             hifi::bindSignalMeters(*editor,[]{return .25f;});
             check("stereo field nested output ring receives bound real amplitude",fieldTrim && fieldTrim->signalAvailable()
                 && std::abs(fieldTrim->signalDb()+12.0412f)<.001f);
@@ -2554,8 +2744,12 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
             for(int n=0;n<256;++n){audio.setSample(0,n,.4f);audio.setSample(1,n,-.2f);}field->processBlock(audio,midi);
             check("native MONO button drives actual average with retained output trim",field->settings().widthPercent==0&&field->settings().gainDb==-3
                 && std::abs(audio.getSample(0,0)-.1*std::pow(10.,-3./20.))<1e-6&&audio.getSample(0,0)==audio.getSample(1,0)&&field->getLatencySamples()==0);
+            check("mono action lights just the matching width key", mono && mono->getToggleState()
+                && stereo && !stereo->getToggleState());
             if(stereo&&stereo->onClick)stereo->onClick();
             check("native STEREO button restores width without discarding trim",field->settings().widthPercent==100&&field->settings().gainDb==-3);
+            check("stereo action restores the original width lamp", mono && !mono->getToggleState()
+                && stereo && stereo->getToggleState());
             field->setParameterPlain("widthPercent",200);
             auto* nativeField = static_cast<BuiltinEditor*>(editor.get());
             check("left/right control is visible, starts unlatched and is reachable",swap&&swap->isVisible()
@@ -2597,6 +2791,8 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
                 &&observed.frames==14400&&observed.validCorrelation&&std::abs(observed.correlation+1)<1e-10
                 &&observed.leftRms>observed.rightRms);
             check("native stereo correlation and RMS render actual negative output",static_cast<BuiltinEditor*>(editor.get())->screenshot(directory.getChildFile("stereo-field-negative.png")).isEmpty());
+            check("stereo keys and meters fit a shallow window without changing the processor",
+                compactOutput(*nativeField, "stereo-field-negative"));
             if(mono&&mono->onClick)mono->onClick();field->prepareToPlay(48000,256);
             for(int block=0;block<57;++block){
                 for(int n=0;n<256;++n){audio.setSample(0,n,.4f);audio.setSample(1,n,-.2f);}
@@ -2750,6 +2946,8 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
                     for(int ch=0;ch<2;++ch)for(int n=0;n<64;++n){continuous &= actual.getSample(ch,n)==expected.getSample(ch,n);emerged |= actual.getSample(ch,n)!=0;}}
                 check("limiter profile load preserves active lookahead tail",continuous&&emerged);
                 check("limiter native meter renders actual prepared PCM observation",nativeLimiter->screenshot(directory.getChildFile("peak-limiter.png")).isEmpty());
+                check("peak hold and both limiter controls fit a shallow window without changing the processor",
+                    compactOutput(*nativeLimiter, "peak-limiter"));
             }
             limiter->reset();
             check("limiter reset clears observed gain reduction and peak hold",limiter->gainReductionDb()==0
@@ -2760,6 +2958,7 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
     {
         ParametricEqProcessor eq; eq.prepareToPlay(48000, 256);
         std::unique_ptr<juce::AudioProcessorEditor> editor(eq.createEditorAndMakeActive());
+        if(auto* panel=dynamic_cast<ParametricEqEditor*>(editor.get())) panel->detailView.onClick();
         check("native text commit 1kHz applies 1000Hz to actual EQ", enterText(*editor, "band3Hz", "1kHz")
             && value(eq, "band3Hz") == 1000);
         check("native text commit decimal k shorthand applies actual EQ frequency", enterText(*editor, "band3Hz", "1.25k")
@@ -2828,7 +3027,36 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
         auto* crossFeed=dynamic_cast<juce::Slider*>(findControl(*editor,"feed"));
         check("crossfeed output trim exposes a real signal ring without marking crossfeed amount",crossTrim
             && bool(crossTrim->getProperties()["auraSignalMeter"]) && crossFeed && !bool(crossFeed->getProperties()["auraSignalMeter"]));
-        editor->addToDesktop(0);editor->setVisible(true);
+        editor->addToDesktop(0); editor->setVisible(true);
+        auto* details = dynamic_cast<juce::TextButton*>(findControl(*editor, "crossfeedDetails"));
+        auto* example = dynamic_cast<juce::TextButton*>(findControl(*editor, "crossfeedExample"));
+        const auto reaches = [&](juce::Component* control)
+        {
+            if (!control || !control->isShowing()) return false;
+            const auto r = editor->getLocalArea(control, control->getLocalBounds());
+            auto* hit = editor->getComponentAt(r.getCentre());
+            return editor->getLocalBounds().contains(r) && hit && (hit == control || control->isParentOf(hit));
+        };
+        check("headphone space opens at neutral with one accessible blend dial and no file actions",
+            native && reaches(crossFeed) && reaches(details) && reaches(example) && !reaches(crossTrim)
+            && !reaches(findControl(*editor, "crossfeedLoad")) && crossfeed.settings() == CrossfeedSettings{}
+            && native->screenshot(directory.getChildFile("crossfeed-compact.png")).isEmpty());
+        if (example) example->onClick();
+        auto* offKey = dynamic_cast<juce::Button*>(findControl(*editor, "crossfeedDirect"));
+        auto* recallKey = dynamic_cast<juce::Button*>(findControl(*editor, "crossfeedRecall"));
+        const auto blended = crossfeed.settings();
+        const auto exampleWorks = blended.feed == 12 && blended.cutoffHz == 700 && blended.trimDb == 0
+            && reaches(offKey) && !reaches(recallKey) && !reaches(example);
+        if (offKey) offKey->onClick();
+        const auto heldForRecall = crossfeed.settings().feed == 0 && reaches(recallKey) && !reaches(example) && !reaches(offKey);
+        if (recallKey) recallKey->onClick();
+        check("one comparison position tries a known amount and can turn off and restore only the blend",
+            exampleWorks && heldForRecall && crossfeed.settings() == blended && reaches(offKey));
+        if (details) details->onClick();
+        check("precise controls replace the same face, leaving the signal and current parameter targets intact",
+            reaches(crossFeed) && reaches(crossTrim) && reaches(findControl(*editor, "delayMs"))
+            && reaches(findControl(*editor, "cutoffHz")) && reaches(findControl(*editor, "crossfeedLoad"))
+            && reaches(findControl(*editor, "crossfeedSave")) && crossfeed.settings() == blended);
         hifi::bindSignalMeters(*editor,[]{return .5f;});
         check("crossfeed nested output ring receives bound real amplitude",crossTrim && crossTrim->signalAvailable()
             && std::abs(crossTrim->signalDb()+6.0206f)<.001f);
@@ -2842,20 +3070,23 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
             check("crossfeed four knobs edit actual parameters", edit(*native, "feed", 25) && edit(*native, "cutoffHz", 900)
                 && edit(*native, "delayMs", .4) && edit(*native, "trimDb", -3)
                 && std::abs(value(crossfeed, "feed") - 25) < 1e-4f && std::abs(value(crossfeed, "delayMs") - .4f) < 1e-4f);
-            auto* details = dynamic_cast<juce::TextButton*>(findControl(*native, "crossfeedDetails"));
-            check("crossfeed compact front renders with file controls visible", native->getHeight() == 468
-                && native->screenshot(directory.getChildFile("crossfeed-front.png")).isEmpty());
-            if (details) details->onClick();
-            check("crossfeed target transfer panel renders actual settings", details && native->getHeight() == 712
+            const auto settingsBeforeFold = crossfeed.settings();
+            const auto outerSize = native->getLocalBounds();
+            check("crossfeed transfer and file controls fit the original editor without increasing window height",
+                details && details->getToggleState() && native->getHeight() == 468
                 && native->screenshot(directory.getChildFile("crossfeed-response.png")).isEmpty());
+            if (details) details->onClick();
+            check("the single dial view returns without changing the editor or hiding the amount",
+                native->getLocalBounds() == outerSize && crossfeed.settings() == settingsBeforeFold
+                && native->screenshot(directory.getChildFile("crossfeed-front.png")).isEmpty());
             if (details) details->onClick();
             {
                 const auto original = crossfeed.settings();
                 auto* direct = dynamic_cast<juce::TextButton*>(findControl(*native, "crossfeedDirect"));
                 auto* recall = dynamic_cast<juce::TextButton*>(findControl(*native, "crossfeedRecall"));
                 auto* neutral = dynamic_cast<juce::TextButton*>(findControl(*native, "crossfeedNeutral"));
-                check("crossfeed comparison physical controls fit beside neutral", direct && recall && neutral
-                    && !direct->getBounds().intersects(recall->getBounds()) && !recall->getBounds().intersects(neutral->getBounds())
+                check("one comparison action is shown beside reset for the current state", direct && recall && neutral
+                    && direct->isVisible() && !recall->isVisible() && !direct->getBounds().intersects(neutral->getBounds())
                     && native->getLocalBounds().contains(direct->getBounds()) && !recall->isEnabled());
                 if (direct && recall && neutral)
                 {
@@ -2942,7 +3173,8 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
             check("native crossfeed directory save preserves existing profile", native->saveProfile(directory).isNotEmpty()
                 && profile.loadFileAsData(retainedProfile) && retainedProfile == authored);
             check("crossfeed profile controls fit native chassis", findControl(*native, "crossfeedLoad")
-                && findControl(*native, "crossfeedSave") && findControl(*native, "crossfeedSave")->getBottom() < native->getHeight());
+                && findControl(*native, "crossfeedSave") && findControl(*native, "crossfeedSave")->isVisible()
+                && findControl(*native, "crossfeedSave")->getBottom() < native->getHeight());
             {
                 CrossfeedProcessor reference;
                 reference.setStateInformation(authored.getData(), int(authored.getSize()));
@@ -2980,6 +3212,28 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
             check("crossfeed neutral view renders disabled cross path", native->screenshot(directory.getChildFile("crossfeed-neutral.png")).isEmpty());
             crossfeed.releaseResources();
             check("unprepared crossfeed response view renders marked 48k preview", native->screenshot(directory.getChildFile("crossfeed-unprepared.png")).isEmpty());
+            if (details)
+            {
+                const auto beforeResize = crossfeed.settings();
+                bool fits = true;
+                for (const auto size : {juce::Point<int>(678,350), juce::Point<int>(940,418), juce::Point<int>(1220,566)})
+                {
+                    NativeEditorViewport::fitOwnedEditor(*native, size, 12);
+                    fits &= native->getWidth() == size.x && native->getHeight() == size.y;
+                    for (const char* id : {"feed", "cutoffHz", "delayMs", "trimDb", "crossfeedDetails", "crossfeedLoad", "crossfeedSave", "crossfeedNeutral"})
+                    {
+                        auto* key = findControl(*native, id);
+                        fits &= key && native->getLocalBounds().contains(native->getLocalArea(key, key->getLocalBounds()));
+                    }
+                    if (size.x == 678) fits &= native->screenshot(directory.getChildFile("crossfeed-short.png")).isEmpty();
+                    details->onClick();
+                    fits &= native->getWidth() == size.x && native->getHeight() == size.y;
+                    if (size.x == 678) fits &= native->screenshot(directory.getChildFile("crossfeed-short-front.png")).isEmpty();
+                    details->onClick();
+                }
+                check("crossfeed resizes without scrolling or changing the target from a small laptop through a desktop",
+                    fits && crossfeed.settings() == beforeResize);
+            }
             crossfeed.editorBeingDeleted(editor.get()); editor.reset(); crossfeed.setParameterPlain("feed", 7);
             std::unique_ptr<juce::AudioProcessorEditor> reopened(crossfeed.createEditorAndMakeActive());
             auto* newRecall = reopened ? dynamic_cast<juce::TextButton*>(findControl(*reopened, "crossfeedRecall")) : nullptr;
@@ -2996,6 +3250,7 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
         if (native)
         {
             {
+                native->detailView.onClick();
                 // Real panel actions and real processed PCM, not a second UI model.
                 eq.setParameterPlain("band3Hz",1000); eq.setParameterPlain("band3Q",2);
                 eq.setParameterPlain("band3Gain",-6); eq.setParameterPlain("preamp",-3);
@@ -3928,7 +4183,15 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
             auto* details = dynamic_cast<juce::TextButton*>(findControl(*native, "spectralDetails"));
             auto* hiddenMix = dynamic_cast<juce::Slider*>(findControl(*native, "mix"));
             auto* primaryDepth = dynamic_cast<juce::Slider*>(findControl(*native, "depth"));
-            check("spectral starts with three true front-panel controls and retained hidden attachments", details
+            auto* limit = dynamic_cast<juce::Slider*>(findControl(*native, "maxCut"));
+            auto* selectivity = dynamic_cast<juce::Slider*>(findControl(*native, "selectivity"));
+            check("spectral daily percentage accepts the same unit it displays and preserves invalid input", primaryDepth
+                && primaryDepth->getTextFromValue(.35) == "35.0 %"
+                && std::abs(primaryDepth->getValueFromText("50")-.5)<1e-5
+                && std::abs(primaryDepth->getValueFromText("25 %")-.25)<1e-5
+                && primaryDepth->getValueFromText("??") == primaryDepth->getValue());
+            check("spectral starts with one depth dial and retained hidden attachments", details
+                && limit && !limit->getParentComponent()->isVisible() && selectivity && !selectivity->getParentComponent()->isVisible()
                 && native->getHeight() == 426 && primaryDepth && primaryDepth->getParentComponent()->isVisible()
                 && hiddenMix && !hiddenMix->getParentComponent()->isVisible()
                 && native->screenshot(directory.getChildFile("spectral-front-panel.png")).isEmpty());
@@ -4602,7 +4865,7 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
                 {
                     auto* ring = dynamic_cast<MeteredSlider*>(amount);
                     amount->setValue(-6.02, juce::sendNotificationSync);
-                    panel->setSize(640, 270);
+                    panel->setSize(639, 270);
                     check("Trim hides the conversion below its minimum width while the gain remains usable",
                         panel->basicDisplayBounds().isEmpty() && amount->isVisible() && amount->isEnabled()
                         && panel->getLocalBounds().contains(amount->getParentComponent()->getBounds()));
@@ -4632,6 +4895,24 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
                     }
                     amount->setValue(1., juce::sendNotificationSync);
                 }
+                const auto natural = panel->getBounds();
+                const auto savedAmount = basic->amount->get();
+                bool fits = true;
+                for (const auto size : {juce::Point<int>{640, 270}, {680, 270}, {812, 476}, {1016, 548}, {1260, 644}, {780, 304}})
+                {
+                    fits &= NativeEditorViewport::fitOwnedEditor(*panel, size, 12);
+                    const auto display = panel->basicDisplayBounds();
+                    const auto control = amount->getParentComponent()->getBounds();
+                    fits &= panel->getLocalBounds().contains(display) && panel->getLocalBounds().contains(control)
+                         && display.getRight() < control.getX() && display.getHeight() >= 180 && display.getWidth() >= 204
+                         && control.getHeight() >= 210 && basic->amount->get() == savedAmount;
+                    if (name == "High-pass") fits &= display.toFloat().contains(panel->highPassPlot())
+                                                    && panel->highPassPlot().contains(panel->highPassPoint());
+                    if (size.x == 1016 || size.x == 812 || size.x == 640)
+                        fits &= panel->screenshot(directory.getChildFile(name + "-bay-" + juce::String(size.x) + ".png")).isEmpty();
+                }
+                panel->setBounds(natural);
+                check(name + " fills the listening bay without changing the amount or losing its display", fits && panel->basicDisplayBounds() == screen);
             }
             // Export the actual native panel for material and clipping review.
             juce::PNGImageFormat png;
@@ -5066,6 +5347,7 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
     {
         const juce::String tag = mode == ParametricEqProcessor::PhaseMode::linearPhase ? "linear PEQ history " : "minimum PEQ history ";
         ParametricEqProcessor eq(mode); eq.prepareToPlay(48000,256); ParametricEqEditor panel(eq);
+        panel.detailView.onClick();
         auto* undo = dynamic_cast<juce::TextButton*>(findControl(panel,"eqUndo"));
         auto* redo = dynamic_cast<juce::TextButton*>(findControl(panel,"eqRedo"));
         auto* flat = dynamic_cast<juce::TextButton*>(findControl(panel,"eqFlat"));
@@ -5224,6 +5506,7 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
         auto panel = std::make_unique<ParametricEqEditor>(eq);
         auto button = [&](const char* id) { return dynamic_cast<juce::TextButton*>(findControl(*panel, id)); };
         auto slider = [&](const char* id) { return dynamic_cast<juce::Slider*>(findControl(*panel, id)); };
+        panel->detailView.onClick();
         auto* a = button("eqCompareA"); auto* b = button("eqCompareB"); auto* copy = button("eqCopyTuning");
         auto* undo = button("eqUndo"); auto* redo = button("eqRedo"); auto* flat = button("eqFlat");
         auto* gain = slider("band3Gain"); auto* hz = slider("band3Hz"); auto* q = slider("band3Q"); auto* pre = slider("preamp");
@@ -5657,9 +5940,10 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
             {
                 const auto shape = effect.settings();
                 const auto minimum = std::min(-24.f, std::min(shape.outputTrimDb, effect.appliedOutputTrimDb()) - 24.f);
+                const auto p = native->plot();
                 return juce::Point<float>{
-                    62.f + float(std::log(double(shape.frequencyHz) / 20.) / std::log(1000.)) * float(native->getWidth() - 100),
-                    84.f + ((shape.outputTrimDb - shape.rangeDb) / minimum) * 130.f};
+                    p.getX() + float(std::log(double(shape.frequencyHz) / 20.) / std::log(1000.)) * p.getWidth(),
+                    p.getY() + ((shape.outputTrimDb - shape.rangeDb) / minimum) * p.getHeight()};
             };
             auto point = handle();
             const auto time=juce::Time::getCurrentTime();
@@ -5701,11 +5985,41 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
             check("dynamic EQ curve double click restores shape defaults",effect.settings().frequencyHz==1000
                 &&effect.settings().q==1&&effect.settings().rangeDb==0);
             check("dynamic EQ curve analytic centre matches fixed-pole kernel gain",std::abs(DynamicEqEditor::responseDb(48000,1000,1,12,1000)+12)<1e-9);
-            bool firstView=true;for(const auto* id:{"frequencyHz","q","rangeDb","thresholdDb"})
-                if(auto* component=findControl(*native,id))firstView&=component->getBottom()<=420;else firstView=false;
-            check("dynamic EQ primary numerical controls fit minimum embedded first view",firstView);
             {
-                NativeEditorViewport viewport(editor.release(),{1004,420});
+                NativeEditorViewport viewport(editor.release(), {1004, 420});
+                const auto settingsBeforeResize = effect.settings();
+                const auto wholeFace = [&](int width, int height)
+                {
+                    viewport.setSize(width, height);
+                    const auto bounds = native->getLocalBounds();
+                    const auto response = native->plot().getSmallestIntegerContainer();
+                    if (bounds != viewport.getLocalBounds() || !bounds.contains(response) || response.getHeight() < 100) return false;
+                    std::vector<juce::Rectangle<int>> seen{response};
+                    for (const auto* id : {"frequencyHz", "q", "rangeDb", "thresholdDb", "ratio", "attackMs", "releaseMs",
+                                           "outputTrimDb", "dynamicEqReset", "dynamicEqOutputPeak", "dynamicEqDetectorMode"})
+                    {
+                        auto* control = findControl(*native, id);
+                        if (!control || !control->isVisible() || !control->getWantsKeyboardFocus()) return false;
+                        const auto area = control->getBounds();
+                        if (!bounds.contains(area) || area.getWidth() < 76 || area.getHeight() < 30) return false;
+                        for (const auto other : seen) if (other.intersects(area)) return false;
+                        seen.push_back(area);
+                    }
+                    return effect.settings() == settingsBeforeResize;
+                };
+                check("dynamic EQ compact view fits all eight knobs detector peak reset and graph", wholeFace(740, 360));
+                check("dynamic EQ compact instrument render", native->screenshot(directory.getChildFile("dynamic-eq-compact.png")).isEmpty());
+                point = handle();
+                native->mouseMove(event(point, false));
+                native->mouseDown(event(point, false));
+                native->mouseDrag(event(point.translated(-40, 18), true));
+                const bool compactLive = effect.settings().frequencyHz < 1000 && effect.settings().rangeDb > 0;
+                native->mouseUp(event(point.translated(-40, 18), true));
+                native->mouseDoubleClick(event(handle(), false, 2));
+                check("dynamic EQ compact handle uses the visible frequency scale and restores defaults",
+                      compactLive && effect.settings() == settingsBeforeResize);
+                check("dynamic EQ large view resizes the full response without touching sound", wholeFace(1360, 692));
+                check("dynamic EQ primary numerical controls fit minimum embedded first view", wholeFace(1004, 420));
                 auto output=directory.getChildFile("dynamic-eq-first-view.png").createOutputStream();juce::PNGImageFormat png;
                 check("dynamic EQ production native viewport first-view render",output&&png.writeImageToStream(viewport.createComponentSnapshot(viewport.getLocalBounds()),*output));
             }
@@ -5790,6 +6104,9 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
         std::unique_ptr<juce::AudioProcessorEditor> editor(raw.createEditorAndMakeActive());auto* native=dynamic_cast<DynamicEqEditor*>(editor.get());
         if(native)
         {
+            check("dynamic EQ headroom controls fit the small embedded hardware bay",
+                  NativeEditorViewport::fitOwnedEditor(*native, {844, 420}, 14)
+                  && native->getWidth() == 844 && native->getHeight() == 420);
             auto* level=dynamic_cast<MeteredSlider*>(findControl(*native,"outputTrimDb"));
             auto* peak=dynamic_cast<juce::Button*>(findControl(*native,"dynamicEqOutputPeak"));
             check("dynamic EQ explicit output dial has first-view numeric reset and meter",level&&level->getBottom()<=420
@@ -5886,6 +6203,15 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
                 && effect->curve()==flat && panel.undoStates.empty() && !panel.graphDragging && !panel.axesFrozen
                 && NativeEditorViewport::minimumOwnedEditorSize(panel).isOrigin() && panel.getHeight()==508);
             int submissions=0;panel.setCurveCommitAction([&](auto,auto){++submissions;});
+        const auto firstSlot = panel.addPoint.getBounds();
+        const auto hover = panel.pointPosition(flat.points.front());
+        panel.mouseMove(event(hover,hover));
+        const bool discovered = panel.hoveredPoint == 0 && panel.draftCurve() == flat;
+        panel.mouseExit(event(hover,hover));
+        check("a fresh EQ exposes real point editing and hides inactive history and commit controls",
+              discovered && panel.hoveredPoint < 0 && panel.addPoint.isVisible() && panel.deletePoint.isVisible()
+              && panel.headroom.isVisible() && !panel.resetCurve.isVisible() && !panel.applyCurve.isVisible()
+              && !panel.undoCurve.isVisible() && !panel.redoCurve.isVisible() && submissions == 0);
             down=panel.pointPosition({1000,0});drag=panel.pointPosition({1000,5});
             panel.mouseDown(event(down,down));
             check("curve empty press arms one graph gesture without selecting a remote endpoint",panel.graphDragging && panel.axesFrozen
@@ -5905,7 +6231,13 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
                 && created.points.size()==3 && created.points.front()==flat.points.front() && created.points.back()==flat.points.back()
                 && std::abs(created.points[1].frequencyHz-1000)<.01 && std::abs(created.points[1].gainDb-6)<.001
                 && panel.undoStates.size()==1 && !panel.graphDragging && !panel.axesFrozen && submissions==0 && effect->curve()==flat);
-            panel.undoCurve.onClick();const auto redoCount=panel.redoStates.size();
+            check("the first edit reveals only available curve actions without moving the point keys",
+              panel.undoCurve.isVisible() && !panel.redoCurve.isVisible() && panel.canApplyDraft()
+              && panel.resetCurve.isVisible() && panel.addPoint.getBounds()==firstSlot);
+        panel.undoCurve.onClick();const auto redoCount=panel.redoStates.size();
+        check("returning to the saved curve leaves one direct redo without inactive commit keys",
+              panel.redoCurve.isVisible() && !panel.undoCurve.isVisible() && !panel.resetCurve.isVisible()
+              && !panel.applyCurve.isVisible() && panel.addPoint.getBounds()==firstSlot);
             click(panel.pointPosition({3000,4}));
             check("curve one undo restores flat two points and empty click preserves its redo",panel.draftCurve()==flat
                 && panel.undoStates.empty() && redoCount==1 && panel.redoStates.size()==redoCount && !panel.axesFrozen && !panel.graphDragging);
@@ -5998,12 +6330,62 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
             panel.mouseDown(event(down,down));panel.mouseDrag(event(drag,down,true));panel.mouseUp(event(drag,down,true));panel.mouseDoubleClick(event(drag,drag,false,2));
             check("curve pending stopped APPLY blocks empty creation and double actions",panel.commitPending && submissions==1
                 && panel.draftCurve()==pending && !panel.graphDragging && !panel.axesFrozen && effect->curve()==flat);
+            panel.detailView.onClick();
+            check("pending Apply locks the graph projection as well as its controls",
+                !panel.isDetailView() && !panel.detailView.isEnabled() && panel.draftCurve()==pending);
             panel.finishCurveCommit("Synthetic regression refusal");
-            for(const auto size:{juce::Point<int>{960,360},juce::Point<int>{960,400},juce::Point<int>{980,426},juce::Point<int>{1020,508}})
+            const auto point = panel.selectedCurvePoint();
+            const auto phaseMode = panel.draftPhase();
+            const auto initialUndos = panel.undoStates.size(), initialRedos = panel.redoStates.size();
+            const auto wet = effect->wetMixPercent(), trim = effect->outputTrimDb();
+            const auto unchanged = [&] {
+                return submissions==1 && effect->curve()==flat && panel.draftCurve()==pending && panel.selectedCurvePoint()==point
+                    && panel.draftPhase()==phaseMode && panel.undoStates.size()==initialUndos && panel.redoStates.size()==initialRedos
+                    && effect->wetMixPercent()==wet && effect->outputTrimDb()==trim && panel.canApplyDraft()
+                    && panel.commitError=="Synthetic regression refusal";
+            };
+            panel.setVisible(true);
+            juce::String hitFailure;
+            const auto distinctTargets = [&] {
+                hitFailure.clear();
+                const auto bounds = panel.panelLayout();
+                juce::RectangleList<int> occupied;
+                for (auto* control : panel.getChildren())
+                {
+                    if (!control->isVisible() || control == &panel.viewport) continue;
+                    const auto rect = control->getBounds();
+                    auto* hit = panel.getComponentAt(rect.getCentre());
+                    if (rect.isEmpty() || !panel.getLocalBounds().contains(rect) || rect.intersects(bounds.graph)
+                        || rect.intersects(bounds.status) || occupied.intersectsRectangle(rect)
+                        || (hit != control && !control->isParentOf(hit)))
+                    {
+                        hitFailure = control->getComponentID()+" "+rect.toString()+" hit "+(hit ? hit->getComponentID() : "none");
+                        return false;
+                    }
+                    occupied.add(rect);
+                }
+                return true;
+            };
+            for(const auto size:{juce::Point<int>{740,360},juce::Point<int>{780,360},juce::Point<int>{960,360},juce::Point<int>{960,400},juce::Point<int>{980,426},juce::Point<int>{1020,508}})
             {
-                const bool fitted=NativeEditorViewport::fitOwnedEditor(panel,size,12);const auto layout=panel.panelLayout();
+                const bool fitted=NativeEditorViewport::fitOwnedEditor(panel,size,12);
+                const auto simplePlot=panel.plotBounds();
+                const auto dimension=juce::String(size.x)+"x"+juce::String(size.y);
+                check("everyday EQ gives the plot the full width while retaining direct point and apply controls at "+dimension,
+                    fitted && unchanged() && !panel.isDetailView() && panel.detailView.isVisible() && panel.detailView.isEnabled()
+                    && panel.frequency.isVisible() && panel.gain.isVisible() && panel.preamp.isVisible() && panel.headroom.isVisible()
+                    && panel.addPoint.isVisible() && panel.deletePoint.isVisible() && panel.applyCurve.isVisible()
+                    && !panel.mix.isVisible() && !panel.trim.isVisible() && !panel.phase.isVisible()
+                    && simplePlot.getWidth()>=size.x-122 && distinctTargets());
+                if(hitFailure.isNotEmpty())cases.getLast().getDynamicObject()->setProperty("target",hitFailure);
+                panel.detailView.onClick();
+                const auto layout=panel.panelLayout();
+                check("detail EQ exposes all three technical controls without altering the failed draft at "+dimension,
+                    unchanged() && panel.isDetailView() && panel.mix.isVisible() && panel.trim.isVisible() && panel.phase.isVisible()
+                    && simplePlot.getWidth()-panel.plotBounds().getWidth()>=300 && distinctTargets());
+                if(hitFailure.isNotEmpty())cases.getLast().getDynamicObject()->setProperty("target",hitFailure);
                 bool fit=fitted && panel.getWidth()==size.x && panel.getHeight()==size.y
-                    && NativeEditorViewport::minimumOwnedEditorSize(panel)==juce::Point<int>(960,360)
+                    && NativeEditorViewport::minimumOwnedEditorSize(panel)==juce::Point<int>(740,360)
                     && panel.getLocalBounds().toFloat().contains(panel.plotBounds()) && layout.graph.toFloat().contains(panel.plotBounds())
                     && !layout.status.isEmpty() && panel.getLocalBounds().toFloat().contains(layout.status.toFloat())
                     && !layout.status.toFloat().intersects(panel.plotBounds());
@@ -6020,6 +6402,23 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
                     && !panel.headroom.getBounds().intersects(panel.trim.getBounds())
                     && !panel.headroom.getBounds().intersects(panel.phase.getBounds())
                     && panel.frequency.getBottom()<=panel.getHeight() && panel.gain.getBottom()<=panel.getHeight() && panel.preamp.getBottom()<=panel.getHeight());
+                if(size.x==740)
+                {
+                    auto image=directory.getChildFile("graphic-eq-small-detail.png").createOutputStream();
+                    check("curve compact precision face fits its native rack",image && juce::PNGImageFormat().writeImageToStream(
+                        panel.createComponentSnapshot(panel.getLocalBounds(),true,1.5f),*image));
+                }
+                panel.showSource.onClick();
+                const auto back=panel.showSource.getBounds();
+                check("curve text offers one direct unobscured return control at "+dimension,
+                    panel.sourceShown && panel.showSource.isVisible() && !panel.detailView.isVisible()
+                    && panel.getComponentAt(back.getCentre())==&panel.showSource
+                    && layout.graph.contains(panel.viewport.getBounds()) && distinctTargets());
+                if(hitFailure.isNotEmpty())cases.getLast().getDynamicObject()->setProperty("target",hitFailure);
+                panel.showSource.onClick();
+                panel.detailView.onClick();
+                check("closing source and detail restores full plot and the same selection at "+dimension,
+                    !panel.sourceShown && !panel.isDetailView() && panel.plotBounds()==simplePlot && unchanged());
             }
             for(const bool maximum:{false,true})
             {
@@ -6062,9 +6461,15 @@ juce::var runBuiltinEditorTests(const juce::File& directory)
             check("fresh flat curve starts with its 1 kHz control selected",flatWithMiddle && firstPanel.selectedCurvePoint() == 1
                 && firstPanel.frequency.getValue() == 1000.0 && firstPanel.gain.getValue() == 0.0);
             bool liveFit=live->getHeight()==508;
-            for(const auto size:{juce::Point<int>{960,360},juce::Point<int>{980,426},juce::Point<int>{1020,508}})
+            for(const auto size:{juce::Point<int>{740,360},juce::Point<int>{780,360},juce::Point<int>{960,360},juce::Point<int>{980,426},juce::Point<int>{1020,508}})
             {
-                liveFit &= NativeEditorViewport::fitOwnedEditor(*live,size,12);const auto layout=live->panelLayout();
+                live->setDetailView(false);
+                liveFit &= NativeEditorViewport::fitOwnedEditor(*live,size,12);
+                liveFit &= !live->applyCurve.isVisible() && live->detailView.isVisible() && !live->phase.isVisible()
+                    && !live->mix.isVisible() && !live->trim.isVisible() && live->frequency.isVisible()
+                    && live->gain.isVisible() && live->preamp.isVisible() && live->plotBounds().getWidth()>=size.x-122;
+                live->detailView.onClick();
+                const auto layout=live->panelLayout();
                 for(auto* control:std::initializer_list<juce::Component*>{&live->mix,&live->trim,&live->frequency,&live->gain,&live->preamp,&live->phase,&live->undoCurve,&live->redoCurve})
                     liveFit &= control->isVisible() && live->getLocalBounds().contains(control->getBounds())
                         && !control->getBounds().toFloat().intersects(layout.status.toFloat());

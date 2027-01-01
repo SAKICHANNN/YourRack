@@ -77,6 +77,20 @@ inline bool commitNativeControlText(juce::Component& root, juce::Component* excl
     }
     return true;
 }
+// Only newly created listening racks opt into a quiet master. The preset
+// can request the fixed quiet reference, never an arbitrary reset level.
+inline constexpr double firstListeningGainDb = -30.0;
+inline bool quietMasterReset(const juce::var& presentation)
+{
+    const auto& flag = presentation["quietMasterReset"];
+    return flag.isBool() && bool(flag);
+}
+inline void setMasterReset(juce::Slider& slider, bool quiet)
+{
+    const auto level = quiet ? firstListeningGainDb : 0.0;
+    if (!slider.isDoubleClickReturnEnabled() || slider.getDoubleClickReturnValue() != level)
+        slider.setDoubleClickReturnValue(true, level, juce::ModifierKeys{});
+}
 inline void configureGainText(juce::Slider& slider)
 {
     configureControlInteraction(slider, 0);

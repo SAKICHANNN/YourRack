@@ -9,6 +9,45 @@ juce::var SystemControlView::settingsUsabilityChecks(const juce::File& evidence)
         auto* row=new juce::DynamicObject; row->setProperty("name",name); row->setProperty("passed",ok);
         cases.add(juce::var(row)); failures+=!ok;
     };
+    {
+        // Exercise the menu model without opening any audio endpoint.
+        auto panel = std::make_unique<SystemWiringPanel>();
+        panel->setSize(756, 292);
+        std::vector<AudioEndpoint> devices {
+            {L"capture", L"Cable RX", EndpointFlow::capture},
+            {L"dac", L"Monitors", EndpointFlow::render, true},
+            {L"spare", L"Headphones", EndpointFlow::render, true}
+        };
+        const auto project = [&](const juce::String& playback = {}, const juce::String& current = {})
+        {
+            panel->update(devices, 1, 2, 1, playback, {}, true, false, {}, {}, {}, false, true, current);
+        };
+        project();
+        const auto id = panel->input.getItemId(2);
+        panel->physical.setSelectedId(id, juce::dontSendNotification);
+        project();  // The owner hasn't received the pending popup choice yet.
+        check("an unchanged device poll cannot take a pending headphone choice back to the DAC",
+              id > 0 && panel->physical.getSelectedId() == id);
+        const auto offered = [&](bool enabled, const juce::String& name)
+        {
+            for (juce::PopupMenu::MenuItemIterator it(*panel->physical.getRootMenu(), true); it.next();)
+                if (it.getItem().itemID == id) return it.getItem().isEnabled == enabled && it.getItem().text.startsWith(name);
+            return false;
+        };
+        project("spare");
+        const bool paired = offered(false, "Headphones");
+        devices.back().name = L"Studio headphones";
+        project();
+        const bool renamed = offered(true, "Studio headphones");
+        std::swap(devices[1], devices[2]);
+        project({}, "spare");
+        check("changed playback conflicts, renamed devices and reordered defaults refresh the same endpoint identity",
+              paired && renamed && panel->physical.getSelectedId() == id && panel->physical.getItemId(0) == id);
+        devices[1].flow = EndpointFlow::capture;
+        project({}, "spare");
+        check("a render device replaced by a capture device is immediately removed from listening outputs",
+              panel->input.getItemId(1) != id && panel->physical.indexOfItemId(id) < 0);
+    }
     auto storage=std::make_unique<SystemControlView>(false); auto& v=*storage; v.stopTimer();
     v.preferencesFile=evidence.getChildFile("not-written-settings.json"); v.stateRoot=evidence.getChildFile("not-started-routes");
     auto graph=std::make_unique<ProcessGraph>(); v.session=evidence.getChildFile("stopped-fixture.aura");
@@ -49,21 +88,137 @@ juce::var SystemControlView::settingsUsabilityChecks(const juce::File& evidence)
             if(visible[i]->getBounds().intersects(visible[j]->getBounds())) return false;
         return true;
     };
+    // The same keys must stay mounted while the window is dragged. Count
+    // actual component callbacks, including moves of an invisible selector.
+    const auto dragPage = [&](const char* title)
+    {
+        struct Trace final : juce::ComponentListener
+        {
+            int moves = 0, visibility = 0, hidden = 0;
+            void componentMovedOrResized(juce::Component& c, bool, bool) override
+            { ++moves; if (!c.isVisible()) ++hidden; }
+            void componentVisibilityChanged(juce::Component&) override { ++visibility; }
+        } trace;
+        juce::Component* keys[] { &v.mode, &v.period, &v.rate, &v.sampleFormat, &v.oversampling,
+            &v.dither, &v.highQualitySrc, &v.srcPlanReadout, &v.srcPlanHelp, &v.appearanceButton,
+            &v.stayInTray, &v.globalMuteOption, &v.globalMuteChordChoice, &v.source, &v.output };
+        int shownKeys = 0;
+        for (auto* key : keys)
+        {
+            if (key->isVisible()) ++shownKeys;
+            key->addComponentListener(&trace);
+        }
+        constexpr int frames = 40;
+        const auto startTime = juce::Time::getMillisecondCounterHiRes();
+        for (int frame = 1; frame <= frames; ++frame)
+        {
+            const int step = juce::jmin(frame, frames - frame);
+            v.setSize(1040 + 12 * step, 720 + 7 * step);
+        }
+        const auto elapsed = juce::Time::getMillisecondCounterHiRes() - startTime;
+        for (auto* key : keys) key->removeComponentListener(&trace);
+        check(title, isolated() && noOverlap() && trace.visibility == 0 && trace.hidden == 0
+            && trace.moves <= shownKeys * frames);
+        auto* row = cases.getReference(cases.size() - 1).getDynamicObject();
+        row->setProperty("frames", frames);
+        row->setProperty("shownKeys", shownKeys);
+        row->setProperty("visibilityChanges", trace.visibility);
+        row->setProperty("moves", trace.moves);
+        row->setProperty("movesWhileHidden", trace.hidden);
+        row->setProperty("layoutMs", elapsed);
+    };
     check("default device page isolates app and processing settings",v.mode.isVisible()&&v.period.isVisible()
         &&v.inputReceptionControl.isVisible()&&!v.oversampling.isVisible()&&!v.stayInTray.isVisible()&&!v.reserve.isVisible());
     check("minimum device controls have separate hit targets",noOverlap());
     check("minimum device render",v.screenshot(evidence.getChildFile("settings-devices-1040.png")).isEmpty());
+    {
+        const bool shown=v.isVisible();
+        v.showSoundSettings(false); v.setVisible(true);
+        v.setListeningFace(ListeningFace::compact);
+        const auto hit=[&](juce::Component& control) {
+            auto* target=v.getComponentAt(control.getBounds().getCentre());
+            return control.isVisible() && v.getLocalBounds().contains(control.getBounds())
+                && target && (&control==target || control.isParentOf(target));
+        };
+        const bool cold=hit(v.frontDevice)&&v.frontDevice.isEnabled()&&!v.output.isVisible()
+            && v.frontDevice.getButtonText()=="Listening DAC";
+        v.settingsSection=SettingsSection::application;
+        v.frontDevice.onClick();
+        v.frontDevice.onClick();
+        dragPage("daily device controls move once without cycling hidden pages");
+        bool fits=true;
+        for (auto size : {juce::Point<int>(1040,720),{1170,750},{1380,780},{1792,928},{2056,1024},{1040,720}})
+        {
+            v.setSize(size.x,size.y); v.updateControls();
+            fits &= v.dailySettings() && hit(v.output) && hit(v.settingsDevices) && hit(v.mode)
+                && hit(v.rate) && hit(v.period) && hit(v.workspaceSystem) && hit(v.workspaceMixer)
+                && hit(v.sampleFormat) && hit(v.bufferDetails) && !v.inputReceptionControl.isVisible()
+                && !v.inputRateControl.isVisible() && !v.reserve.isVisible() && !v.prefill.isVisible()
+                && !v.listeningSetup.isVisible() && v.mode.getHeight()>=48
+                && !v.frontDevice.isVisible() && !v.signalButton.isVisible() && !v.workspaceNodes.isVisible()
+                && !v.soundSettings.isVisible() && v.output.getSelectedId()==2 && noOverlap();
+        }
+        check("configured device name goes straight to the guarded output selector and format at all five sizes",
+            cold && fits && isolated() && v.screenshot(evidence.getChildFile("daily-device-1040.png")).isEmpty());
+        bool navFirst=true;
+        for(auto size : {juce::Point<int>(844,620),{925,655},{1040,720},{1408,833},{2056,1024},{1040,720}})
+        {
+            v.setSize(size.x,size.y);
+            v.updateControls();
+            const auto devices=v.settingsDevices.getBounds(), processing=v.settingsProcessing.getBounds(),
+                       application=v.settingsApplication.getBounds(), power=v.start.getBounds();
+            for (auto* key : {&v.settingsProcessing,&v.settingsApplication,&v.settingsDevices})
+            {
+                key->onClick();
+                auto& first = key==&v.settingsDevices ? static_cast<juce::Component&>(v.output)
+                    : key==&v.settingsProcessing ? static_cast<juce::Component&>(v.oversampling)
+                    : static_cast<juce::Component&>(v.stayInTray);
+                navFirst &= noOverlap() && hit(*key) && hit(first)
+                    && devices == v.settingsDevices.getBounds() && processing == v.settingsProcessing.getBounds()
+                    && application == v.settingsApplication.getBounds() && power == v.start.getBounds()
+                    && devices.getBottom() + 8 < first.getY() && devices.getY() > v.workspaceMixer.getBottom();
+                if (v.inputActions.isVisible() && key!=&v.settingsDevices)
+                    navFirst &= v.inputActions.getY() > first.getBottom() && hit(v.inputActions);
+            }
+        }
+        check("fixed settings tabs precede the selected controls and keep the transport anchored at narrow and wide sizes",
+            navFirst && isolated());
+        const auto more=v.bufferDetails.getBounds();
+        v.bufferDetails.onClick();
+        const bool expanded=more==v.bufferDetails.getBounds()&&hit(v.inputReceptionControl)&&hit(v.listeningSetup)
+            && hit(v.inputRateControl)&&hit(v.reserve)&&hit(v.prefill)&&hit(v.output)&&noOverlap()
+            && v.screenshot(evidence.getChildFile("daily-device-details.png")).isEmpty();
+        v.bufferDetails.onClick();
+        check("input and buffer details toggle in place while the four output controls retain their values",
+            expanded&&more==v.bufferDetails.getBounds()&&!v.inputReceptionControl.isVisible()
+            &&!v.reserve.isVisible()&&hit(v.mode)&&hit(v.output)&&isolated()&&noOverlap());
+        v.output.addComponentListener(&stableVisibility);
+        v.updateControls();v.updateControls();
+        v.output.removeComponentListener(&stableVisibility);
+        check("settings polling does not replace the playback selector or issue any audio query",
+              stableVisibility.changes==0 && hit(v.output) && isolated());
+        v.settingsProcessing.onClick();
+        const bool clean=hit(v.oversampling)&&!v.output.isVisible()&&noOverlap()&&isolated();
+        v.settingsDevices.onClick();
+        const bool back=hit(v.output)&&v.output.getSelectedId()==2;
+        v.workspaceSystem.onClick();
+        check("the selector leaves with its tab and returns home without applying preferences",
+            clean && back && v.simpleListening() && hit(v.frontDevice) && !v.output.isVisible() && isolated());
+        v.setVisible(shown);v.setListeningFace(ListeningFace::instrument);v.showSoundSettings(true);
+    }
     v.bufferDetails.onClick();
     check("buffer disclosure reveals existing exact controls without applying values",v.reserve.isVisible()&&v.prefill.isVisible()&&isolated()&&noOverlap());
     check("expanded buffer render",v.screenshot(evidence.getChildFile("settings-buffer-1040.png")).isEmpty());
     v.settingsProcessing.onClick();
     check("one click reaches processing with format context and no preferences",v.oversampling.isVisible()&&v.srcPlanReadout.isVisible()
         &&v.srcPlanHelp.isVisible()&&!v.mode.isVisible()&&!v.period.isVisible()&&!v.stayInTray.isVisible()&&isolated());
+    dragPage("processing controls move once without cycling hidden pages");
     check("minimum processing controls have separate hit targets",noOverlap());
     check("minimum processing render",v.screenshot(evidence.getChildFile("settings-processing-1040.png")).isEmpty());
     v.settingsApplication.onClick();
     check("application preferences are separate and directly reachable",v.stayInTray.isVisible()&&v.globalMuteOption.isVisible()
         &&v.globalMuteChordChoice.isVisible()&&v.appearanceButton.isVisible()&&!v.oversampling.isVisible()&&!v.inputReceptionControl.isVisible()&&isolated());
+    dragPage("preferences move once without cycling hidden pages");
     check("minimum application controls have separate hit targets",noOverlap());
     check("minimum application render",v.screenshot(evidence.getChildFile("settings-application-1040.png")).isEmpty());
     v.showSoundSettings(false); check("settings controls never leak into the listening cabinet",!v.settingsDevices.isVisible()&&!v.bufferDetails.isVisible()&&!v.stayInTray.isVisible());
@@ -95,6 +250,19 @@ juce::var SystemControlView::settingsUsabilityChecks(const juce::File& evidence)
         auto state=v.inputActionPresentation();state.testing=true;v.layoutInputActions(state);v.layoutSettingsControls();
         stop&=v.inputTestButton.isVisible()&&v.inputTestButton.isEnabled()&&!v.inputTestButton.getBounds().intersects(b->getBounds());
     }
+    v.setSize(844,620);
+    for(auto* b:{&v.settingsDevices,&v.settingsProcessing,&v.settingsApplication})
+    {
+        b->onClick();
+        auto state=v.inputActionPresentation();
+        state.testing=state.auxiliary=state.held=state.setup=state.urgent=state.fallback=true;
+        v.layoutInputActions(state);
+        for (auto* key : std::initializer_list<juce::Component*>{&v.inputActions,&v.systemConnect,&v.inputPairPlayback,&v.soundRecovery})
+            stop &= key->isVisible() && key->getRight() < v.inputTestButton.getX()
+                && key->getY() == v.inputTestButton.getY() && key->getWidth() >= 112;
+        stop &= v.inputTestButton.isVisible() && v.inputTestButton.isEnabled() && noOverlap();
+    }
+    v.setSize(1040,720);
     check("real derived pending recovery stays outside every section",recovery);
     check("synthetic active Stop presentation survives section layout",stop);
     v.pendingDefaultRecovery={};v.bufferDetailsOpen=false;

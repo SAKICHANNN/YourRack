@@ -20,6 +20,10 @@ namespace
 constexpr std::size_t hop = 2048, fftSize = 4096, ringSize = 16384;
 using Complex = std::complex<double>;
 using Spectrum = std::array<Complex, fftSize>;
+// Both inputs and the impulse are real. Store DC through Nyquist once per
+// channel and reconstruct the negative bins only at the inverse transform.
+// Keeping the two histories separate preserves exact silent-channel isolation.
+constexpr std::size_t storedBins = fftSize / 2 + 1;
 struct Fft
 {
     std::array<std::size_t, fftSize> reversed{};
@@ -102,27 +106,35 @@ struct ScheduledStereoFir::State
         {
             const auto p = *partition;
             const auto past = jobNewest >= p ? jobNewest - p : partitions - (p - jobNewest);
-            const auto* kernel = data.tail.data() + std::size_t(partition - begin) * fftSize;
-            for (std::size_t channel = 0; channel < 2; ++channel)
-            {
-                const auto* source = history[channel].data() + past * fftSize;
-                auto* sum = data.work[channel].data();
+            const auto* kernel = data.tail.data() + std::size_t(partition - begin) * storedBins;
+            const auto* left = history[0].data() + past * storedBins;
+            const auto* right = history[1].data() + past * storedBins;
 #if defined(AURA_SCHEDULED_SSE2)
-                const auto* k = reinterpret_cast<const double*>(kernel);
-                const auto* x = reinterpret_cast<const double*>(source);
-                auto* y = reinterpret_cast<double*>(sum);
-                for (std::size_t bin = 0; bin < fftSize * 2; bin += 2)
+            const auto* k = reinterpret_cast<const double*>(kernel);
+            const auto* l = reinterpret_cast<const double*>(left);
+            const auto* r = reinterpret_cast<const double*>(right);
+            auto* yl = reinterpret_cast<double*>(data.work[0].data());
+            auto* yr = reinterpret_cast<double*>(data.work[1].data());
+            for (std::size_t bin = 0; bin < storedBins * 2; bin += 2)
+            {
+                const auto a = _mm_loadu_pd(k + bin);
+                const auto re = _mm_unpacklo_pd(a, a);
+                const auto im = _mm_unpackhi_pd(a, a);
+                const auto multiply = [re, im](__m128d b) noexcept
                 {
-                    const auto a = _mm_loadu_pd(k + bin), b = _mm_loadu_pd(x + bin);
-                    const auto re = _mm_mul_pd(_mm_unpacklo_pd(a, a), b);
-                    const auto im = _mm_mul_pd(_mm_unpackhi_pd(a, a), _mm_shuffle_pd(b, b, 1));
-                    const auto product = _mm_add_pd(re, _mm_xor_pd(im, _mm_set_pd(0.0, -0.0)));
-                    _mm_storeu_pd(y + bin, _mm_add_pd(_mm_loadu_pd(y + bin), product));
-                }
-#else
-                for (std::size_t bin = 0; bin < fftSize; ++bin) sum[bin] += kernel[bin] * source[bin];
-#endif
+                    const auto cross = _mm_mul_pd(im, _mm_shuffle_pd(b, b, 1));
+                    return _mm_add_pd(_mm_mul_pd(re, b), _mm_xor_pd(cross, _mm_set_pd(0.0, -0.0)));
+                };
+                _mm_storeu_pd(yl + bin, _mm_add_pd(_mm_loadu_pd(yl + bin), multiply(_mm_loadu_pd(l + bin))));
+                _mm_storeu_pd(yr + bin, _mm_add_pd(_mm_loadu_pd(yr + bin), multiply(_mm_loadu_pd(r + bin))));
             }
+#else
+            for (std::size_t bin = 0; bin < storedBins; ++bin)
+            {
+                data.work[0][bin] += kernel[bin] * left[bin];
+                data.work[1][bin] += kernel[bin] * right[bin];
+            }
+#endif
         }
     }
     void servicePhase() noexcept
@@ -138,7 +150,7 @@ struct ScheduledStereoFir::State
                 fftWork[channel].fill({});
                 for (std::size_t i = 0; i < hop; ++i) fftWork[channel][i] = Complex{double(input[channel][i]), 0};
                 fft.transform(fftWork[channel], false);
-                std::copy(fftWork[channel].begin(), fftWork[channel].end(), history[channel].data() + historyWrite * fftSize);
+                std::copy_n(fftWork[channel].begin(), storedBins, history[channel].data() + historyWrite * storedBins);
             }
             if (++historyWrite == partitions) historyWrite = 0;
             jobBanks = {active, candidate};
@@ -147,7 +159,7 @@ struct ScheduledStereoFir::State
             for (auto* bank : jobBanks) if (bank)
             {
                 if (!bank->data->tail.empty())
-                    for (auto& channel : bank->data->work) channel.fill({});
+                    for (auto& channel : bank->data->work) std::fill_n(channel.begin(), storedBins, Complex{});
                 if (bank == candidate && bank->data->tailValidAt == std::numeric_limits<std::uint64_t>::max())
                     bank->data->tailValidAt = counter + headSamples + latencySamples;
             }
@@ -161,7 +173,13 @@ struct ScheduledStereoFir::State
         else if (phase == 5 || phase == 6)
         {
             if (auto* bank = jobBanks[phase - 5]; bank && !bank->data->tail.empty())
-                for (auto& channel : bank->data->work) fft.transform(channel, true);
+                for (auto& channel : bank->data->work)
+                {
+                    // DC and Nyquist have no distinct conjugate partners.
+                    for (std::size_t bin = 1; bin < fftSize / 2; ++bin)
+                        channel[fftSize - bin] = std::conj(channel[bin]);
+                    fft.transform(channel, true);
+                }
         }
         else
         {
@@ -203,7 +221,7 @@ bool ScheduledStereoFir::prepareBank(const std::vector<float>& impulse, Bank& ba
         }
         if (!data->tailPartitions.empty())
         {
-            data->tail.resize(data->tailPartitions.size() * fftSize);
+            data->tail.resize(data->tailPartitions.size() * storedBins);
             const auto fft = std::make_unique<Fft>();
             for (std::size_t index = 0; index < data->tailPartitions.size(); ++index)
             {
@@ -211,7 +229,7 @@ bool ScheduledStereoFir::prepareBank(const std::vector<float>& impulse, Bank& ba
                 const auto first = headSamples + data->tailPartitions[index] * hop;
                 for (std::size_t i = 0; i < std::min(hop, impulse.size() - first); ++i) spectrum[i] = {double(impulse[first + i]), 0};
                 fft->transform(spectrum, false);
-                std::copy(spectrum.begin(), spectrum.end(), data->tail.data() + index * fftSize);
+                std::copy_n(spectrum.begin(), storedBins, data->tail.data() + index * storedBins);
             }
         }
         data->length = impulse.size(); data->reset(); bank.data = std::move(data); return true;
@@ -226,7 +244,7 @@ bool ScheduledStereoFir::prepare(const std::vector<float>& impulse)
         auto next = std::make_unique<State>();
         if (!prepareBank(impulse, next->owned)) return false;
         next->length = impulse.size(); next->partitions = (impulse.size() - headSamples + hop - 1) / hop;
-        for (auto& channel : next->history) channel.resize(next->partitions * fftSize);
+        for (auto& channel : next->history) channel.resize(next->partitions * storedBins);
         next->owned.data->used = true; next->active = &next->owned;
         state = std::move(next); return true;
     }

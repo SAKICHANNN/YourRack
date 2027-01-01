@@ -11,6 +11,7 @@
 #include "transport/InputTestSignal.h"
 #include "HifiLookAndFeel.h"
 #include "PopupComboBox.h"
+#include "EditorFaceCache.h"
 
 namespace aura
 {
@@ -121,11 +122,16 @@ public:
     {
     public:
         using BoundButton::BoundButton;
+        bool matchesPair(const juce::String& playback, const juce::String& receiver, const juce::String& output,
+                         uint64_t revision, bool checked = false) const
+        {
+            return playback == boundPlayback && receiver == boundReceiver && output == boundOutput
+                && revision == boundRevision && checked == boundChecked;
+        }
         void bindPair(const juce::String& playback, const juce::String& receiver, const juce::String& output,
                       uint64_t revision = 0, bool checked = false)
         {
-            if (playback == boundPlayback && receiver == boundReceiver && output == boundOutput
-                && revision == boundRevision && checked == boundChecked) return;
+            if (matchesPair(playback, receiver, output, revision, checked)) return;
             boundPlayback = playback;
             boundReceiver = receiver;
             boundOutput = output;
@@ -220,6 +226,121 @@ public:
         juce::String target;
         int outputMode = 0;
         bool stopping = false;
+    };
+    // One policy value in both presentations. The simple panel puts both
+    // destinations in sight, with the same explicit choice as the full menu.
+    class StopDestination final : public juce::Component
+    {
+    public:
+        class Key final : public juce::TextButton
+        {
+        public:
+            explicit Key(const char* hint) : consequence(u(hint)) {}
+            const juce::String consequence;
+            void paintButton(juce::Graphics& g, bool over, bool down) override
+            {
+                const bool selected = getToggleState();
+                const auto pose = hifi::controlPose(*this, over, down, selected ? 1.f : 0.f);
+                const auto r = getLocalBounds().toFloat().reduced(1.f)
+                    .withTrimmedTop(1.5f * juce::jmax(pose.position, pose.press));
+                const auto light = juce::Colour(0xff464b4c).interpolatedWith(juce::Colour(0xff77583e), pose.position)
+                    .brighter(.12f * pose.light);
+                const auto dark = juce::Colour(0xff25292b).interpolatedWith(juce::Colour(0xff3e3026), pose.position);
+                g.setGradientFill(juce::ColourGradient(light, r.getTopLeft(), dark, r.getBottomLeft(), false));
+                g.fillRoundedRectangle(r, 3.f);
+                g.setColour(hasKeyboardFocus(false) ? hifi::ink : selected ? hifi::copper : juce::Colour(0xff55595b));
+                g.drawRoundedRectangle(r.reduced(.55f), 3.f, hasKeyboardFocus(false) ? 1.7f : .8f);
+                const auto legend = selected ? juce::Colour(0xffffe2b3) : juce::Colour(0xffd4d6d3);
+                // The tick follows the committed choice even while the metal key is settling.
+                const float cx = r.getX() + 15.f, cy = r.getCentreY();
+                const auto lamp = juce::Rectangle<float>(14.f, 14.f).withCentre({cx, cy});
+                g.setColour(juce::Colours::black.withAlpha(.64f)); g.fillEllipse(lamp);
+                g.setColour(legend.withAlpha(selected ? .94f : .48f)); g.drawEllipse(lamp, 1.f);
+                if (selected)
+                {
+                    g.drawLine(cx - 3.6f, cy, cx - 1.f, cy + 2.6f, 1.8f);
+                    g.drawLine(cx - 1.6f, cy + 2.6f, cx + 3.8f, cy - 3.f, 1.8f);
+                }
+                const auto text = r.toNearestInt().withTrimmedLeft(24).withTrimmedRight(5);
+                const auto ink = legend.withMultipliedAlpha(isEnabled() ? 1.f : .58f);
+                hifi::screenText(g, getButtonText(), text.withBottom(text.getCentreY() + 2), 16.f,
+                                 ink, juce::Justification::centred);
+                hifi::screenText(g, consequence, text.withTop(text.getCentreY() - 1), 13.f,
+                                 ink.withMultipliedAlpha(.84f), juce::Justification::centred);
+            }
+        };
+        StopDestination()
+        {
+            menu.setComponentID("wiring-stop-playback-policy");
+            menu.setTitle(u("停止处理后的 Windows 播放去向"));
+            menu.setWantsKeyboardFocus(true);
+            menu.setTooltip(u("仅在接通 Windows 时生效。恢复原设备会绕过主音量。保留虚拟设备时，停止后可能无声。"));
+            addAndMakeVisible(menu);
+            const auto bind = [this](Key& key, int id, const char* name, const char* label, const char* detail)
+            {
+                const auto caption = u(label);
+                menu.addItem(u("停止后") + caption, id);
+                addChildComponent(key);
+                key.setComponentID(name);
+                key.setButtonText(caption);
+                key.setTitle(u("停止后") + caption);
+                key.setTooltip(u(detail));
+                key.setDescription(key.getTooltip());
+                key.setMouseCursor(juce::MouseCursor::PointingHandCursor);
+                key.setWantsKeyboardFocus(true);
+                key.setClickingTogglesState(true);
+                key.setRadioGroupId(1, juce::dontSendNotification);
+                key.onClick = [this, &key, id]
+                {
+                    if (!key.getToggleState()) return;
+                    if (!key.isVisible() || !isVisible() || !key.isEnabled()) { sync(); return; }
+                    setSelectedId(id, juce::sendNotificationSync);
+                };
+            };
+            bind(restore, 1, "wiring-stop-restore", "恢复原设备", "停止后恢复原来的 Windows 输出，绕过主音量，可能更响。");
+            bind(keep, 2, "wiring-stop-keep", "保留虚拟设备", "停止后 Windows 继续使用虚拟设备，可能无声。可手动恢复原输出。");
+            menu.onChange = [this] { sync(); if (onChange) onChange(); };
+        }
+        void setInline(bool show)
+        {
+            if (restore.isVisible() == show) return;
+            menu.setVisible(!show);
+            restore.setVisible(show);
+            keep.setVisible(show);
+            resized();
+            repaint();
+        }
+        void resized() override
+        {
+            menu.setBounds(getLocalBounds());
+            auto bay = getLocalBounds().withTrimmedLeft(62).reduced(3);
+            restore.setBounds(bay.removeFromLeft(bay.getWidth() / 2));
+            keep.setBounds(bay);
+        }
+        void paint(juce::Graphics& g) override
+        {
+            if (menu.isVisible()) return;
+            auto area = getLocalBounds();
+            hifi::label(g, u("停止后"), area.removeFromLeft(62), 15.f, juce::Colour(0xff303630));
+            hifi::inset(g, area);
+        }
+        void setSelectedId(int id, juce::NotificationType notify)
+        {
+            menu.setSelectedId(id, notify);
+            if (notify == juce::dontSendNotification) sync();
+        }
+        int getSelectedId() const { return menu.getSelectedId(); }
+        juce::String getText() const { return menu.getText(); }
+        std::function<void()> onChange;
+        Key restore {"音量可能更大"}, keep {"可能无声"};
+        juce::ComboBox menu;
+
+    private:
+        void sync()
+        {
+            restore.setToggleState(getSelectedId() == 1, juce::dontSendNotification);
+            keep.setToggleState(getSelectedId() == 2, juce::dontSendNotification);
+        }
     };
     class StatusDisplay final : public juce::Label
     {
@@ -429,6 +550,14 @@ public:
     {
         setComponentID("system-wiring-panel"); setWantsKeyboardFocus(true);
         addAndMakeVisible(input); input.setWantsKeyboardFocus(true);
+        addChildComponent(connectionEntry);
+        connectionEntry.setComponentID("wiring-auto-entry");
+        connectionEntry.setTitle(u("Windows 声音入口"));
+        connectionEntry.setColour(juce::Label::textColourId, juce::Colour(0xff39413e));
+        connectionEntry.setJustificationType(juce::Justification::centredLeft);
+        connectionEntry.setBorderSize(juce::BorderSize<int>(0));
+        connectionEntry.setMinimumHorizontalScale(.92f);
+        connectionEntry.setFont(juce::Font(juce::FontOptions(16.f)).boldened());
         for (auto* combo : {&physical, &playback, &outputMode})
         { addAndMakeVisible(combo); combo->setWantsKeyboardFocus(true); }
         input.setComponentID("wiring-input"); physical.setComponentID("wiring-output");
@@ -496,6 +625,11 @@ public:
         playerOnly.setMouseCursor(juce::MouseCursor::PointingHandCursor);
         playerOnly.onStateChange = [this] { refreshStatus(); };
         connectAndListen.onStateChange = listen.onStateChange = playerOnly.onStateChange;
+        addChildComponent(previewCable);
+        previewCable.setComponentID("wiring-preview-cable");
+        previewCable.setWantsKeyboardFocus(true);
+        previewCable.setTitle(previewCable.getButtonText());
+        previewCable.setTooltip(u("预览 VB-CABLE 到当前输出的接线，不会启动监听或切换 Windows 默认输出。"));
         addChildComponent(selectOnly);
         selectOnly.setComponentID("wiring-select-only");
         selectOnly.setWantsKeyboardFocus(true);
@@ -509,12 +643,7 @@ public:
         connectAndListen.setTitle(connectAndListen.getButtonText());
         connectAndListen.setWantsKeyboardFocus(true);
         addChildComponent(stopPlaybackPolicy);
-        stopPlaybackPolicy.setComponentID("wiring-stop-playback-policy");
-        stopPlaybackPolicy.setTitle(u("停止处理后的 Windows 播放去向"));
-        stopPlaybackPolicy.setWantsKeyboardFocus(true);
-        stopPlaybackPolicy.addItem(u("Windows · 停止后恢复原输出"), 1);
-        stopPlaybackPolicy.addItem(u("Windows · 停止后保留入口"), 2);
-        stopPlaybackPolicy.setTooltip(u("仅在接通 Windows 时生效。恢复原输出会绕过机架音量。保留虚拟入口时，停止处理后可能无声，直到再次启动处理或手动恢复直出。"));
+        stopPlaybackPolicy.setComponentID("wiring-stop-destination");
         addChildComponent(windowsPlayback);
         windowsPlayback.setComponentID("wiring-windows-playback");
         windowsPlayback.setWantsKeyboardFocus(true);
@@ -594,6 +723,43 @@ public:
     { return physical.getSelectedId() == projectedOutput && outputMode.getSelectedId() == projectedMode; }
     bool showsConnectionPreview() const noexcept { return showsListenPreview() && connectionPreview; }
     bool usesInlineRoute() const noexcept { return showsListenPreview() && getWidth() >= 640 && getHeight() >= 230; }
+    // Presentation only. Keep the selected endpoints, stop behaviour, level
+    // warning and the original guarded confirmation button together.
+    bool canFoldConnection() const noexcept
+    {
+        return reviewAvailable && usesInlineRoute() && showsConnectionPreview() && getWidth() >= selectorWidth
+            && getHeight() >= 276 && routeEntryName.isNotEmpty() && !inputVolumeAlert.isVisible()
+            && !playback.isVisible() && connectAndListen.isVisible()
+            && !repair.isVisible() && !cancelPreparation.isVisible() && !windowsPlayback.isVisible()
+            && !prepare.isVisible() && !findInput.isVisible() && !useCurrentOutput.isVisible();
+    }
+    bool foldedConnection() const noexcept { return !fullConnection && canFoldConnection(); }
+    void setConnectionMuted(bool muted)
+    {
+        connectionMuted = muted;
+        updateConnectionLabel();
+    }
+    void updateConnectionLabel()
+    {
+        const auto caption = foldedConnection() ? u(connectionMuted ? "静音连接" : "连接系统声音")
+            : u(connectionMuted ? "静音接通 Windows" : "接通 Windows 并监听");
+        if (connectAndListen.getButtonText() != caption)
+        {
+            connectAndListen.setButtonText(caption);
+            connectAndListen.setTitle(caption);
+            if (foldedConnection())
+                connectAndListen.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff764d2d));
+            else
+                connectAndListen.removeColour(juce::TextButton::buttonColourId);
+        }
+    }
+    void setConnectionReview(bool available, bool full)
+    {
+        if (reviewAvailable == available && fullConnection == full) return;
+        reviewAvailable = available;
+        fullConnection = full;
+        resized(); repaint();
+    }
     // Resolve this after the owner has projected all actions. Reuse the geometry
     // only; the selected endpoints still use the normal connection checks.
     void setSelectedConnectionLayout(bool eligible)
@@ -611,14 +777,18 @@ public:
     bool usesSelectorRow() const noexcept
     {
         return !formatsExpanded && !listenPreview && getWidth() >= selectorWidth
-            && getHeight() >= (selectedConnectionLayout ? connectionHeight : 300);
+            && getHeight() >= connectionHeight;
     }
     bool usesSelectedConnectionLayout() const noexcept { return selectedConnectionLayout && usesSelectorRow(); }
-    int faceHeight(int width) const noexcept
+    int faceHeight(int width, int roomAboveMonitor = 332) const noexcept
     {
         if (formatsExpanded) return 540;
-        if (showsListenPreview() || (selectedConnectionLayout && width >= selectorWidth)) return connectionHeight;
-        return width >= selectorWidth ? 332 : 438;
+        // While the installed input scan is running, reserve the same
+        // plate and monitor positions as the verified connection preview.
+        if (showsListenPreview() || ((selectedConnectionLayout || !hasSelectedEndpoint) && width >= selectorWidth))
+            return connectionHeight;
+        // Widening a short desk must never make the volume controls vanish.
+        return width >= selectorWidth ? juce::jlimit(connectionHeight, 332, roomAboveMonitor) : 438;
     }
     std::array<juce::Rectangle<int>, 3> outputFormatControlBounds() const
     {
@@ -630,7 +800,7 @@ public:
     }
 
     enum class FirstRoute { detailed, chooseInput, chooseOutput, queryingOutput, ready, connect, player, checking };
-    // A menu choice is only a preview. Never persist it as a bound receiver.
+    // Menu choices and recommendations are previews. Never persist them as bound receivers.
     struct InputPreview { juce::String playback, receiver, originalOutput; };
     std::optional<InputPreview> previewInput;
     struct StatusText { juce::String caption, tooltip; };
@@ -638,6 +808,13 @@ public:
     {
         standardStatus = text;
         refreshStatus();
+    }
+    void offerCablePreview(bool show)
+    {
+        if (offerPreview == show) return;
+        offerPreview = show;
+        resized();
+        repaint();
     }
     void setPlayerOption(bool available, const StatusText& text)
     {
@@ -702,18 +879,22 @@ public:
         const bool needsOutput = route == FirstRoute::chooseOutput;
         const bool queryingOutput = route == FirstRoute::queryingOutput;
         const bool preview = route != FirstRoute::detailed;
-        juce::String catalog;
-        for (const auto& endpoint : endpoints)
-            catalog += juce::String(endpoint.id.c_str()) + "\n" + juce::String(endpoint.name.c_str())
-                + juce::String(int(endpoint.flow)) + (endpoint.hardwareBacked ? "/hardware\n" : "\n");
-        catalog += juce::String(inputId) + ":" + juce::String(outputId) + "\n" + currentDefault + "\n" + playbackId;
-        catalog += "\n" + knownVirtualOutputs.joinIntoString("\n") + "\n/receiver-returns/\n" + receiverReturns.joinIntoString("\n");
-        catalog += "\n/input-only/\n" + silentSinkIds.joinIntoString("\n");
-        catalog += "\n/windows-roles/\n" + splitWindowsDefaults[0] + "\n" + splitWindowsDefaults[1];
-        const bool catalogChanged = catalog != catalogKey;
+        // This projection is polled while a popup choice may still be in
+        // flight. Compare its actual inputs, without building a UTF-8 copy
+        // of every Windows device name and id for each unchanged frame.
+        const bool catalogChanged = catalog.input != inputId || catalog.output != outputId
+            || catalog.current != currentDefault || catalog.playback != playbackId
+            || catalog.virtuals != knownVirtualOutputs || catalog.returns != receiverReturns
+            || catalog.silentSinks != silentSinkIds || catalog.roles != splitWindowsDefaults
+            || !std::equal(endpoints.begin(), endpoints.end(), catalog.devices.begin(), catalog.devices.end(),
+                [](const AudioEndpoint& a, const AudioEndpoint& b)
+                {
+                    return a.flow == b.flow && a.hardwareBacked == b.hardwareBacked && a.id == b.id && a.name == b.name;
+                });
         if (catalogChanged)
         {
-            catalogKey = catalog;
+            catalog = {endpoints, inputId, outputId, currentDefault, playbackId,
+                       knownVirtualOutputs, receiverReturns, silentSinkIds, splitWindowsDefaults};
             for (auto& item : endpointItems) item.active = false;
             input.setPlaybackCaption(0, {});
             input.clear(juce::dontSendNotification); physical.clear(juce::dontSendNotification); playback.clear(juce::dontSendNotification);
@@ -914,6 +1095,11 @@ public:
             : u(previewWiring ? "Windows 播放端 · 待确认" : "Windows 播放端");
         routeReceiverName = name(source);
         routeEntryName = previewWiring ? ingressName : !source && !checkingPreview ? u("选择系统入口") : target;
+        if (connectionEntry.getText() != routeEntryName)
+        {
+            connectionEntry.setText(routeEntryName, juce::dontSendNotification);
+            connectionEntry.setTooltip(u("Windows 入口   ·   ") + routeEntryName + u("\n可在「更多连接选项」中更换入口"));
+        }
         routePlayback.setReadout(routeEntryCaption, target);
         routePlayback.setTooltip(target + u("\n选择配对的 Windows 播放端"));
         routeInput.setTooltip((captureInput ? target + u("  →  ") + name(source)
@@ -932,7 +1118,7 @@ public:
         connectionPreview = connection;
         listenPreview = preview;
         offerSelectionOnly = route == FirstRoute::connect;
-        selectOnly.setVisible(offerSelectionOnly && usesInlineRoute());
+        selectOnly.setVisible(!foldedConnection() && offerSelectionOnly && usesInlineRoute());
         const bool useInstalled = ingressName.isNotEmpty();
         // The input field already opens the complete, verified menu. Give a
         // separate button only to an action that the field cannot perform.
@@ -1081,13 +1267,25 @@ public:
             ? static_cast<juce::Component*>(&repair) : nextControl;
         if (listen.isVisible()) target = &listen;
         if (connectAndListen.isVisible()) target = &connectAndListen;
+        // If Windows would send silence, direct the next key to the mixer
+        // before offering to change the default playback device.
+        if (target == &connectAndListen && showsConnectionPreview()
+            && inputVolumeAlert.isVisible() && inputVolumeAlert.isEnabled()) target = &inputVolumeAlert;
+        if (previewCable.isVisible()) target = &previewCable;
         if (!active || !target || !target->isVisible() || !target->isEnabled()) target = nullptr;
         if (target == cueControl) return;
+        // The read-only Windows level can arrive a tick after the preview
+        // was focused. Move that focus off the default-device action only,
+        // leaving a user who has already moved to a different control alone.
+        const bool redirect = target == &inputVolumeAlert && cueControl == &connectAndListen
+            && connectAndListen.hasKeyboardFocus(false) && !inputVolumeAlert.isCurrentlyBlockedByAnotherModalComponent();
         const auto old = nextControlCueBounds();
         cueControl = target;
         if (!old.isEmpty()) repaint(old);
         const auto current = nextControlCueBounds();
         if (!current.isEmpty()) repaint(current);
+        if (usesSelectorRow()) repaint(selectorLampBounds());
+        if (redirect) focusNextControlAfterChoice();
     }
     void setReceptionView(const juce::String& caption, const juce::String& detail, bool editable, const juce::String& rateCaption)
     {
@@ -1107,8 +1305,19 @@ public:
         {
             speakerCheck.setBounds(physical.getRight() - 106, physical.getY() - 32, 106, 26);
         };
-        selectOnly.setVisible(offerSelectionOnly && usesInlineRoute());
-        const bool showPlayer = offerPlayer && getWidth() >= 690;
+        selectOnly.setVisible(!foldedConnection() && offerSelectionOnly && usesInlineRoute());
+        previewCable.setVisible(offerPreview && usesInlineRoute());
+        const bool brief = foldedConnection();
+        // Only an existing recommendation can enter this view. Keep the
+        // Windows end visible as a readout. Its actual selector stays in
+        // More Options, with the same ID and deferred selection callback.
+        input.setVisible(!brief);
+        connectionEntry.setVisible(brief);
+        stopPlaybackPolicy.setInline(brief);
+        updateConnectionLabel();
+        const bool showPlayer = !brief && offerPlayer && getWidth() >= 690;
+        choosePreset.setVisible(!brief);
+        formatSettings.setVisible(!brief && offerFormats());
         if (playerOnly.isVisible() != showPlayer)
         {
             playerOnly.setVisible(showPlayer);
@@ -1119,12 +1328,27 @@ public:
         {
             layoutRouteKeys(false);
             const int width = getWidth() - 2 * margin;
+            if (brief)
+            {
+                // Lead with the one device a listener actually hears. Keep
+                // the warning and the stop behaviour next to confirmation.
+                const int top = 53;
+                physical.setBounds(margin, top, width, 50);
+                placeSpeakerKey();
+                stopPlaybackPolicy.setBounds(physical.getRight() - 376, top + 60, 376, 60);
+                connectionEntry.setBounds(margin, stopPlaybackPolicy.getY() + 24,
+                    stopPlaybackPolicy.getX() - margin - 12, 30);
+                // A second press on the opening power key must never connect.
+                connectAndListen.setBounds(physical.getRight() - 232, getHeight() - 85, 232, 50);
+                status.setBounds(margin + 10, connectAndListen.getY() - 10, width - 272, 70);
+                return;
+            }
             const bool split = playback.isVisible();
             const int preset = juce::jlimit(120, 182, width / 5);
             const int devices = split ? 3 : 2;
             const int device = (width - preset - devices * gap) / devices;
             const bool selected = usesSelectedConnectionLayout();
-            const int top = usesInlineRoute() || selected ? getHeight() / 2 - 43 : 104;
+            const int top = usesInlineRoute() || selected || getHeight() == connectionHeight ? getHeight() / 2 - 43 : 104;
             if (split) playback.setBounds(margin, top, device, 42);
             input.setBounds(split ? playback.getRight() + gap : margin, top, device, 42);
             inputVolumeAlert.setBounds(input.getRight() - 148, top - 32, 148, 26);
@@ -1135,9 +1359,10 @@ public:
             if (usesSelectorRow() && !selected)
             {
                 outputMode.setBounds(formatSettings.getX() - 188, 10, 180, 30);
-                prepare.setBounds(margin, getHeight() - 64, 270, 40);
-                const int statusTop = input.getBottom() + 22;
-                status.setBounds(margin + 10, statusTop, width - 20, prepare.getY() - statusTop - 26);
+                const bool shortRow = getHeight() <= 300;
+                prepare.setBounds(margin, getHeight() - (shortRow ? 58 : 64), 270, 40);
+                const int statusTop = input.getBottom() + (shortRow ? 16 : 22);
+                status.setBounds(margin + 10, statusTop, width - 20, prepare.getY() - statusTop - (shortRow ? 18 : 26));
                 layoutActions();
                 const int shortcut = juce::jmin(214, device - 48);
                 findInput.setBounds(suggestedPairInActionRow ? prepare.getBounds()
@@ -1146,12 +1371,20 @@ public:
                 return;
             }
             stopPlaybackPolicy.setBounds(formatSettings.getX() - 250, 10, 240, 30);
-            if (selected) outputMode.setBounds(stopPlaybackPolicy.getX() - 188, 10, 180, 30);
+            if (selected)
+            {
+                const int end = stopPlaybackPolicy.getX() - 8;
+                const int start = juce::jmax(margin + 116, end - 180);
+                outputMode.setBounds(start, 10, end - start, 30);
+            }
             const int action = juce::jmin(226, width / 3);
             findInput.setBounds(getWidth() - margin - action, getHeight() - 90, action, 48);
             const int playerWidth = playerOnly.isVisible() ? juce::jlimit(128, 180, width / 5) : 0;
             playerOnly.setBounds(findInput.getX() - playerWidth - 12, findInput.getY(), playerWidth, findInput.getHeight());
-            status.setBounds(margin + 10, findInput.getY() - 5, width - action - 44
+            // Preview stays left of both start buttons, including after a rapid second click.
+            previewCable.setBounds(margin, findInput.getY(), action, findInput.getHeight());
+            status.setBounds(previewCable.isVisible() ? previewCable.getRight() + 34 : margin + 10,
+                             findInput.getY() - 5, width - action - 44
                 - (playerWidth > 0 ? playerWidth + 12 : 0), 58);
             prepare.setBounds(findInput.getBounds());
             connectAndListen.setBounds(prepare.getBounds());
@@ -1199,7 +1432,10 @@ public:
         useCurrentOutput.setBounds(right + juce::jmin(150, column / 2), shortcutTop, column - juce::jmin(150, column / 2), 32);
     }
 private:
-    static constexpr int selectorWidth = 844, connectionHeight = 292;
+    // A minimum 844-wide desk reserves 44 on either side. The remaining
+    // 756 still fits two 239-wide devices and a 133-wide preset, or a
+    // separate Windows playback endpoint when the pair is unconfirmed.
+    static constexpr int selectorWidth = 756, connectionHeight = 292;
     void layoutActions()
     {
         constexpr int margin = 44;
@@ -1220,28 +1456,31 @@ private:
 public:
     void paint(juce::Graphics& g) override
     {
-        const auto skin = hifi::currentSkin();
-        if (fascia.getWidth() != getWidth() * 2 || fascia.getHeight() != getHeight() * 2 || fasciaSkin != skin)
+        fascia.paint(g, getLocalBounds(), true, [this](juce::Graphics& surface)
         {
-            fasciaSkin = skin;
-            fascia = juce::Image(juce::Image::ARGB, getWidth() * 2, getHeight() * 2, true);
-            juce::Graphics surface(fascia); surface.addTransform(juce::AffineTransform::scale(2));
             hifi::machineShell(surface, getLocalBounds().reduced(2), hifi::MachineFinish::pewter, float(getHeight()));
-        }
-        g.drawImage(fascia, getLocalBounds().toFloat());
+        });
         const juce::Colour legend(0xff303630);
         const int x = physical.getX(), left = input.getX();
         if (usesInlineRoute() || usesSelectorRow())
         {
             const int first = playback.isVisible() ? playback.getX() : left;
             const int right = physical.getRight();
+            if (foldedConnection())
+            {
+                hifi::label(g, u("播放设备"), {x, physical.getY() - 35, 192, 30}, 20, legend);
+                hifi::label(g, u("Windows 声音入口"),
+                            {x, stopPlaybackPolicy.getY() + 3, connectionEntry.getWidth(), 21}, 14.f, legend);
+                hifi::lacquerGlass(g, status.getBounds().expanded(10, 4).toFloat());
+                return;
+            }
             hifi::label(g, u("系统接线"), {first, 14, 122, 30}, 20, legend);
             const auto rule = [&](int from, int to, int y)
             {
                 g.setColour(legend.withAlpha(.32f)); g.drawHorizontalLine(y, float(from), float(to));
                 g.setColour(juce::Colours::white.withAlpha(.5f)); g.drawHorizontalLine(y + 1, float(from), float(to));
             };
-            rule(first + 108, showsConnectionPreview() ? stopPlaybackPolicy.getX() - 12
+            rule(first + 108, showsConnectionPreview() && stopPlaybackPolicy.isVisible() ? stopPlaybackPolicy.getX() - 12
                 : outputMode.isVisible() ? outputMode.getX() - 12
                 : formatSettings.isVisible() ? formatSettings.getX() - 12 : right, 29);
             const auto caption = [&](const juce::Component& field, const char* text, int reserve = 0)
@@ -1250,7 +1489,9 @@ public:
                 ? findInput.getWidth() + 6 : inputVolumeAlert.isVisible() ? inputVolumeAlert.getWidth() + 6 : 0;
             if (playback.isVisible()) caption(playback, "Windows 播放端");
             caption(input, input.getWidth() - shortcut < 156 ? "输入"
-                : playback.isVisible() ? "输入 · 接收端" : showsConnectionPreview() ? "输入 · 待接通"
+                : playback.isVisible() ? "输入 · 接收端"
+                : showsConnectionPreview() && previewInput && connectAndListen.isVisible() ? "输入 · 接线预览"
+                : showsConnectionPreview() ? "输入 · 待接通"
                 : usesInlineRoute() ? "输入 · Windows 当前播放" : "输入 · 接收电脑声音", shortcut);
             caption(choosePreset, "声音预设");
             const int suggestion = speakerCheck.isVisible() ? speakerCheck.getWidth() + 6
@@ -1295,8 +1536,38 @@ public:
         hifi::lacquerGlass(g, status.getBounds().expanded(8, 4).toFloat());
         if (loopbackTarget.isVisible()) hifi::lacquerGlass(g, loopbackTarget.getBounds().toFloat());
     }
+private:
+    juce::Rectangle<int> selectorLampBounds() const noexcept
+    {
+        return status.getBounds().withHeight(6).translated(0, -2);
+    }
+    void paintSelectorLamp(juce::Graphics& g)
+    {
+        const auto strip = selectorLampBounds();
+        if (strip.isEmpty() || !g.clipRegionIntersects(strip)) return;
+        // Point to the choice described below. The real focus ring moves
+        // immediately. Only a thin glint travels, never an action key.
+        auto* field = cueControl == &useCurrentOutput ? &physical : cueControl;
+        const bool choosing = !playerHasCue() && (field == &input || field == &physical || field == &playback);
+        const auto target = choosing ? float(field->getBounds().getCentreX() - strip.getX()) / float(strip.getWidth()) : -1.f;
+        const auto pose = hifi::controlPose(*this, false, false, target, strip);
+        if (!choosing) return;
+        const auto x = strip.getX() + float(strip.getWidth()) * juce::jmin(pose.position, pose.trailing);
+        const auto span = float(strip.getWidth()) * std::abs(pose.position - pose.trailing);
+        juce::Graphics::ScopedSaveState clipped(g);
+        g.reduceClipRegion(strip);
+        const juce::Rectangle<float> light(x - 30.f, float(strip.getCentreY()) - 1.f, 60.f + span, 2.f);
+        g.setColour(hifi::copper.withAlpha(.22f));
+        g.fillRoundedRectangle(light.expanded(3.f, 1.5f), 2.5f);
+        g.setColour(hifi::copper.brighter(.4f));
+        g.fillRoundedRectangle(light, 1.f);
+        g.setColour(hifi::ink.withAlpha(.64f));
+        g.fillRect(light.reduced(1.f, .5f));
+    }
+public:
     void paintOverChildren(juce::Graphics& g) override
     {
+        if (usesSelectorRow()) paintSelectorLamp(g);
         const auto cue = nextControlCueBounds().toFloat().reduced(.5f);
         if (cue.isEmpty() || !g.clipRegionIntersects(cue.getSmallestIntegerContainer())) return;
         g.setColour(juce::Colour(playerHasCue() ? 0xff214c42 : 0xff5b3a22));
@@ -1311,6 +1582,8 @@ public:
     std::function<void(int)> onMode;
     std::function<void()> onPrepare, onFindInput, onChoosePreset, onReception, onReceptionRate, onFormatsChanged;
     InputDeviceSelector input;
+    juce::Label connectionEntry;
+    bool connectionMuted = false;
     InputVolumeAlert inputVolumeAlert;
     std::shared_ptr<PlaybackVolumeWatch> volumeWatch;
     juce::ComboBox physical, playback, outputMode;
@@ -1319,10 +1592,11 @@ public:
     juce::TextButton repair;
     ListenButton listen{u("开始监听")};
     ListenButton connectAndListen{u("接通 Windows 并监听")};
+    EndpointButton previewCable{u("预览推荐接线")};
     EndpointButton selectOnly{u("只选设备，暂不接通")};
     PlayerButton playerOnly{u("只接播放器")};
     juce::TextButton windowsPlayback{u("Windows 播放设置…")};
-    juce::ComboBox stopPlaybackPolicy;
+    StopDestination stopPlaybackPolicy;
     PrepareButton findInput{u("沿用 Windows 入口")};
     juce::TextButton useCurrentOutput;
     SpeakerButton speakerCheck;
@@ -1333,8 +1607,13 @@ public:
     RouteDisplay chain;
     ReceptionDisplay reception, receptionRate;
 private:
-    bool offerSelectionOnly = false;
+    bool offerSelectionOnly = false, offerPreview = false;
     bool selectedConnectionLayout = false;
+    bool reviewAvailable = false, fullConnection = false;
+    bool offerFormats() const noexcept
+    {
+        return showsListenPreview() ? connectionPreview || projectedOutput != 0 : (hasSelectedEndpoint || formatsExpanded);
+    }
     bool offerPlayer = false;
     bool previewPlayer = false;
     bool playerHasCue() const noexcept
@@ -1364,7 +1643,7 @@ private:
     void updateFormatPresentation(bool geometryChanged = true)
     {
         input.setPlaybackCaption(projectedInput, formatsExpanded ? juce::String() : pairedPlaybackName);
-        formatSettings.setVisible(showsListenPreview() ? connectionPreview || projectedOutput != 0 : (hasSelectedEndpoint || formatsExpanded));
+        formatSettings.setVisible(!foldedConnection() && offerFormats());
         formatSettings.setButtonText(u(foldPairedPlayback
             ? (formatsExpanded ? "收起接口设置  ▴" : "接口设置  ▾")
             : (formatsExpanded ? "收起格式设置  ▴" : "格式设置  ▾")));
@@ -1403,9 +1682,16 @@ private:
     // to another endpoint, and removed entries stop dispatching immediately.
     std::vector<EndpointItem> endpointItems;
     int nextItemId = 1;
-    juce::String catalogKey, preparationHelp, suggestedOutputId;
-    juce::Image fascia;
-    hifi::Skin fasciaSkin = hifi::currentSkin();
+    struct DeviceMenuInputs
+    {
+        std::vector<AudioEndpoint> devices;
+        int input = -1, output = -1;
+        juce::String current, playback;
+        juce::StringArray virtuals, returns, silentSinks;
+        std::array<juce::String, 2> roles;
+    } catalog;
+    juce::String preparationHelp, suggestedOutputId;
+    EditorFaceCache<bool> fascia;
     bool hasSelectedEndpoint = false;
     bool captureInput = false, formatsExpanded = false, modeNeedsChoice = false;
     bool foldPairedPlayback = false;

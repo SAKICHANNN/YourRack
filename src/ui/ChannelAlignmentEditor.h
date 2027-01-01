@@ -1,5 +1,7 @@
 #pragma once
 #include "PanelTooltip.h"
+#include "EditorFaceCache.h"
+#include "PanelSwitch.h"
 #include "audio/ChannelAlignmentProcessor.h"
 #include "HifiLookAndFeel.h"
 #include <array>
@@ -22,14 +24,20 @@ private:
     class Knob;
     void showProfileMenu();
     void chooseProfile(bool save);
-    void timerCallback() override { repaint(); }
+    class DelayTrack;
+    void timerCallback() override;
+    void paintPanel(juce::Graphics&);
+    juce::Rectangle<int> delayReading(int channel) const;
+    EditorFaceCache<bool> panel;
+    double displayedRate = 0;
     ChannelAlignmentProcessor& effect;
     hifi::LookAndFeel theme;
     PanelTooltip tooltips{this, 650};
     std::vector<std::unique_ptr<Knob>> knobs;
-    std::array<juce::ToggleButton, 2> invert;
+    std::array<std::unique_ptr<DelayTrack>, 2> timing;
+    std::array<hifi::PanelSwitch, 2> invert;
     std::array<std::unique_ptr<juce::ButtonParameterAttachment>, 2> invertAttachments;
-    juce::TextButton neutral{"NEUTRAL"};
+    juce::TextButton neutral{juce::String::fromUTF8("全部复位")};
     juce::TextButton profile{juce::String::fromUTF8("校准文件…")};
     std::unique_ptr<juce::FileChooser> profileChooser;
     juce::String profileNotice;

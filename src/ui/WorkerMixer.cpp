@@ -180,7 +180,7 @@ WorkerMixer::WorkerMixer(std::function<bool(control::Command)> send) : submit(st
     addAndMakeVisible(reference);
     addAndMakeVisible(editRouting); editRouting.setComponentID("cabinet-edit-routing"); editRouting.setWantsKeyboardFocus(true);
     editRouting.setButtonText(u("编辑机架"));
-    editRouting.setTooltip(u("编辑效果和接线。当前声音继续播放；保存后应用。"));
+    editRouting.setTooltip(u("编辑时继续播放当前机架，点「应用修改」后切换。"));
     const auto edit = [this](DraftAction action, const juce::String& starter = {})
     { if (!refreshing && editRouting.isEnabled() && onEditRouting) onEditRouting(action, starter); };
     editRouting.onClick = [edit] { edit(DraftAction::edit); };
@@ -191,16 +191,13 @@ WorkerMixer::WorkerMixer(std::function<bool(control::Command)> send) : submit(st
     cabinet.actions.searchInsertReady = [this] { return connected && signalTopologyReady && !refreshing && topologyMatches(); };
     cabinet.actions.searchInsert = [edit](const juce::String&, const juce::String& query) { edit(DraftAction::searchEffect, query); };
     cabinet.actions.rackDraftReady = [this] { return editRouting.isEnabled() && bool(onEditRouting); };
+    addChildComponent(firstModeBed);
     addChildComponent(listenFirst); addChildComponent(editFirst);
     listenFirst.setComponentID("starter-listen"); editFirst.setComponentID("starter-edit");
-    listenFirst.setConnectedEdges(juce::Button::ConnectedOnRight);
-    editFirst.setConnectedEdges(juce::Button::ConnectedOnLeft);
     for (auto* key : {&listenFirst, &editFirst})
     {
         key->setWantsKeyboardFocus(true);
         key->setMouseCursor(juce::MouseCursor::PointingHandCursor);
-        key->setBufferedToImage(true);
-        key->setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff776447));
     }
     listenFirst.setTooltip(u("点选常用效果后直接接入，边听边调。可撤销，切换时可能短暂静音。"));
     editFirst.setTooltip(u("先在草稿中调节，保留当前播放。点「应用并试听」后才接入。"));
@@ -211,6 +208,13 @@ WorkerMixer::WorkerMixer(std::function<bool(control::Command)> send) : submit(st
     };
     listenFirst.onClick = [chooseMode] { chooseMode(false); };
     editFirst.onClick = [chooseMode] { chooseMode(true); };
+    listenFirst.selectSide = editFirst.selectSide = [this](bool draft)
+    {
+        auto& key = draft ? editFirst : listenFirst;
+        if (!key.isShowing() || !key.isEnabled()) return;
+        key.grabKeyboardFocus();
+        if (!key.getToggleState()) key.onClick();
+    };
     cabinet.actions.addStarterEffect = [this, edit](const char* id, std::optional<MachineOpeningPointer>)
     {
         if (listenFirst.isVisible() && listenFirst.getToggleState())
@@ -454,13 +458,14 @@ void WorkerMixer::refreshCabinet()
             card.name = e.id == "OUTPUT" ? juce::String("OUTPUT") : e.displayName.isNotEmpty() ? e.displayName
                 : nativeName.isNotEmpty() ? nativeName : "CHANNEL " + juce::String(lane + 1);
             card.gainAvailable = true; card.gainDb = s.gainDb; card.peak = control::displayPeak(observed, s.peak, observed.meters.lanes[lane]); card.meterAvailable = actualMeters;
+            card.quietMaster = e.id == "OUTPUT" && quietMasterReset(wiring.presentation);
             card.panAvailable = e.lane >= 0; card.pan = s.pan; card.muteAvailable = true; card.mute = (s.flags & 1) != 0;
             card.soloAvailable = e.lane >= 0; card.solo = (s.flags & 2) != 0; card.controlPrefix = "lane-" + juce::String(lane);
             card.auditionAvailable = actual && !legacySolo && e.lane >= 0 && (outputLaneMask & (1u << uint32_t(e.lane)));
             card.audition = actual && (s.flags & control::channelAuditionFlag) != 0;
             card.finish = hifi::MachineFinish::champagne;
             const auto lamp = laneLamp(observed, lane, actual, outputLaneMask);
-            card.detail = u(lamp.full) + u(" · 最近处理块峰值，非声学测量");
+            card.detail = u(lamp.full);
             card.status = u(lamp.brief); card.statusTone = lamp.tone;
         }
         else
@@ -633,6 +638,37 @@ juce::var WorkerMixer::usabilityChecks(const juce::File& evidence)
             && !control::validateSnapshot(packet) && meters.signalTopologyReady && fx && input && channel && output);
         if (fx && input && channel && output)
         {
+            {
+                auto quiet = topology;
+                quiet.presentation = juce::JSON::parse(R"({"quietMasterReset":true})");
+                std::vector<control::Command> sent;
+                auto trial = std::make_unique<WorkerMixer>([&](control::Command command) { sent.push_back(command); return true; });
+                trial->setSize(1040, 760); trial->setTopology(quiet); trial->update(packet, true, 0, {});
+                const auto resetsTo = [&](const char* id, double expected)
+                {
+                    auto* card = trial->cabinet.card(id);
+                    return card && card->gain.isDoubleClickReturnEnabled() && card->gain.getDoubleClickReturnValue() == expected;
+                };
+                check("only the main output opts into quiet reset and binding it sends no commands",
+                    sent.empty() && resetsTo("OUTPUT", firstListeningGainDb) && resetsTo("INPUT", 0)
+                    && resetsTo("CHANNEL", 0) && resetsTo("FX", 0));
+                if (auto* master = trial->cabinet.card("OUTPUT"))
+                {
+                    auto& slider = static_cast<juce::Slider&>(master->gain);
+                    const auto point = slider.getLocalBounds().getCentre().toFloat();
+                    const auto now = juce::Time::getCurrentTime();
+                    slider.mouseDoubleClick(juce::MouseEvent(juce::Desktop::getInstance().getMainMouseSource(), point,
+                        juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier), 1, 0, 0, 0, 0, &slider, &slider, now, point, now, 2, false));
+                }
+                check("double-clicking the quiet output submits just one master command at the listening reference",
+                    sent.size() == 1 && sent[0].op == control::Op::gainDb && sent[0].lane == control::masterLane
+                    && sent[0].value == firstListeningGainDb);
+                auto invalid = topology;
+                invalid.presentation = juce::JSON::parse(R"({"quietMasterReset":18})");
+                trial->setTopology(invalid); trial->update(packet, true, 0, {});
+                check("reused output controls reject arbitrary preset reset levels",
+                    resetsTo("OUTPUT", 0) && output->gain.getDoubleClickReturnValue() == 0 && sent.size() == 1);
+            }
             {
                 int edits = 0; control::Command opened{};
                 WorkerMixer activation([&](control::Command command) { opened = command; ++edits; return true; });
@@ -1762,7 +1798,7 @@ void WorkerMixer::update(const control::Snapshot& state, bool available, size_t 
     if (signalTopologyReady) signalMeterRevision = std::max(signalMeterRevision, state.revision);
     editRouting.setTooltip(editStopped
         ? u("编辑已保存的声音组合；保存并返回后，下次启动时使用。不会启动声音或改变默认输出。")
-        : u("编辑效果和接线。当前声音继续播放；保存后应用。"));
+        : u("编辑时继续播放当前机架，点「应用修改」后切换。"));
     juce::String auditionName;
     bool selectedAudition = false;
     for (uint32_t lane = 0; lane < observed.laneCount; ++lane)
@@ -1811,6 +1847,8 @@ void WorkerMixer::update(const control::Snapshot& state, bool available, size_t 
     const auto duration = wiring.baseSampleRate > 0
         ? juce::String(double(state.latency) * 1000.0 / wiring.baseSampleRate, 2) + " ms" : juce::String();
     const auto frames = juce::String(state.latency) + u(" 输出基础帧");
+    shortStatus = u("效果延迟  ") + (state.latency == 0 ? juce::String("0 ms")
+        : duration.isNotEmpty() ? duration : juce::String(state.latency) + u(" 帧"));
     fullStatus = error.isNotEmpty() ? error : signalTopologyReady
         ? u("声路已确认") + (pending ? u(" · ") + juce::String(int(pending)) + u(" 项调整待确认") : juce::String())
             + u(" · 整链 DSP 报告延迟 ") + (duration.isNotEmpty() ? duration + " / " : juce::String()) + frames
@@ -1948,6 +1986,14 @@ juce::var WorkerMixer::embeddedToolChecks(const juce::File& evidence)
             && empty.cabinet.getComponentAt(add->getBounds().getCentre()) == add
             && empty.screenshot(evidence.getChildFile("live-empty-first-slot.png")).isEmpty());
         if (warmth) warmth->onClick();
+        check("a detached rack cannot act on a stale starter click",
+            warmth && !warmth->isShowing() && opened == 0 && sent.size() == sentBefore);
+        // The production gesture requires a visible, non-minimised peer.
+        // Exercise the real guard and the same mouse hit path used on the desk.
+        empty.addToDesktop(juce::ComponentPeer::windowIsTemporary);
+        check("a starter can be hit through the presented live rack", warmth && warmth->isShowing()
+            && empty.getComponentAt(empty.getLocalArea(warmth, warmth->getLocalBounds()).getCentre()) == warmth);
+        if (warmth) warmth->onClick();
         empty.update(initial,true,1,{});
         if (add) add->onClick();
         if (warmth) warmth->onClick();
@@ -1991,6 +2037,7 @@ juce::var WorkerMixer::embeddedToolChecks(const juce::File& evidence)
         }
         check("unlisted effects never enter through the one-click native bank",
             firstEffectSlot("Trim").isVoid() && firstEffectSlot("unknown").isVoid());
+        empty.removeFromDesktop();
         empty.setMixerView(false);
         check("advanced wiring still exposes the original edit entry", add && !add->isVisible() && empty.editRouting.isVisible());
         empty.setMixerView(true); empty.update(initial,false,0,{});
@@ -2007,6 +2054,72 @@ juce::var WorkerMixer::embeddedToolChecks(const juce::File& evidence)
             empty.cabinet.isVisible() && empty.reference.isVisible() && empty.matchTools.isVisible() && empty.protection.isVisible());
         empty.setComparisonInHost(true);
 
+        auto hits = [&](juce::Component* c)
+        {
+            if (!c || !c->isVisible()) return false;
+            const auto bounds = empty.getLocalArea(c, c->getLocalBounds());
+            auto* target = empty.getComponentAt(bounds.getCentre());
+            return empty.getLocalBounds().contains(bounds) && target && (target == c || c->isParentOf(target));
+        };
+        auto* parallel = empty.cabinet.findChildWithID("cabinet-add-parallel-effect");
+        const auto beforeStarter = warmth ? empty.getLocalArea(warmth, warmth->getLocalBounds()) : juce::Rectangle<int>();
+        empty.setListeningStack(true);
+        const auto compactStarter = warmth ? empty.getLocalArea(warmth, warmth->getLocalBounds()) : juce::Rectangle<int>();
+        check("empty listening rack starts with the home choices and a separate mode selector",
+            empty.cabinet.listeningStack() && hits(warmth) && hits(add) && hits(&empty.protection)
+            && empty.status.getText() == u("效果延迟  0 ms")
+            && compactStarter.getY() + 80 <= beforeStarter.getY() && add->getButtonText().contains(u("全部效果和插件"))
+            && hits(&empty.listenFirst) && hits(&empty.editFirst) && !hits(parallel) && !empty.editRouting.isVisible()
+            && empty.cabinet.getBounds().contains(empty.firstModeBed.getBounds())
+            && empty.firstModeBed.getBottom() <= empty.getLocalArea(warmth, warmth->getLocalBounds()).getY()
+            && empty.listenFirst.getBounds().getUnion(empty.editFirst.getBounds()) == empty.firstModeBed.getBounds()
+            && !empty.listenFirst.getBounds().intersects(empty.editFirst.getBounds())
+            && !empty.status.getBounds().intersects(empty.listenFirst.getBounds())
+            && empty.screenshot(evidence.getChildFile("daily-empty-live.png")).isEmpty());
+        empty.update(silent, true, 0, {});
+        const bool muted = warmth && !warmth->isEnabled() && !empty.listenFirst.isEnabled() && hits(&empty.editFirst)
+            && empty.screenshot(evidence.getChildFile("daily-empty-muted.png")).isEmpty();
+        empty.editFirst.onClick();
+        empty.setListeningStack(true, true);
+        check("muted listeners can still prepare a draft or find parallel effects without moving the cards",
+            muted && hits(warmth) && warmth->isEnabled() && hits(parallel) && hits(&empty.editFirst)
+            && !empty.editRouting.isVisible() && compactStarter == empty.getLocalArea(warmth, warmth->getLocalBounds()));
+        const bool guarded = empty.editFirst.keyPressed({juce::KeyPress::leftKey, 0, 0})
+            && empty.editFirst.getToggleState() && !empty.listenFirst.isEnabled();
+        check("an arrow cannot arm immediate listening while muted", guarded && sent.size() == sentBefore);
+        const auto originalBounds = empty.getLocalBounds();
+        bool compactModes = true;
+        for (auto width : {844, 774, 700, 1024, 1340})
+        {
+            empty.setSize(width, 452);
+            const auto choices = empty.firstModeBed.getBounds();
+            const auto opening = empty.cabinet.firstModeBounds();
+            const auto inFrame = [&](juce::Component* key)
+            {
+                return empty.getLocalArea(key, key->getLocalBounds());
+            };
+            const bool inPlace = !opening.isEmpty() ? choices == empty.getLocalArea(&empty.cabinet, opening)
+                                                    : choices.getY() >= empty.cabinet.getBottom();
+            compactModes &= inPlace;
+            compactModes &= hits(&empty.editFirst) && hits(&empty.listenFirst) && hits(&empty.protection)
+                && !choices.intersects(empty.status.getBounds()) && !choices.intersects(empty.protection.getBounds())
+                && (!hits(parallel) || !choices.intersects(inFrame(parallel)))
+                && warmth && hits(warmth) && !choices.intersects(inFrame(warmth));
+            if (width == 844)
+                compactModes &= empty.screenshot(evidence.getChildFile("daily-mode-tools-844.png")).isEmpty();
+        }
+        empty.setSize(originalBounds.getWidth(), originalBounds.getHeight());
+        check("audition and draft stay clear of the effect bay, parallel key and footer on smaller desks",
+            compactModes && warmth && compactStarter == empty.getLocalArea(warmth, warmth->getLocalBounds()));
+        empty.update(initial, true, 0, {});
+        empty.listenFirst.onClick();
+        empty.setInsertUndo({}, false, InsertUndo::add, u("正在接入…"));
+        const bool exclusive = hits(&empty.undoInsert) && !empty.firstModeBed.isVisible() && !empty.listenFirst.isVisible() && !empty.editFirst.isVisible();
+        empty.setInsertUndo({}, false, InsertUndo::add);
+        check("a pending command takes precedence over audition choices without a stale target",
+            exclusive && empty.firstModeBed.isVisible() && hits(&empty.listenFirst) && hits(&empty.editFirst) && empty.listenFirst.getToggleState()
+            && !empty.undoInsert.isVisible() && sent.size() == sentBefore);
+        empty.setListeningStack(false);
         const auto beforeSerial = opened, beforeChoices = chooseRequests;
         auto serial = clean;
         serial.endpoints.push_back({"FX1", "Warmth", -1, 0, PatchGraph::Kind::processor, 1});
@@ -2033,6 +2146,41 @@ juce::var WorkerMixer::embeddedToolChecks(const juce::File& evidence)
             && sent.size() == sentBefore && empty.cabinet.deskProjection().output.inserts == std::vector<juce::String>{"FX1"});
         empty.editRouting.onClick();
         check("the edit toolbar opens the draft without asking for the chooser", opened == beforeSerial + 2 && chooseRequests == beforeChoices + 1);
+
+        const auto beforeFold = first ? empty.getLocalArea(first, first->getLocalBounds()) : juce::Rectangle<int>();
+        empty.setListeningStack(true);
+        const auto folded = first ? empty.getLocalArea(first, first->getLocalBounds()) : juce::Rectangle<int>();
+        auto* find = empty.cabinet.findChildWithID("cabinet-find-effect");
+        const auto masterArea = empty.protection.getBounds();
+        check("daily stereo rack starts at the slots with one heading and an accessible master",
+            empty.cabinet.listeningStack() && !folded.isEmpty() && folded.getY() + 80 <= beforeFold.getY()
+            && hits(find) && hits(add) && !hits(parallel) && !empty.editRouting.isVisible() && hits(&empty.protection)
+            && add->getButtonText() == u("+ 添加效果 · 先编辑再应用")
+            && add->getTooltip().contains(u("应用修改")) && !empty.cabinet.getBounds().intersects(masterArea)
+            && empty.screenshot(evidence.getChildFile("daily-live-slot.png")).isEmpty());
+        empty.setQuickOutputAppend(true);
+        const bool quick = hits(add) && add->getButtonText() == u("+ 添加效果") && add->getTooltip().contains(u("试听"));
+        empty.setQuickOutputAppend(false);
+        check("returning from instant append restores the actual draft command with no audio change",
+            quick && hits(add) && add->getTooltip().contains(u("应用修改")) && sent.size() == sentBefore);
+        empty.setListeningStack(true, true);
+        empty.setInsertUndo("Warmth", true, InsertUndo::add);
+        check("advanced actions and undo do not move the slots or cover search or protection",
+            hits(parallel) && hits(find) && hits(&empty.editRouting) && hits(&empty.protection) && hits(&empty.undoInsert)
+            && empty.protection.getBounds() == masterArea && !parallel->getBounds().intersects(find->getBounds())
+            && first && folded == empty.getLocalArea(first, first->getLocalBounds())
+            && !empty.status.getBounds().intersects(empty.editRouting.getBounds()) && sent.size() == sentBefore);
+        empty.setListeningStack(true);
+        empty.setInsertUndo({}, false, InsertUndo::add);
+        empty.update(populated, true, 1, {});
+        check("a pending command survives the simpler footer without moving the master",
+            empty.status.isVisible() && empty.status.getText().contains(u("待确认")) && hits(&empty.protection)
+            && empty.protection.getBounds() == masterArea && !empty.status.getBounds().intersects(masterArea));
+        empty.update(populated, true, 0, {});
+        empty.setListeningStack(false);
+        check("full layout and original edit entry return without a worker command",
+            first && beforeFold == empty.getLocalArea(first, first->getLocalBounds()) && hits(&empty.editRouting)
+            && hits(parallel) && sent.size() == sentBefore);
 
         auto legacy = clean;
         legacy.connections = {{"INPUT",0,"MAIN",0,0}, {"INPUT",1,"MAIN",1,0},
@@ -2411,6 +2559,7 @@ void WorkerMixer::setInsertUndo(const juce::String& effect, bool enabled, Insert
     {
         undoInsert.setVisible(show);
         refreshFirstEffectMode();
+        if (singleHeader) layoutReadouts();
         repaint({4, 2, getWidth() - 8, 38});
     }
     undoInsert.setEnabled(show && enabled && !busy);
@@ -2468,8 +2617,9 @@ void WorkerMixer::paintEmbeddedFrame(juce::Graphics& g, bool reuse)
     };
     panel(0, {1, 10, 8, getHeight() - 21}, hifi::cabinetSide);
     panel(1, {getWidth() - 9, 10, 8, getHeight() - 21}, hifi::cabinetSide);
-    panel(2, {4, 2, getWidth() - 8, 38}, [](auto& g, auto box) { hifi::rackFace(g, box, hifi::RackRole::header); });
-    panel(3, {12, getHeight() - 26, getWidth() - 24, 24}, hifi::inset);
+    if (!singleHeader) panel(2, {4, 2, getWidth() - 8, 38}, [](auto& g, auto box) { hifi::rackFace(g, box, hifi::RackRole::header); });
+    if (singleHeader) panel(3, {12, getHeight() - 36, getWidth() - 24, 34}, hifi::inset);
+    else panel(3, {12, getHeight() - 26, getWidth() - 24, 24}, hifi::inset);
 }
 
 void WorkerMixer::setStoppedSelection(const juce::String& title, const juce::String& inventory)
@@ -2542,12 +2692,29 @@ void WorkerMixer::paint(juce::Graphics& g)
 }
 void WorkerMixer::resized()
 {
+    cabinet.setListeningStack(listeningStackRequested && navigationExternal && comparisonInHost && signalTopologyReady,
+                               stackTools);
+    if (singleHeader != cabinet.listeningStack())
+    {
+        singleHeader = cabinet.listeningStack();
+        repaint();
+    }
     if (navigationExternal)
     {
-        if (!stoppedEditHeader()) editRouting.setBounds(8, 7, 96, 28);
+        if (!stoppedEditHeader() && !singleHeader) editRouting.setBounds(8, 7, 96, 28);
         reference.setBounds(110, 7, 112, 28);
-        undoInsert.setBounds(228, 7, 96, 28);
-        protection.setBounds(getWidth() - 104, 7, 96, 28);
+        // Reserve the same master position with or without an undo action.
+        if (singleHeader)
+        {
+            protection.setBounds(getWidth() - 118, getHeight() - 33, 96, 28);
+            undoInsert.setBounds(protection.getX() - 108, protection.getY(), 100, 28);
+            editRouting.setBounds(undoInsert.getX() - 104, protection.getY(), 96, 28);
+        }
+        else
+        {
+            undoInsert.setBounds(228, 7, 96, 28);
+            protection.setBounds(getWidth() - 104, 7, 96, 28);
+        }
         matchMeasure.setBounds(getWidth() - 410, 7, 60, 28); matchApply.setBounds(getWidth() - 346, 7, 72, 28);
         matchReset.setBounds(getWidth() - 270, 7, 72, 28); matchTools.setBounds(getWidth() - 194, 7, 84, 28);
     }
@@ -2570,10 +2737,10 @@ void WorkerMixer::resized()
     protection.setVisible(!stoppedEditHeader());
     cabinet.setVisible(!showSavedSelection());
     matchTools.setButtonText(u(matchControlsOpen ? "响度匹配  ▴" : "响度匹配  ▾"));
-    layoutReadouts();
     if (navigationExternal)
     {
-        cabinet.setBounds(12, 44, getWidth() - 24, juce::jmax(250, getHeight() - 72));
+        const int top = singleHeader ? 0 : 44;
+        cabinet.setBounds(12, top, getWidth() - 24, juce::jmax(250, getHeight() - top - (singleHeader ? 38 : 28)));
         const bool hasDraftSlot = cabinet.showsRackDraftSlot();
         const bool emptyRack = hasDraftSlot && cabinet.isStereoPassThrough();
         if (stoppedEditHeader())
@@ -2584,26 +2751,34 @@ void WorkerMixer::resized()
             else editRouting.setBounds(12, 5, 134, 32);
         }
         else editRouting.setButtonText(u(hasDraftSlot && !emptyRack ? "编排效果" : "编辑机架"));
-        editRouting.setVisible(stoppedEditHeader() || !emptyRack);
+        editRouting.setVisible(singleHeader ? stackTools && !emptyRack : stoppedEditHeader() || !emptyRack);
         refreshFirstEffectMode();
+        layoutReadouts();
         return;
     }
     refreshFirstEffectMode();
+    layoutReadouts();
     editRouting.setButtonText(u("编辑机架"));
     editRouting.setVisible(true);
     matchTools.setBounds(getWidth() - 149, 94, 120, 28);
     cabinet.setBounds(12, 141, getWidth() - 24, juce::jmax(250, getHeight() - 195));
 }
+void WorkerMixer::placeFirstMode(juce::Rectangle<int> strip)
+{
+    firstModeBed.setBounds(strip);
+    listenFirst.setBounds(strip.removeFromLeft(strip.getWidth() / 2));
+    editFirst.setBounds(strip);
+}
+
 void WorkerMixer::refreshFirstEffectMode()
 {
-    // Use the free comparison strip in the desktop host. A standalone mixer
-    // retains its own comparison controls and the existing draft workflow.
     const bool show = navigationExternal && comparisonInHost && cabinet.showsRackDraftSlot()
         && cabinet.showsStarterEffects() && !undoInsert.isVisible() && connected && signalTopologyReady;
+    firstModeBed.setVisible(show);
     listenFirst.setVisible(show); editFirst.setVisible(show);
     if (show)
     {
-        listenFirst.setBounds(12, 7, 106, 28); editFirst.setBounds(119, 7, 122, 28);
+        if (!singleHeader) placeFirstMode({12, 5, 230, 32});
         const auto& rms = observed.rms;
         const auto reason = lastEditStopped ? "播放后可直接试听"
             : observed.flags & control::comparisonAuditionFlags ? "切回处理声后可试听"
@@ -2616,7 +2791,8 @@ void WorkerMixer::refreshFirstEffectMode()
         listenFirst.setEnabled(!reason && editRouting.isEnabled()); editFirst.setEnabled(editRouting.isEnabled());
         listenFirst.setToggleState(direct, juce::dontSendNotification);
         editFirst.setToggleState(!direct, juce::dontSendNotification);
-        cabinet.setFirstEffectListening(direct, direct && reason ? u(reason) : juce::String());
+        firstModeBed.select(!direct, direct ? listenFirst.isEnabled() : editFirst.isEnabled());
+        cabinet.setFirstEffectListening(direct, direct && reason ? u(reason) : juce::String(), singleHeader);
     }
     else cabinet.setFirstEffectListening(false);
 }
@@ -2628,15 +2804,31 @@ void WorkerMixer::layoutReadouts()
     const bool offerDelay = confirmed && getWidth() >= 390 && (cabinet.hasRackDelay()
         || (getHeight() >= 224 && liveDevice && cabinet.supportsLiveTiming()));
     delayDetails.setVisible(offerDelay);
-    status.setText(offerDelay ? u("声路已确认") : fullStatus, juce::dontSendNotification);
+    // Leave faults and pending commands intact. The everyday strip needs
+    // only the processor delay, not a second copy of the route diagnostics.
+    const bool simple = singleHeader && confirmed;
+    status.setVisible(!simple || !offerDelay);
+    status.setText(simple ? shortStatus : offerDelay ? u("声路已确认") : fullStatus, juce::dontSendNotification);
     auto row = juce::Rectangle<int>(25, getHeight() - 26, getWidth() - 50, 24);
-    const int room = row.getWidth() - (offerDelay ? 350 : 404);
+    if (singleHeader)
+    {
+        const bool first = cabinet.isStereoPassThrough() && cabinet.showsRackDraftSlot();
+        const auto header = cabinet.firstModeBounds();
+        if (listenFirst.isVisible())
+            placeFirstMode(!header.isEmpty() ? getLocalArea(&cabinet, header)
+                           : juce::Rectangle<int>(protection.getX() - 214, protection.getY() - 2, 206, 32));
+        const auto right = (listenFirst.isVisible() && header.isEmpty() ? firstModeBed.getX()
+            : !first && stackTools ? editRouting.getX() : undoInsert.isVisible() ? undoInsert.getX() : protection.getX()) - 8;
+        row = {25, getHeight() - 32, juce::jmax(1, right - 25), 26};
+    }
+    const int delayAllowance = simple && liveDevice ? juce::jlimit(202, 264, row.getWidth() - 406) : 264;
+    const int room = row.getWidth() - (simple ? (offerDelay ? delayAllowance : 192) : (offerDelay ? 350 : 404));
     const bool showOutput = confirmed && room >= 406 && liveDevice;
     outputReadout.setVisible(showOutput);
     if (showOutput) outputReadout.setBounds(row.removeFromRight(juce::jmin(572, room)));
     if (offerDelay)
     {
-        status.setBounds(row.removeFromLeft(86));
+        status.setBounds(row.removeFromLeft(simple ? 0 : 86));
         delayDetails.setBounds(row.removeFromLeft(252).withTrimmedLeft(4));
     }
     else if (navigationExternal) status.setBounds(row);

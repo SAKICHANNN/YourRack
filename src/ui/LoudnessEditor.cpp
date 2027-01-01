@@ -8,12 +8,13 @@ LoudnessEditor::LoudnessEditor(LoudnessProcessor& owner) : AudioProcessorEditor(
     setName(u("响度仪表"));
     addAndMakeVisible(resetButton);
     resetButton.setComponentID("loudnessReset");
-    resetButton.setTooltip(u("重新累计此处的 M / S / I 测量，不改变声音。综合响度至少可累计四小时；显示 FULL 时请重置。"));
+    resetButton.setButtonText(u("重新测量"));
+    resetButton.setTooltip(u("清空三个响度读数，从下一段音频重新累计。播放音量保持不变。"));
     resetButton.onClick = [this] {
         effect.requestMeasurementReset(); // Audio applies it at the next block; never reset the effect from here.
-        clearReading(); resetPending = true; repaint();
+        clearReading(); resetPending = true; timerCallback();
     };
-    setSize(1200, 370);
+    setSize(924, 338);
     startTimerHz(15);
 }
 void LoudnessEditor::clearReading() { observation = LoudnessObservation{}; updatedAt = 0; }
@@ -29,21 +30,50 @@ void LoudnessEditor::refresh() {
     }
     else if (read || observation.resetGeneration != latest) { clearReading(); resetPending = true; }
 }
-void LoudnessEditor::timerCallback() { refresh(); repaint(); }
-void LoudnessEditor::resized() { resetButton.setBounds(getWidth() - 58 - 110, getHeight() - 56, 110, 34); }
-std::array<juce::Rectangle<int>, 3> LoudnessEditor::screens() const {
-    constexpr int margin = 58, gap = 20;
-    const int width = (getWidth() - 2 * margin - 2 * gap) / 3;
-    return {{ juce::Rectangle<int>{margin, 104, width, 196},
-              juce::Rectangle<int>{margin + width + gap, 104, width, 196},
-              juce::Rectangle<int>{margin + 2 * (width + gap), 104, width, 196} }};
+void LoudnessEditor::timerCallback() {
+    refresh();
+    const auto next = readings();
+    const auto boxes = screens();
+    for (size_t i = 0; i < next.size(); ++i)
+        if (shown[i].changed(next[i])) repaint(boxes[i]);
 }
-// Screen content only; the glass, its machined pocket and the engraved legend live in the cached fascia.
-void LoudnessEditor::paintReading(juce::Graphics& g, juce::Rectangle<int> box, const juce::String& title,
-    const juce::String& span, double lufs, bool show, const juce::String& status) {
+void LoudnessEditor::resized() {
+    const auto last = screens().back();
+    resetButton.setBounds(last.getRight() - 116, last.getBottom() + 11, 116, 34);
+}
+std::array<juce::Rectangle<int>, 3> LoudnessEditor::screens() const {
+    const auto available = getLocalBounds().withSizeKeepingCentre(
+        juce::jmin(1248, getWidth() - 88), juce::jmin(234, getHeight() - 132)).translated(0, 10);
+    const int gap = getWidth() >= 884 ? 18 : 12;
+    const int width = (available.getWidth() - 2 * gap) / 3;
+    const auto first = available.withWidth(width);
+    return {first, first.translated(width + gap, 0), first.translated(2 * (width + gap), 0)};
+}
+namespace {
+constexpr int cells = 60;
+int pitchFor(juce::Rectangle<int> box) { return juce::jmax(3, (box.getWidth() - 24) / cells); }
+juce::Rectangle<int> barFor(juce::Rectangle<int> box) {
+    const int width = pitchFor(box) * cells;
+    return {box.getCentreX() - width / 2, box.getCentreY() + 12, width, 12};
+}
+void paintScale(juce::Graphics& g, juce::Rectangle<int> box, const juce::String& title) {
     const auto light = hifi::accent;
-    const int x = box.getX() + 24, inner = box.getWidth() - 48;
-    hifi::screenLabel(g, title + "  " + span, {x, box.getY() + 16, inner, 16}, 11, light.withAlpha(.7f));
+    hifi::screenLabel(g, title, {box.getX() + 15, box.getY() + 14, box.getWidth() - 30, 18}, 12, light.withAlpha(.7f));
+    hifi::screenLabel(g, "LUFS", {box.getRight() - 58, box.getCentreY() - 21, 48, 20}, 14, light);
+    const auto bar = barFor(box);
+    const int pitch = pitchFor(box);
+    g.setColour(light.withAlpha(.06f));
+    for (int i = 0; i < cells; ++i)
+        g.fillRect(bar.getX() + i * pitch, bar.getY(), pitch - 1, bar.getHeight());
+    for (int i = 0; i <= 4; ++i) {
+        const int tx = bar.getX() + i * 15 * pitch - (i == 4 ? 1 : 0);
+        hifi::screenLine(g, tx + .5f, float(bar.getBottom() + 3), tx + .5f, float(bar.getBottom() + 7), light.withAlpha(.45f));
+        const juce::String mark(-60 + i * 15);
+        hifi::screenLabel(g, mark, {tx - mark.length() * 3, bar.getBottom() + 10, 36, 14}, 10, light.withAlpha(.7f));
+    }
+}
+}
+LoudnessEditor::Reading LoudnessEditor::reading(double lufs, bool show, const juce::String& status) {
     // Exact zero energy is -inf. A finite value outside the two-digit readout
     // stays a valid measurement, expressed as a bound rather than silence.
     juce::String text("--.-");
@@ -53,62 +83,11 @@ void LoudnessEditor::paintReading(juce::Graphics& g, juce::Rectangle<int> box, c
             : juce::String(tenths == 0 ? 0.0 : tenths / 10, 1);
     }
     else if (show && std::isinf(lufs) && lufs < 0) text = u("-∞");
-    hifi::screenLabel(g, text, {x, box.getY() + 36, inner - 76, 62}, 52, light);
-    hifi::screenLabel(g, "LUFS", {box.getRight() - 66, box.getY() + 70, 50, 20}, 15, light);
-    // Segmented bar, one cell per dB over -60..0; separate from the numeric display range.
-    constexpr int cells = 60;
-    const int pitch = juce::jmax(3, inner / cells);
-    const juce::Rectangle<int> bar{x, box.getY() + 116, pitch * cells, 12};
     const int lit = show && std::isfinite(lufs)
         ? int(juce::jlimit(0.0, double(cells), std::floor(lufs + 60.0))) : 0;
-    if (lit > 0) { g.setColour(light.withAlpha(.06f)); g.fillRect(bar.withWidth(lit * pitch - 1).expanded(2)); }
-    for (int i = 0; i < cells; ++i) {
-        g.setColour(light.withAlpha(i < lit ? .9f : .06f));
-        g.fillRect(bar.getX() + i * pitch, bar.getY(), pitch - 1, bar.getHeight());
-    }
-    for (int i = 0; i <= 4; ++i) {
-        const int tx = bar.getX() + i * 15 * pitch - (i == 4 ? 1 : 0);
-        hifi::screenLine(g, tx + .5f, float(bar.getBottom() + 3), tx + .5f, float(bar.getBottom() + 7), light.withAlpha(.45f));
-        const juce::String mark(-60 + i * 15);
-        hifi::screenLabel(g, mark, {tx - mark.length() * 3, bar.getBottom() + 10, 36, 14}, 10, light.withAlpha(.7f));
-    }
-    // Status appears only when there is no current, unqualified reading to trust.
-    if (status.isNotEmpty())
-        hifi::screenLabel(g, status, {x, box.getBottom() - 34, inner, 18}, 13, light);
+    return {text, status, lit};
 }
-void LoudnessEditor::paint(juce::Graphics& g) {
-    refresh(); // A rapid prepare/reset must not repaint the previous playback's reading.
-    const auto boxes = screens();
-    if (!fascia.isValid() || fascia.getWidth() != getWidth() * 2 || fascia.getHeight() != getHeight() * 2) {
-        fascia = juce::Image(juce::Image::RGB, getWidth() * 2, getHeight() * 2, false);
-        juce::Graphics metal(fascia); metal.addTransform(juce::AffineTransform::scale(2));
-        hifi::machineShell(metal, getLocalBounds(), hifi::MachineFinish::aluminium, float(getHeight()));
-        // Engraved legend: dark cut with the lower wall catching the upper-left light.
-        auto engrave = [&](const juce::String& value, juce::Rectangle<int> area, float size, bool bold,
-                           float kerning, juce::Justification justification) {
-            auto font = juce::Font(juce::FontOptions(size)).withExtraKerningFactor(kerning);
-            metal.setFont(bold ? font.boldened() : font);
-            metal.setColour(juce::Colours::white.withAlpha(.45f)); metal.drawText(value, area.translated(0, 1), justification);
-            metal.setColour(juce::Colour(0xff252a29)); metal.drawText(value, area, justification);
-        };
-        engrave("YourRack", {58, 24, 160, 16}, 11, true, .25f, juce::Justification::centredLeft);
-        engrave(u("立体声"), {getWidth() - 258, 24, 200, 16}, 11, true, .25f, juce::Justification::centredRight);
-        engrave(u("响度仪表"), {58, 42, 320, 30}, 22, false, 0, juce::Justification::centredLeft);
-        const juce::String legends[] = {u("瞬时响度"), u("短期响度"), u("综合响度")};
-        for (int i = 0; i < 3; ++i)
-            engrave(legends[i], {boxes[size_t(i)].getX() + 2, 80, 200, 18}, 14, false, .05f, juce::Justification::centredLeft);
-        engrave(u("仅测量此处信号 · 不改变声音"), {58, getHeight() - 46, getWidth() - 116 - 130, 16}, 11, false, .05f,
-                juce::Justification::centredLeft);
-        for (const auto& box : boxes) {
-            // Milled pocket: the upper wall faces away from the light, the lower wall towards it.
-            const auto cut = box.toFloat().expanded(3);
-            juce::ColourGradient wall(juce::Colour(0xff7b8287), 0, cut.getY(), juce::Colour(0xffeef1f2), 0, cut.getBottom(), false);
-            wall.addColour(.5, juce::Colour(0xffa9b1b6));
-            metal.setGradientFill(wall); metal.fillRoundedRectangle(cut, 8.5f);
-            hifi::lacquerGlass(metal, box.toFloat(), 6);
-        }
-    }
-    g.drawImage(fascia, getLocalBounds().toFloat());
+std::array<LoudnessEditor::Reading, 3> LoudnessEditor::readings() const {
     const bool prepared = effect.isPrepared();
     const bool recent = updatedAt > 0 && juce::Time::getMillisecondCounterHiRes() - updatedAt < 750;
     const bool live = prepared && !resetPending && observation.frames > 0 && recent;
@@ -119,9 +98,9 @@ void LoudnessEditor::paint(juce::Graphics& g) {
             : !ready ? warming(span) : !valid ? u("信号异常") : juce::String();
     };
     const auto& o = observation;
-    paintReading(g, boxes[0], "M", "400 ms", o.momentaryLufs, live && o.momentaryReady && o.momentaryValid,
+    const auto momentary = reading(o.momentaryLufs, live && o.momentaryReady && o.momentaryValid,
         windowStatus("400 ms", o.momentaryReady, o.momentaryValid));
-    paintReading(g, boxes[1], "S", "3 s", o.shortTermLufs, live && o.shortTermReady && o.shortTermValid,
+    const auto shortTerm = reading(o.shortTermLufs, live && o.shortTermReady && o.shortTermValid,
         windowStatus("3 s", o.shortTermReady, o.shortTermValid));
     // I may hold its last value without recent audio, but only within the current session and reset epoch.
     const bool session = prepared && !resetPending && o.frames > 0;
@@ -129,12 +108,73 @@ void LoudnessEditor::paint(juce::Graphics& g) {
     juce::String integratedStatus;
     if (!prepared) integratedStatus = u("停止");
     else if (resetPending) integratedStatus = u("正在复位");
-    else if (o.integratedFull) integratedStatus = "FULL · RESET";
+    else if (o.integratedFull) integratedStatus = u("已满 · 请重新测量");
     else if (!session || !o.integratedReady) integratedStatus = live && session ? warming("400 ms") : u("等待音频");
     else if (!o.integratedValid) integratedStatus = u("信号异常");
-    else if (!live) integratedStatus = "HOLD";
+    else if (!live) integratedStatus = u("保持上次读数");
     else if (std::isinf(o.integratedLufs)) integratedStatus = u("低于门限");
-    paintReading(g, boxes[2], "I", u("自复位"), o.integratedLufs, integratedShown, integratedStatus);
+    return {momentary, shortTerm, reading(o.integratedLufs, integratedShown, integratedStatus)};
+}
+void LoudnessEditor::paintReading(juce::Graphics& g, juce::Rectangle<int> box, const Reading& value) {
+    const auto light = hifi::accent;
+    const int x = box.getX() + 14, inner = box.getWidth() - 28;
+    const auto size = juce::jlimit(29.f, 54.f, float(inner - 54) / 3.8f);
+    hifi::screenLabel(g, value.text, {x, box.getCentreY() - 62, inner - 52, 65}, size, light);
+    if (value.lit > 0) {
+        const auto bar = barFor(box);
+        const int pitch = pitchFor(box);
+        juce::ColourGradient leds(juce::Colour(0xff75c7be), float(bar.getX()), 0,
+            juce::Colour(0xfff3ba77), float(bar.getRight()), 0, false);
+        leds.addColour(.67, juce::Colour(0xffb1e0bb));
+        g.setColour(light.withAlpha(.06f));
+        g.fillRect(bar.withWidth(value.lit * pitch - 1).expanded(2));
+        g.setGradientFill(leds);
+        for (int i = 0; i < value.lit; ++i)
+            g.fillRect(bar.getX() + i * pitch, bar.getY(), pitch - 1, bar.getHeight());
+    }
+    if (value.status.isNotEmpty())
+        hifi::screenLabel(g, value.status, {x, box.getBottom() - 34, inner, 18}, 13, light);
+}
+void LoudnessEditor::paint(juce::Graphics& g) {
+    refresh(); // A rapid prepare/reset must not repaint the previous playback's reading.
+    const auto boxes = screens();
+    fascia.paint(g, getLocalBounds(), true, [&](juce::Graphics& metal) {
+        hifi::machineShell(metal, getLocalBounds(), hifi::MachineFinish::aluminium, float(getHeight()));
+        // Engraved legend: dark cut with the lower wall catching the upper-left light.
+        auto engrave = [&](const juce::String& value, juce::Rectangle<int> area, float size, bool bold,
+                           float kerning, juce::Justification justification) {
+            auto font = juce::Font(juce::FontOptions(size)).withExtraKerningFactor(kerning);
+            metal.setFont(bold ? font.boldened() : font);
+            metal.setColour(juce::Colours::white.withAlpha(.45f)); metal.drawText(value, area.translated(0, 1), justification);
+            metal.setColour(juce::Colour(0xff252a29)); metal.drawText(value, area, justification);
+        };
+        const int left = boxes.front().getX(), right = boxes.back().getRight(), top = boxes.front().getY();
+        engrave(u("响度仪表"), {left, top - 60, 290, 29}, 22, false, 0, juce::Justification::centredLeft);
+        engrave(u("YourRack  /  立体声"), {right - 220, top - 58, 220, 22}, 11, true, .1f, juce::Justification::centredRight);
+        const juce::String legends[] = {u("瞬时响度"), u("短期响度"), u("综合响度")};
+        for (int i = 0; i < 3; ++i)
+            engrave(legends[i], {boxes[size_t(i)].getX() + 2, top - 24, 180, 18}, 14, false, .05f, juce::Justification::centredLeft);
+        engrave(u("只测量响度，播放音量保持不变。"),
+                {left, boxes.front().getBottom() + 18, right - left - 130, 20}, 12, false, 0,
+                juce::Justification::centredLeft);
+        for (const auto& box : boxes) {
+            // Milled pocket: the upper wall faces away from the light, the lower wall towards it.
+            const auto cut = box.toFloat().expanded(3);
+            juce::ColourGradient wall(juce::Colour(0xff7b8287), 0, cut.getY(), juce::Colour(0xffeef1f2), 0, cut.getBottom(), false);
+            wall.addColour(.5, juce::Colour(0xffa9b1b6));
+            metal.setGradientFill(wall); metal.fillRoundedRectangle(cut, 8.5f);
+            hifi::lacquerGlass(metal, box.toFloat(), 6);
+        }
+        paintScale(metal, boxes[0], "M  400 ms");
+        paintScale(metal, boxes[1], "S  3 s");
+        paintScale(metal, boxes[2], u("I  自开始测量"));
+    });
+    const auto current = readings();
+    for (size_t i = 0; i < current.size(); ++i) {
+        if (!g.clipRegionIntersects(boxes[i])) continue;
+        shown[i].painted(current[i]);
+        paintReading(g, boxes[i], current[i]);
+    }
 }
 juce::String LoudnessEditor::screenshot(const juce::File& file) {
     refresh(); file.getParentDirectory().createDirectory(); auto stream = file.createOutputStream();

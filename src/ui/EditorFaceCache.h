@@ -1,5 +1,6 @@
 #pragma once
 #include "HifiLookAndFeel.h"
+#include "SurfacePixels.h"
 #include <cmath>
 #include <cstdint>
 
@@ -11,6 +12,8 @@ template <typename Key>
 class EditorFaceCache
 {
 public:
+    const juce::Image& cachedImage() const noexcept { return face.image; }
+
     template <typename Draw>
     void paint(juce::Graphics& g, juce::Rectangle<int> bounds, const Key& key, Draw draw)
     {
@@ -28,11 +31,11 @@ public:
             return draw(g);
         }
         const auto backend = type->getTypeID();
-        if (!face.image.isValid() || face.bounds != bounds || face.key != key || face.scale != scale
+        if (!hifi::surfaceReady(face.image) || face.bounds != bounds || face.key != key || face.scale != scale
             || face.skin != skin || face.backend != backend)
         {
             face = {};
-            juce::Image image(juce::Image::ARGB, pixels.getWidth(), pixels.getHeight(), true, *type);
+            auto image = hifi::makeSurface(pixels, *type);
             if (!image.isValid()) return draw(g);
             {
                 juce::Graphics ink(image);

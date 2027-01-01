@@ -6,22 +6,35 @@
 
 **给 Windows 耳机、音箱和 DAC 使用的系统音频效果架。** 可以只处理一个播放器，也可以让跟随 Windows 默认输出的应用经过同一套 EQ、插件和音量控制。
 
-[English](README.md) · [编译与测试](docs/BUILDING.md) · [接线与恢复](docs/LISTENING.md#中文接线指南) · [安全问题](SECURITY.md)
+[English](README.md) · [版本说明](docs/RELEASE-0.2.md#中文版) · [编译与测试](docs/BUILDING.md) · [接线与恢复](docs/LISTENING.md#中文接线指南) · [安全问题](SECURITY.md)
 
-![高级接线视图，输入和输出固定在两侧，中间是两条并联通道和八台示例效果器](docs/images/routing.png)
+**Windows x64 · 0.2.0**　无需虚拟声卡即可编辑机架。要处理播放器或 Windows 的声音，需要独立音频入口，例如已经安装的虚拟声卡。
 
-*图中是演示机架的高级接线视图。日常调音可以直接用「效果架」，两个视图操作同一条信号链。*
+![输入和主输出固定在两侧，在中间选第一个效果](docs/images/rack.png)
 
-## 第一次使用
+## 先听到声音
 
-1. 按[编译说明](docs/BUILDING.md)生成并打开 `YourRack.exe`，先保持停止。
+1. 按[编译说明](docs/BUILDING.md#portable-zip)运行 `python scripts/build-portable.py`。完整解压生成的 ZIP，双击 `YourRack.exe`。先调低耳放或音箱音量。
+2. 以已安装的 VB-CABLE 为例，在一个播放器里选 **CABLE Input** 共享输出。打开机架首页「设置系统声音」或「设置输入和输出」，输入选 **CABLE Input 的回采**，输出选实际的耳机、音箱或 DAC。
+3. 点「只接播放器」，保留 Windows 默认输出。先用空机架，播放后确认两端都有电平，再慢慢提高音量，点「添加效果」。停止前先调低硬件音量。
+
+其他输入方式、接通 Windows 默认声音、停止后恢复原设备，见[接线与恢复](docs/LISTENING.md#中文接线指南)。
+
+## 暂时不接设备，先调听感
+
+1. 从一个空机架开始，保持停止。
 2. 在空机架的「系统输出」页按 **Ctrl+F**，搜「声场太窄」。
 3. 选择「添加到草稿」，轻推「横向声场」。点下方数字能精确输入，双击推子可复位。
 4. 保存并返回。再搜同一句话，打开时就能回到保存过的推子。按通道查找时也可以输入完整通道名，再加空格和听感，例如「Glass 声场太窄」。
 
 如果保存的预设有并联通道，停止处理后可以直接点「声音组合」里的通道名。只有一个效果会直接打开面板，多个效果则列出该通道的效果供你选择。
 
-准备试听时先调低耳放或音箱的音量。已有独立虚拟声卡时，建议先用[「只接播放器」](docs/LISTENING.md#中文接线指南)试听，保留 Windows 默认播放设备。
+<details>
+<summary>查看进阶接线示例</summary>
+
+![同一机架的高级接线视图，含两条并联通道和八台示例效果器](docs/images/routing.png)
+
+</details>
 
 ## 机架里有什么
 
@@ -38,7 +51,7 @@
 
 ## 项目状态
 
-当前公开的是 Windows x64 桌面程序的开发源码。可独立编译部分 DSP 与传输测试。[虚拟驱动](drivers/virtual/README.md)和 [APO](src/apo/DEPLOYMENT-REVIEW.md) 尚属实验项目。普通编译不会安装驱动。仓库不含签名安装包、第三方商业插件或驱动包。
+本版面向 Windows x64。打包后可直接解压运行，用户设置单独保存。可独立编译部分 DSP 与传输测试。[虚拟驱动](drivers/virtual/README.md)和 [APO](src/apo/DEPLOYMENT-REVIEW.md) 尚属实验项目。普通编译不会安装驱动。仓库不含签名安装包、第三方商业插件或驱动包。
 
 桌面应用采用 [AGPL-3.0-or-later](LICENSE)。独立的虚拟驱动采用 [MS-PL](drivers/virtual/LICENSE)。第三方库、接口和数据保留[原有授权与署名](THIRD_PARTY.md)。
 
